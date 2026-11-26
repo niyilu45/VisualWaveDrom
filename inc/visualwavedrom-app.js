@@ -373,6 +373,11 @@ if (!window.VWDCodeEditorPairs) {
 
     let undoStack = [];
     let redoStack = [];
+    const documentEditorHistories = new Map();
+    let editorHistoryContextKey = '';
+    let editorHistoryLibraryId = '';
+    let editorHistoryContextRevision = 0;
+    let editorHistoryBusy = false;
     let waveLibraryUndoStack = [];
     let waveLibraryRedoStack = [];
     let isApplyingHistory = false;
@@ -385,6 +390,7 @@ if (!window.VWDCodeEditorPairs) {
     let directJsonEditDirty = false;
     let directJsonEditMonitorTimer = null;
     let historySequence = 0;
+    let historyRestoreSequence = 0;
     let pendingEditorHistoryEntry = null;
     let inlineEditActive = false;
     let activeInlineEditState = null;
@@ -2710,7 +2716,9 @@ ${lines.join('\n')}`;
       if (!opts.skipUndo) {
         pushUndoBeforeChange();
       } else if (opts.rebaseUndoSource) {
-        rebaseLatestEditorUndoSource(editor.value, formatted, 'auto-format');
+        if (!rebaseLatestEditorUndoSource(editor.value, formatted, 'auto-format')) {
+          pushUndoBeforeChange(formatted, 'auto-format');
+        }
       }
       applyEditorChange(formatted, 0, 0, {
         skipFocus: !!opts.skipFocus,
@@ -5180,9 +5188,11 @@ ${lines.join('\n')}`;
       const target = String(targetContent == null ? '' : targetContent);
       const entry = {
         content: target,
+        contextKey: editorHistoryContextKey,
         sequence: Number.isFinite(sequence) ? sequence : nextHistorySequence(),
         reason: reason || 'editor-change'
       };
+      if (sourceContent != null) entry.sourceCheck = editorHistorySourceCheck(sourceContent);
       if (sourceContent == null || (reason === 'wave-import'
           && Math.max(target.length, sourceContent.length) >= JSON_LARGE_TEXT_THRESHOLD)) return entry;
       const patch = createTextHistoryPatch(sourceContent, target);
@@ -5215,8 +5225,40 @@ ${lines.join('\n')}`;
       return 96 + 2 * (entry.content || '').length;
     }
 
+    function allEditorHistoryStacks() {
+      const stacks = new Set([undoStack, redoStack]);
+      documentEditorHistories.forEach((history) => { stacks.add(history.undo); stacks.add(history.redo); });
+      return [...stacks];
+    }
+
     function editorHistoryUsage() {
-      return undoStack.concat(redoStack).reduce((bytes, entry) => bytes + editorHistoryBytes(entry), 0);
+      return allEditorHistoryStacks().reduce((bytes, stack) =>
+        stack.reduce((total, entry) => total + editorHistoryBytes(entry), bytes), 0);
+    }
+
+    function editorHistorySourceCheck(text) {
+      const value = String(text);
+      let hash = 2166136261;
+      for (let index = 0; index < value.length; index++) hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+      return value.length + ':' + (hash >>> 0);
+    }
+
+    function activateEditorHistoryContext(documentName) {
+      const libraryId = String(currentWaveLibraryId || '');
+      if (editorHistoryLibraryId !== libraryId) resetEditorHistory();
+      const key = JSON.stringify([libraryId, documentName || '']);
+      if (editorHistoryContextKey === key) return;
+      compactPendingEditorHistory(editor.value);
+      documentEditorHistories.set(editorHistoryContextKey, { undo: undoStack, redo: redoStack });
+      const history = documentEditorHistories.get(key) || { undo: [], redo: [] };
+      documentEditorHistories.set(key, history);
+      undoStack = history.undo;
+      redoStack = history.redo;
+      editorHistoryContextKey = key;
+      editorHistoryContextRevision += 1;
+      pendingEditorHistoryEntry = null;
+      vwdDebugLog('history', { phase: 'document-context', documentName, libraryId,
+        undoDepth: undoStack.length, redoDepth: redoStack.length });
     }
 
     function discardEditorHistory(entries) {
@@ -5228,13 +5270,20 @@ ${lines.join('\n')}`;
 
     function clearEditorRedoHistory() {
       discardEditorHistory(redoStack);
-      redoStack = [];
+      redoStack.length = 0;
     }
 
     function resetEditorHistory() {
-      discardEditorHistory(undoStack);
+      allEditorHistoryStacks().forEach(discardEditorHistory);
+      documentEditorHistories.clear();
       undoStack = [];
-      clearEditorRedoHistory();
+      redoStack = [];
+      waveLibraryUndoStack = [];
+      waveLibraryRedoStack = [];
+      editorHistoryContextKey = '';
+      editorHistoryLibraryId = String(currentWaveLibraryId || '');
+      editorHistoryContextRevision += 1;
+      pendingEditorHistoryEntry = null;
       lastEditorHistoryWarning = '';
     }
 
@@ -5272,7 +5321,7 @@ ${lines.join('\n')}`;
             return;
           }
           lastEditorHistoryWarning = '';
-          const entries = undoStack.concat(redoStack);
+          const entries = allEditorHistoryStacks().flat();
           let memory = entries.reduce((total, entry) => total + (entry.archive ? 0 : editorHistoryBytes(entry)), 0);
           for (const entry of entries) {
             if (entry.historyDiscarded || entry.archive || typeof entry.content !== 'string'
@@ -5323,8 +5372,13 @@ ${lines.join('\n')}`;
       });
       document.getElementById('undo-cache-trim').addEventListener('click', () => {
         let bytes = editorHistoryUsage();
-        while (bytes > editorHistoryLimit && (undoStack.length || redoStack.length)) {
-          const entry = (undoStack.length ? undoStack : redoStack).shift();
+        const stacks = allEditorHistoryStacks();
+        while (bytes > editorHistoryLimit) {
+          // Remove only a stack's far end; removing a middle entry breaks its patch chain.
+          const stack = stacks.filter((items) => items.length).reduce((oldest, items) =>
+            !oldest || getHistorySequence(items[0]) < getHistorySequence(oldest[0]) ? items : oldest, null);
+          if (!stack) break;
+          const entry = stack.shift();
           if (entry === pendingEditorHistoryEntry) pendingEditorHistoryEntry = null;
           bytes -= editorHistoryBytes(entry);
           discardEditorHistory([entry]);
@@ -5335,17 +5389,25 @@ ${lines.join('\n')}`;
       });
     }
 
-    function createOperationHistoryEntry(operations, finalLength, initialLength, sequence, reason) {
+    function createOperationHistoryEntry(operations, finalLength, initialContent, sequence, reason) {
       const api = getJsonBigDataApi();
       if (!api || !operations.length) return null;
+      const patch = api.createReverseOperationPatch(operations, finalLength, initialContent.length);
+      if (api.applyOperationPatch(editor.value, patch) !== initialContent) {
+        vwdDebugLog('history', { phase: 'operation-patch-fallback', reason });
+        return null;
+      }
       return {
-        operationPatch: api.createReverseOperationPatch(operations, finalLength, initialLength),
+        operationPatch: patch,
+        contextKey: editorHistoryContextKey,
+        sourceCheck: editorHistorySourceCheck(editor.value),
         sequence: Number.isFinite(sequence) ? sequence : nextHistorySequence(),
         reason: reason || 'direct-json-interval'
       };
     }
 
     function getEditorHistoryContent(entry, sourceContent) {
+      if (entry && entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) return null;
       if (entry && typeof entry === 'object' && entry.operationPatch) {
         const api = getJsonBigDataApi();
         return api ? api.applyOperationPatch(sourceContent, entry.operationPatch) : null;
@@ -5375,6 +5437,7 @@ ${lines.join('\n')}`;
       delete entry.content;
       delete entry.patch;
       delete entry.operationPatch;
+      entry.sourceCheck = replacement.sourceCheck;
       if (replacement.patch) entry.patch = replacement.patch;
       else if (replacement.operationPatch) entry.operationPatch = replacement.operationPatch;
       else entry.content = replacement.content;
@@ -5387,6 +5450,8 @@ ${lines.join('\n')}`;
         if (inverse) {
           return {
             operationPatch: inverse,
+            contextKey: editorHistoryContextKey,
+            sourceCheck: editorHistorySourceCheck(targetContent),
             sequence: getHistorySequence(entry),
             reason: entry.reason || 'editor-change'
           };
@@ -5403,7 +5468,12 @@ ${lines.join('\n')}`;
     function rebaseLatestEditorUndoSource(sourceContent, nextSourceContent, reason) {
       const entry = undoStack[undoStack.length - 1];
       if (!entry) return false;
-      if (entry.archive) return true; // An archived snapshot has no source offsets to rebase.
+      if (entry.contextKey !== editorHistoryContextKey
+          || entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) return false;
+      if (entry.archive) {
+        entry.sourceCheck = editorHistorySourceCheck(nextSourceContent);
+        return true;
+      }
       const targetContent = getEditorHistoryContent(entry, sourceContent);
       if (targetContent === null) {
         vwdDebugLog('history', {
@@ -5452,6 +5522,7 @@ ${lines.join('\n')}`;
         return;
       }
       const compact = createEditorHistoryEntry(entry.content, sourceContent, entry.sequence, entry.reason);
+      entry.sourceCheck = compact.sourceCheck;
       if (!compact.patch) return;
       delete entry.content;
       entry.patch = compact.patch;
@@ -5504,7 +5575,7 @@ ${lines.join('\n')}`;
         ? createOperationHistoryEntry(
           directJsonOperations,
           current.length,
-          directJsonOperationBaseLength,
+          previous,
           nextHistorySequence(),
           reason || 'direct-json-interval'
         )
@@ -11213,6 +11284,25 @@ ${lines.join('\n')}`;
       };
       labelText.addEventListener('click', selectLabelEdge);
       if (labelBackground) labelBackground.addEventListener('click', selectLabelEdge);
+      const showLabelContent = (event) => {
+        const target = getEventTargetElement(event);
+        if ((event.pointerType && event.pointerType !== 'mouse') || event.buttons
+            || inlineEditActive || edgeLabelDragState || waveSelectionDrag
+            || (target && target.closest('[data-parameter-hint]'))) {
+          hideWaveCellTooltip();
+          return;
+        }
+        const content = String(labelText.textContent || '').trim();
+        if (content) showWaveContentTooltip('连接线标签', content, event);
+        else hideWaveCellTooltip();
+      };
+      [labelText, labelBackground].filter(Boolean).forEach((element) => {
+        if (element.dataset.vwdContentHoverBound === '1') return;
+        element.dataset.vwdContentHoverBound = '1';
+        element.addEventListener('pointermove', showLabelContent, { passive: true });
+        element.addEventListener('pointerleave', hideWaveCellTooltip);
+        element.addEventListener('pointerdown', hideWaveCellTooltip);
+      });
     }
 
     function attachEdgeInteractivity(jsonText, parsedSource) {
@@ -12038,7 +12128,7 @@ ${lines.join('\n')}`;
       return getWaveDataSlots(value).find((slot) => slot.col === slotCol) || null;
     }
 
-    function getWaveCellHoverValue(signal, columnIndex) {
+    function getWaveCellHoverValue(signal, columnIndex, dataOnly) {
       const signalValue = signal && typeof signal === 'object' ? signal : {};
       const scope = signalValue.scope && typeof signalValue.scope === 'object'
         ? signalValue.scope
@@ -12046,20 +12136,36 @@ ${lines.join('\n')}`;
       const sampleValues = Array.isArray(scope.values)
         ? scope.values
         : (Array.isArray(scope.samples) ? scope.samples : null);
-      let value = getBigWaveApi()?.sparsePointData(signalValue)
+      const sparse = getBigWaveApi()?.sparsePointData(signalValue);
+      let value = sparse
         ? getBigWaveApi().scopeValueAtColumn(signalValue, columnIndex) : undefined;
+      const wave = String(signalValue.wave || '');
+      let dataColumn = columnIndex;
+      if (dataOnly) {
+        if (sparse) {
+          const text = String(value == null ? '' : value);
+          if (!text.trim() || /^(x|z)$/i.test(text)
+              || (!scope.sparseImport.data && /^[01]$/.test(text))) return null;
+        } else {
+          if (columnIndex < 0 || columnIndex >= wave.length) return null;
+          while (dataColumn > 0 && (wave[dataColumn] === '.' || wave[dataColumn] === '|')) dataColumn--;
+          if (!/[2-9=]/.test(wave[dataColumn])) return null;
+        }
+      }
       if (sampleValues) {
         const sampleStep = Number(scope.sampleStep) > 0 ? Number(scope.sampleStep) : 1;
         const sampleIndex = Math.floor(Math.max(0, columnIndex) / sampleStep + 1e-9);
         if (sampleIndex >= 0 && sampleIndex < sampleValues.length) {
           value = sampleValues[sampleIndex];
-          if (value == null || value === '') value = 'x';
+          if (value == null || value === '') {
+            if (dataOnly) return null;
+            value = 'x';
+          }
         }
       }
 
-      const wave = String(signalValue.wave || '');
       if (value === undefined) {
-        const slot = getWaveDataSlotAtColumn(wave, columnIndex);
+        const slot = getWaveDataSlotAtColumn(wave, dataOnly ? dataColumn : columnIndex);
         if (slot) {
           const data = normalizeWaveDataValues(signalValue.data);
           if (slot.dataIdx < data.length && data[slot.dataIdx] !== '') {
@@ -12067,6 +12173,7 @@ ${lines.join('\n')}`;
           }
         }
       }
+      if (dataOnly && (value == null || !String(value).trim())) return null;
       if (value === undefined) {
         let sourceColumn = Math.min(Math.max(0, columnIndex), Math.max(0, wave.length - 1));
         while (sourceColumn > 0 && (wave[sourceColumn] === '.' || wave[sourceColumn] === '|')) {
@@ -12111,10 +12218,15 @@ ${lines.join('\n')}`;
     }
 
     function showWaveCellTooltip(signal, columnIndex, event) {
-      const tooltip = ensureWaveCellTooltip();
+      const value = getWaveCellHoverValue(signal, columnIndex, true);
+      if (value === null) { hideWaveCellTooltip(); return; }
       const name = String(signal && signal.name || '').trim() || '未命名信号';
-      const value = getWaveCellHoverValue(signal, columnIndex);
       const valueText = '第 ' + (columnIndex + 1) + ' 列 · ' + value;
+      showWaveContentTooltip(name, valueText, event);
+    }
+
+    function showWaveContentTooltip(name, valueText, event) {
+      const tooltip = ensureWaveCellTooltip();
       const contentKey = name + '\u0000' + valueText;
       const contentChanged = contentKey !== waveCellTooltipContentKey;
       if (contentChanged) {
@@ -14327,7 +14439,7 @@ ${lines.join('\n')}`;
             }
             const target = hover.target;
             if (target && target.closest(
-              'text.info, .wave-name-click-zone, .wave-describe-text, .wave-text-edit-overlay'
+              'text.info, .wave-name-click-zone, .wave-describe-text, .wave-text-edit-overlay, [data-parameter-hint]'
             )) {
               hideWaveCellTooltip();
               return;
@@ -16037,6 +16149,7 @@ ${lines.join('\n')}`;
           if (!stored) throw new Error('链接指定的波形图不存在或已被删除');
           editingWaveDocumentName = stored.name;
           activeTagName = stored.name;
+          activateEditorHistoryContext(stored.name);
           setEditorValue(stored.content, { clearCodeMirrorHistory: true });
           setEditorHistoryBaseline(stored.content);
           updateScopeLibraryLabel();
@@ -16988,6 +17101,7 @@ ${lines.join('\n')}`;
         currentWaveLibraryFile = fileName || currentWaveLibraryFile;
         currentWaveLibraryPath = bundle.sourcePath || '';
         currentWaveLibraryId = String(bundle.libraryId || currentWaveLibraryId || '');
+        if (editorHistoryLibraryId !== currentWaveLibraryId) resetEditorHistory();
         if (currentWaveLibraryId && !requestedLibraryId) {
           const url = new URL(window.location.href);
           url.searchParams.set('libraryId', currentWaveLibraryId);
@@ -17031,6 +17145,7 @@ ${lines.join('\n')}`;
         if (scopeWaveViewActive && preferred) {
           editingWaveDocumentName = preferred.name;
           activeTagName = preferred.name;
+          activateEditorHistoryContext(preferred.name);
         } else if (preferred) openWaveDocumentForEditing(preferred.name, { immediate: true });
         else {
           if (!scopeWaveViewActive) {
@@ -19859,10 +19974,16 @@ ${lines.join('\n')}`;
     }
 
     function captureWaveLibrarySnapshot() {
+      if (!isApplyingHistory) {
+        checkpointDirectJsonEdit('before-wave-library-change');
+        saveCurrentWaveDocumentBeforeSwitch();
+      }
       return {
+        libraryId: currentWaveLibraryId,
         // Wave document fields are immutable strings/primitives. Shallow copies
         // preserve snapshot isolation without duplicating every JSON string.
         savedTags: cloneWaveDocumentSnapshots(savedTags),
+        documentOrder: savedTags.map((tag) => tag.name),
         customNodes: cloneWaveLibrarySnapshotValue(collectCustomNavNodes(navTreeState || { children: [] })),
         rootDocuments: cloneWaveLibrarySnapshotValue(
           navTreeState && Array.isArray(navTreeState.documents) ? navTreeState.documents : []
@@ -19871,16 +19992,78 @@ ${lines.join('\n')}`;
         selectedNavDocumentName,
         editingWaveDocumentName,
         activeTagName,
-        editorValue: editor.value,
         selectionStart: editor.selectionStart,
         selectionEnd: editor.selectionEnd
       };
     }
 
-    function restoreWaveLibrarySnapshot(snapshot) {
-      if (!snapshot) return false;
+    function sameHistoryValue(left, right) {
+      return left === right || (typeof left === 'object' && typeof right === 'object'
+        && JSON.stringify(left) === JSON.stringify(right));
+    }
+
+    function waveHistoryDocumentFields(left, right) {
+      const ignored = new Set(['revision', 'savedAt', 'titleCache', 'descriptionCache', 'contentLength', 'deferred']);
+      if (left && right && (left.deferred || right.deferred)) ignored.add('content');
+      return [...new Set([...Object.keys(left || {}), ...Object.keys(right || {})])]
+        .filter((key) => !ignored.has(key) && !sameHistoryValue(left && left[key], right && right[key]));
+    }
+
+    function waveHistoryTreeSignature(nodes, documents) {
+      return JSON.stringify([nodes || [], documents || []], (key, value) => key === 'expanded' ? undefined : value);
+    }
+
+    function restoreWaveLibrarySnapshot(snapshot, expected) {
+      if (!snapshot || !expected || snapshot.libraryId !== currentWaveLibraryId
+          || expected.libraryId !== currentWaveLibraryId) return false;
       const previousByName = new Map(savedTags.map((tag) => [tag.name, tag]));
-      savedTags = (snapshot.savedTags || []).map(normalizeSavedTag).filter(Boolean);
+      const expectedByName = new Map(expected.savedTags.map((tag) => [tag.name, tag]));
+      const targetByName = new Map(snapshot.savedTags.map((tag) => [tag.name, tag]));
+      const changes = new Map();
+      for (const name of new Set([...expectedByName.keys(), ...targetByName.keys()])) {
+        const from = expectedByName.get(name), to = targetByName.get(name), current = previousByName.get(name);
+        if (!from || !to) {
+          if (from ? !current || from.deferred && !current.deferred
+              || waveHistoryDocumentFields(from, current).length : !!current) {
+            setStatus(false, '该波形图已有后续修改，已停止撤销以保护内容');
+            vwdDebugLog('history', { phase: 'library-restore-conflict', documentName: name });
+            return false;
+          }
+          changes.set(name, to ? normalizeSavedTag(to) : null);
+          continue;
+        }
+        const fields = waveHistoryDocumentFields(from, to);
+        if (!fields.length) continue;
+        if (!current || fields.some((key) => !sameHistoryValue(current[key], from[key]))) {
+          setStatus(false, '该波形图已有后续修改，已停止撤销以保护内容');
+          vwdDebugLog('history', { phase: 'library-restore-conflict', documentName: name });
+          return false;
+        }
+        const restored = Object.assign({}, current);
+        fields.forEach((key) => { restored[key] = to[key]; });
+        restored.savedAt = new Date().toISOString();
+        if (fields.includes('content')) {
+          restored.titleCache = ''; restored.descriptionCache = '';
+          restored.contentLength = restored.content.length; restored.deferred = false;
+        }
+        changes.set(name, restored);
+      }
+      const treeChanged = waveHistoryTreeSignature(snapshot.customNodes, snapshot.rootDocuments)
+        !== waveHistoryTreeSignature(expected.customNodes, expected.rootDocuments);
+      if (treeChanged && waveHistoryTreeSignature(collectCustomNavNodes(navTreeState), navTreeState.documents)
+          !== waveHistoryTreeSignature(expected.customNodes, expected.rootDocuments)) {
+        setStatus(false, '目录已有其他修改，已停止撤销以保护内容');
+        return false;
+      }
+      // Apply only this operation's delta. Unrelated documents may have newer edits.
+      savedTags = savedTags.filter((tag) => !changes.has(tag.name) || changes.get(tag.name))
+        .map((tag) => changes.get(tag.name) || tag);
+      snapshot.savedTags.forEach((tag, index) => {
+        if (!previousByName.has(tag.name) && changes.get(tag.name)) {
+          const position = snapshot.documentOrder ? snapshot.documentOrder.indexOf(tag.name) : index;
+          savedTags.splice(Math.min(position, savedTags.length), 0, changes.get(tag.name));
+        }
+      });
       rebuildSavedTagIndex();
       const restoredNames = new Set(savedTags.map((tag) => tag.name));
       previousByName.forEach((_tag, name) => {
@@ -19890,39 +20073,56 @@ ${lines.join('\n')}`;
         }
       });
       savedTags.forEach((tag) => {
-        const previous = previousByName.get(tag.name);
-        if (!previous || singleWaveSyncSignature(previous) !== singleWaveSyncSignature(tag)) {
-          if (!tag.deferred) dirtyWaveDocumentNames.add(tag.name);
-        }
+        if (changes.has(tag.name) && !tag.deferred) dirtyWaveDocumentNames.add(tag.name);
         deletedWaveDocumentNames.delete(tag.name);
       });
       persistSavedTags();
-      saveNavCustomTreeToStorage(snapshot.customNodes || [], snapshot.rootDocuments || []);
+      if (treeChanged) saveNavCustomTreeToStorage(snapshot.customNodes || [], snapshot.rootDocuments || []);
+      rebuildNavTreeStateFromJson(editor.value);
 
-      selectedNavNodeId = snapshot.selectedNavNodeId || 'nav-root';
-      selectedNavDocumentName = snapshot.selectedNavDocumentName || null;
-      editingWaveDocumentName = snapshot.editingWaveDocumentName || null;
-      activeTagName = snapshot.activeTagName || null;
-      setEditorValue(snapshot.editorValue || getDefaultJson(), { clearCodeMirrorHistory: true });
+      const previousActive = editingWaveDocumentName;
+      const previousSelection = [editor.selectionStart, editor.selectionEnd];
+      const active = getSavedTagByName(previousActive) || getSavedTagByName(snapshot.editingWaveDocumentName) || savedTags[0];
+      editingWaveDocumentName = active ? active.name : null;
+      activeTagName = editingWaveDocumentName;
+      if (!getSavedTagByName(selectedNavDocumentName)) selectedNavDocumentName = editingWaveDocumentName;
+      activateEditorHistoryContext(editingWaveDocumentName);
+      setEditorValue(active && !active.deferred ? active.content : getDefaultJson(), { clearCodeMirrorHistory: true });
       setEditorHistoryBaseline(editor.value);
+      const selection = previousActive === editingWaveDocumentName ? previousSelection
+        : [snapshot.selectionStart || 0, snapshot.selectionEnd || 0];
       setEditorSelection(
-        Math.min(snapshot.selectionStart || 0, editor.value.length),
-        Math.min(snapshot.selectionEnd || 0, editor.value.length),
+        Math.min(selection[0], editor.value.length),
+        Math.min(selection[1], editor.value.length),
         false
       );
       updateLineNumbers();
       syncLineNumberScroll();
       saveEditorJsonToStorage(editor.value);
 
-      rebuildNavTreeStateFromJson(editor.value);
       renderWaveform(editor.value);
       renderNavTree();
       renderWaveLibrary();
+      if (active && active.deferred) {
+        editingWaveDocumentName = null;
+        openWaveDocumentForEditing(active.name, { immediate: true });
+      }
       return true;
     }
 
     function pushWaveLibraryHistory(before, after) {
-      checkpointDirectJsonEdit('before-wave-library-change');
+      if (before.libraryId !== currentWaveLibraryId || after.libraryId !== currentWaveLibraryId) return;
+      const beforeByName = new Map(before.savedTags.map((tag) => [tag.name, tag]));
+      const afterByName = new Map(after.savedTags.map((tag) => [tag.name, tag]));
+      const changedNames = new Set([...beforeByName.keys(), ...afterByName.keys()].filter((name) => {
+        const left = beforeByName.get(name), right = afterByName.get(name);
+        return !left || !right || waveHistoryDocumentFields(left, right).length;
+      }));
+      if (!changedNames.size && waveHistoryTreeSignature(before.customNodes, before.rootDocuments)
+          === waveHistoryTreeSignature(after.customNodes, after.rootDocuments)) return;
+      // Directory history must not retain old JSON for every unaffected document.
+      before.savedTags = before.savedTags.filter((tag) => changedNames.has(tag.name));
+      after.savedTags = after.savedTags.filter((tag) => changedNames.has(tag.name));
       waveLibraryUndoStack.push({ before, after, sequence: nextHistorySequence() });
       if (waveLibraryUndoStack.length > 20) waveLibraryUndoStack.shift();
       waveLibraryRedoStack = [];
@@ -19931,6 +20131,21 @@ ${lines.join('\n')}`;
     }
 
     function deleteSavedTag(name) {
+      const existing = getSavedTagByName(name);
+      if (!existing) return false;
+      if (existing.deferred) {
+        const libraryId = currentWaveLibraryId;
+        setStatus(true, '正在读取波形图，保留完整内容后再删除');
+        void ensureWaveDocumentLoaded(name).then((loaded) => {
+          if (libraryId !== currentWaveLibraryId || !loaded) return;
+          if (deleteSavedTag(name)) setStatus(true, '已删除波形图，可通过撤销恢复');
+        }).catch((error) => {
+          setStatus(false, '未删除波形图：无法读取完整内容以供撤销');
+          vwdDebugLog('history', { phase: 'delete-document-load-error', documentName: name, message: error.message });
+        });
+        return false;
+      }
+      commitOpenTextEditors('before-document-delete');
       const before = captureWaveLibrarySnapshot();
       const idx = findSavedTagIndex(name);
       if (idx < 0) return false;
@@ -20049,6 +20264,8 @@ ${lines.join('\n')}`;
     function saveCurrentWaveDocumentBeforeSwitch() {
       const name = editingWaveDocumentName;
       if (!name) return true;
+      checkpointDirectJsonEdit('before-document-switch');
+      compactPendingEditorHistory(editor.value);
       const documentEntry = getSavedTagByName(name);
       if (!documentEntry || currentStateMatchesTag(documentEntry)) return true;
       const saved = upsertSavedTag(name, getCurrentStateSnapshot(), {
@@ -20329,7 +20546,7 @@ ${lines.join('\n')}`;
       const metrics = opts.cached ? opts.cached.metrics
         : meta.source && getBigWaveApi() ? getBigWaveApi().measureSource(meta.source) : null;
 
-      resetEditorHistory();
+      activateEditorHistoryContext(name);
       pendingEditorHistoryEntry = null;
       undoBurstCaptured = false;
       flushUndoDebounce();
@@ -20880,6 +21097,7 @@ ${lines.join('\n')}`;
     function updateUndoRedoButtons() {
       const btnUndo = document.getElementById('btn-undo');
       const btnRedo = document.getElementById('btn-redo');
+      if (editorHistoryBusy) { btnUndo.disabled = true; btnRedo.disabled = true; return; }
       if (window.VisualWaveDromParameters.page() === 'parameters') {
         const history = window.VisualWaveDromParameters.historyState();
         btnUndo.disabled = !history.canUndo; btnRedo.disabled = !history.canRedo;
@@ -20930,9 +21148,8 @@ ${lines.join('\n')}`;
       return getHistorySequence(stack[stack.length - 1]);
     }
 
-    function getNextRedoSequence(stack) {
-      if (!stack.length) return Number.POSITIVE_INFINITY;
-      return getHistorySequence(stack[stack.length - 1]);
+    function getLastRedoOrder(stack) {
+      return stack.length ? stack[stack.length - 1].restoreOrder || 0 : -1;
     }
 
     function syncEditingWaveDocumentAfterHistory() {
@@ -20955,110 +21172,95 @@ ${lines.join('\n')}`;
 
     async function undo() {
       if (window.VisualWaveDromParameters.page() === 'parameters') { window.VisualWaveDromParameters.undo(); return; }
-      commitOpenTextEditors('before-undo');
-      checkpointDirectJsonEdit('before-undo');
-      const editorSequence = getLastHistorySequence(undoStack);
-      const librarySequence = getLastHistorySequence(waveLibraryUndoStack);
-      if (librarySequence > editorSequence) {
-        const entry = waveLibraryUndoStack.pop();
-        waveLibraryRedoStack.push(entry);
-        isApplyingHistory = true;
-        try {
-          restoreWaveLibrarySnapshot(entry.before);
-        } finally {
-          isApplyingHistory = false;
-        }
-        setStatus(true, '已撤销波形库操作');
-        vwdDebugLog('history', { phase: 'undo-library-operation', sequence: getHistorySequence(entry) });
-        updateUndoRedoButtons();
-        return;
-      }
-      if (undoStack.length === 0) return;
-      flushUndoDebounce();
-      undoBurstCaptured = false;
-      const entry = undoStack.at(-1);
-      const sourceContent = editor.value;
-      let targetContent;
-      try { targetContent = entry.archive ? await editorUndoArchive.read(entry.archive) : getEditorHistoryContent(entry, sourceContent); }
-      catch (_error) { setStatus(false, '无法读取撤销缓存，当前波形未改变'); return; }
-      if (editor.value !== sourceContent || undoStack.at(-1) !== entry) return;
-      if (targetContent === null) {
-        setStatus(false, '撤销记录与当前 JSON 不匹配，已保留当前内容');
-        updateUndoRedoButtons();
-        return;
-      }
-      discardEditorHistory([undoStack.pop()]);
-      pendingEditorHistoryEntry = null;
-      isApplyingHistory = true;
-      try {
-        redoStack.push(createInverseEditorHistoryEntry(entry, editor.value, targetContent));
-        trimEditorHistory();
-        setEditorValue(targetContent, { clearCodeMirrorHistory: true });
-        setEditorHistoryBaseline(editor.value);
-        updateLineNumbers();
-        renderWaveform(editor.value);
-        saveEditorJsonToStorage(editor.value);
-        syncEditingWaveDocumentAfterHistory();
-      } finally {
-        isApplyingHistory = false;
-      }
-      setStatus(true, '已撤销 JSON 修改');
-      vwdDebugLog('history', { phase: 'undo-editor', sequence: getHistorySequence(entry), undoDepth: undoStack.length });
-      updateUndoRedoButtons();
+      return applyWaveHistory(false);
     }
 
     async function redo() {
       if (window.VisualWaveDromParameters.page() === 'parameters') { window.VisualWaveDromParameters.redo(); return; }
-      commitOpenTextEditors('before-redo');
-      checkpointDirectJsonEdit('before-redo');
-      const editorSequence = getNextRedoSequence(redoStack);
-      const librarySequence = getNextRedoSequence(waveLibraryRedoStack);
-      if (librarySequence < editorSequence) {
-        const entry = waveLibraryRedoStack.pop();
-        waveLibraryUndoStack.push(entry);
-        isApplyingHistory = true;
-        try {
-          restoreWaveLibrarySnapshot(entry.after);
-        } finally {
-          isApplyingHistory = false;
-        }
-        setStatus(true, '已重做波形库操作');
-        vwdDebugLog('history', { phase: 'redo-library-operation', sequence: getHistorySequence(entry) });
-        updateUndoRedoButtons();
-        return;
-      }
-      if (redoStack.length === 0) return;
-      flushUndoDebounce();
-      undoBurstCaptured = false;
-      const entry = redoStack.at(-1);
-      const sourceContent = editor.value;
-      let targetContent;
-      try { targetContent = entry.archive ? await editorUndoArchive.read(entry.archive) : getEditorHistoryContent(entry, sourceContent); }
-      catch (_error) { setStatus(false, '无法读取重做缓存，当前波形未改变'); return; }
-      if (editor.value !== sourceContent || redoStack.at(-1) !== entry) return;
-      if (targetContent === null) {
-        setStatus(false, '重做记录与当前 JSON 不匹配，已保留当前内容');
-        updateUndoRedoButtons();
-        return;
-      }
-      discardEditorHistory([redoStack.pop()]);
-      pendingEditorHistoryEntry = null;
-      isApplyingHistory = true;
+      return applyWaveHistory(true);
+    }
+
+    async function applyWaveHistory(isRedo) {
+      if (editorHistoryBusy) return;
+      editorHistoryBusy = true;
+      const action = isRedo ? '重做' : '撤销';
       try {
-        undoStack.push(createInverseEditorHistoryEntry(entry, editor.value, targetContent));
-        trimEditorHistory();
+        commitOpenTextEditors(isRedo ? 'before-redo' : 'before-undo');
+        checkpointDirectJsonEdit(isRedo ? 'before-redo' : 'before-undo');
+        if (!saveCurrentWaveDocumentBeforeSwitch()) return;
+        const sourceStack = isRedo ? redoStack : undoStack;
+        const destinationStack = isRedo ? undoStack : redoStack;
+        const librarySource = isRedo ? waveLibraryRedoStack : waveLibraryUndoStack;
+        const libraryDestination = isRedo ? waveLibraryUndoStack : waveLibraryRedoStack;
+        const editorSequence = isRedo ? getLastRedoOrder(sourceStack) : getLastHistorySequence(sourceStack);
+        const librarySequence = isRedo ? getLastRedoOrder(librarySource) : getLastHistorySequence(librarySource);
+        updateUndoRedoButtons();
+        if (librarySequence > editorSequence) {
+          const entry = librarySource.at(-1);
+          isApplyingHistory = true;
+          if (!restoreWaveLibrarySnapshot(isRedo ? entry.after : entry.before, isRedo ? entry.before : entry.after)) return;
+          librarySource.pop();
+          if (!isRedo) entry.restoreOrder = ++historyRestoreSequence;
+          libraryDestination.push(entry);
+          setStatus(true, '已' + action + '波形库操作');
+          vwdDebugLog('history', { phase: isRedo ? 'redo-library-operation' : 'undo-library-operation',
+            libraryId: currentWaveLibraryId, sequence: getHistorySequence(entry) });
+          return;
+        }
+        if (!sourceStack.length) return;
+        flushUndoDebounce();
+        undoBurstCaptured = false;
+        const entry = sourceStack.at(-1);
+        const contextKey = editorHistoryContextKey;
+        const contextRevision = editorHistoryContextRevision;
+        const sourceContent = editor.value;
+        if (entry.contextKey !== contextKey || entry.historyDiscarded) return;
+        let targetContent;
+        if (entry.archive) {
+          if (entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) targetContent = null;
+          else targetContent = await editorUndoArchive.read(entry.archive);
+        } else targetContent = getEditorHistoryContent(entry, sourceContent);
+        // Reads can finish after a document/library switch, including equal-JSON documents.
+        flushCodeMirrorToTextarea('history-read-complete');
+        if (contextKey !== editorHistoryContextKey || contextRevision !== editorHistoryContextRevision
+            || sourceStack !== (isRedo ? redoStack : undoStack)
+            || sourceStack.at(-1) !== entry || editor.value !== sourceContent || entry.historyDiscarded) {
+          vwdDebugLog('history', { phase: 'restore-cancelled', reason: 'context-or-content-changed' });
+          return;
+        }
+        if (targetContent === null || typeof targetContent !== 'string') {
+          setStatus(false, action + '记录与当前 JSON 不匹配，已保留当前内容和记录');
+          vwdDebugLog('history', { phase: 'restore-refused', reason: 'source-mismatch',
+            documentName: editingWaveDocumentName, libraryId: currentWaveLibraryId,
+            sequence: getHistorySequence(entry) });
+          return;
+        }
+        const inverse = createInverseEditorHistoryEntry(entry, sourceContent, targetContent);
+        if (!isRedo) inverse.restoreOrder = ++historyRestoreSequence;
+        isApplyingHistory = true;
         setEditorValue(targetContent, { clearCodeMirrorHistory: true });
         setEditorHistoryBaseline(editor.value);
+        sourceStack.pop();
+        destinationStack.push(inverse);
+        discardEditorHistory([entry]);
+        pendingEditorHistoryEntry = null;
+        trimEditorHistory();
         updateLineNumbers();
         renderWaveform(editor.value);
         saveEditorJsonToStorage(editor.value);
         syncEditingWaveDocumentAfterHistory();
+        setStatus(true, '已' + action + ' JSON 修改');
+        vwdDebugLog('history', { phase: isRedo ? 'redo-editor' : 'undo-editor',
+          documentName: editingWaveDocumentName, libraryId: currentWaveLibraryId,
+          sequence: getHistorySequence(entry), undoDepth: undoStack.length, redoDepth: redoStack.length });
+      } catch (error) {
+        setStatus(false, action + '未完成，未丢弃待恢复记录');
+        vwdDebugLog('history', { phase: 'restore-error', action, message: error.message });
       } finally {
         isApplyingHistory = false;
+        editorHistoryBusy = false;
+        updateUndoRedoButtons();
       }
-      setStatus(true, '已重做 JSON 修改');
-      vwdDebugLog('history', { phase: 'redo-editor', sequence: getHistorySequence(entry), redoDepth: redoStack.length });
-      updateUndoRedoButtons();
     }
 
     function initEditor() {

@@ -1,0 +1,23 @@
+{
+  "title": "请求与应答时序",
+  "head": {
+    "text": "请求发出后 2 cycle 应答",
+    "tick": 0
+  },
+  "signal": [
+    { "name": "clk", "wave": "p..........." },
+    { "name": "rst_n", "wave": "0.1........." },
+    [
+      "接口",
+      [
+        "控制",
+        { "name": "req", "wave": "0..1....0...", "node": "...a........" },
+        { "name": "ack", "wave": "0....1..0...", "node": ".....b......" }
+      ],
+      { "name": "data", "wave": "x..3....x...", "data": ["D0\n0x2A"] }
+    ]
+  ],
+  "edge": ["a->b delay=2"],
+  "description": "每列为 1 cycle，总计 12 cycle，范围 [0, 12)。\n复位于 cycle 2 释放；req 在 [3, 8) 有效，ack 在 [5, 8) 有效；data 在 [3, 8) 显示 D0。",
+  "config": { "hscale": 1 }
+}
