@@ -1621,6 +1621,33 @@ Time(1fs)   valid   data[13:0]
 Linux 图形文件选择器不可用时，可按界面提示编辑路径并点击 **保存到此路径**。保存预设不保存波形库，导入结果仍需单独保存波形库。
 
 <a id="scope"></a>
+<a id="import-npy"></a>
+### 9.17 NPY 文件
+
+预设的 `grepKeys` 可直接匹配 `.npy`，不需要转 TXT 或 CSV：
+
+```json
+{"paths": [{"usrGen": {"folder": ".", "grepKeys": "^capture\\.npy$", "name": "capture"}}]}
+```
+
+搜索结果显示数据类型、shape 和每时刻的元素数量；点击 **展开** 可预览解码后的数值、总时间点数及指定行范围，不显示二进制原文。
+
+| 数组形状 | 导入结果 |
+| --- | --- |
+| `(N,)`、`(N, 1)` | N 个时间点的单个信号，默认从 cycle 0 自动编号 |
+| `(N, M)` | N 个时间点，每点 M 个元素；使用已有数组机制，时序图中为 `name_0` 等，示波器中可展开数组 |
+| `(N, A, B, ...)` | 第一维为时间，后续维度按 C 顺序展开为每时刻的数组 |
+| 标量 `()` | 一个时间点 |
+| 复数数组 | 拆为 `_I`、`_Q`；数组元素如 `capture_I_0`、`capture_Q_0` |
+
+例如 `(1, 70000)` 表示一个时刻的 70000 个元素，不是 70000 cycle。需要单信号时请先保存为 `(70000,)`。每时刻最多支持 10000 个元素，超过 30 个元素沿用导入确认警告。
+
+默认不把二维数组第一列猜成序号。确实含序号时勾选 **第一列为序号**，或设置 `usrGen.hasSeq: true`；其余列作为数据。序号须为非负整数、单调递增，可不连续；缺口沿用前值，首尾未知保持 `x`，大起始序号沿用稀疏存储。NPY 没有标题行，不使用 CSV 标题和选列配置。
+
+支持布尔、8～64 位整数、float16/32/64 和 complex64/128，支持大小端及 C/Fortran 存储；NaN/Inf 作为未知，超出 JavaScript 精确整数范围的整数保留为文本标签。不读取 object/pickle、结构化数组或 NPZ。格式依据 [NumPy NPY 规范](https://numpy.org/doc/stable/reference/generated/numpy.lib.format.html)。
+
+本机服务使用的 **Python 环境** 需安装兼容该 Python 版本的 `numpy`；文本导入不新增此依赖。可用该 Python 执行 `python -m pip install numpy` 安装，环境不同时需将 `python` 换成服务所用解释器。仅双击 HTML 不支持本地 Python 解析。更新后请重新运行 BAT/SH，以载入新服务。
+
 ## 10. 示波器窗口
 
 <a id="scope-open"></a>

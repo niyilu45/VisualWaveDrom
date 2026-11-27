@@ -110,6 +110,8 @@ def _parse_index(value, line_number):
 
 def _normalize_value(value, options):
     raw = str(value).strip()
+    if options.get("npyData") and raw == "x":
+        return "x", ""
     value_table = options.get("tbl")
     if value_table is not None:
         if not isinstance(value_table, dict):
@@ -692,6 +694,8 @@ def _complete_scalar_signal(parsed_signal, points, options):
     all_numeric = True
     for point in points:
         try:
+            if opts.get("npyData") and re.match(r"^[+-]?\d+$", str(point["value"])) and abs(int(point["value"])) > 9007199254740991:
+                raise ValueError("retain large NPY integers as exact data labels")
             number = float(point["value"])
             if number != number or number in (float("inf"), float("-inf")):
                 raise ValueError("non-finite number")
@@ -834,7 +838,7 @@ def _complete_indexed_array(parsed_signal, options):
             elements[offset].append(points[start + offset])
         start = end
 
-    complex_detected = any(_complex_components(point["value"]) is not None for point in points)
+    complex_detected = bool(parsed_signal.get("complexType")) or any(_complex_components(point["value"]) is not None for point in points)
     component_base = dict(parsed_signal, repeatedIndex=False)
     element_options = dict(options, arrayElement=True)
     completed = [
@@ -847,12 +851,16 @@ def _complete_indexed_array(parsed_signal, options):
         "pointCount": len(elements[0]),
         "firstIndex": points[0]["index"],
         "lastIndex": points[-1]["index"],
-        "explicitIndex": True
+        "explicitIndex": bool(parsed_signal.get("explicitIndex"))
     }
 
 
 def complete_previous_value(parsed_signal, options=None, force_complex=False):
     opts = dict(options or {})
+    if parsed_signal.get("npyData"):
+        opts["npyData"] = True
+        opts["valueMode"] = "data"
+    force_complex = force_complex or bool(parsed_signal.get("complexType"))
     if isinstance(parsed_signal, dict) and parsed_signal.get("repeatedIndex"):
         return _complete_indexed_array(parsed_signal, opts)
     points = _validated_points(parsed_signal, opts)
@@ -913,7 +921,25 @@ def complete_previous_value(parsed_signal, options=None, force_complex=False):
     }
 
 
+def parse_npy_data(file_path, options=None):
+    from npyProc import parse_npy
+    try:
+        return parse_npy(file_path, options or {})
+    except ValueError as error:
+        raise FileProcError(str(error))
+
+
+def preview_npy_data(file_path, options=None):
+    from npyProc import preview_npy
+    try:
+        return preview_npy(file_path, options or {})
+    except ValueError as error:
+        raise FileProcError(str(error))
+
+
 FILE_PARSERS = {
+    "parse_npy_data": parse_npy_data,
+    "preview_npy_data": preview_npy_data,
     "parse_index_data": parse_index_data,
     "parse_csv_index_data": parse_csv_index_data,
     "parse_tsv_index_data": parse_tsv_index_data,
@@ -1054,6 +1080,9 @@ def main(argv=None):
     if not isinstance(options, dict):
         raise FileProcError("options-json must contain an object")
     parsed_signal = parser_function(args.file, options)
+    if parsed_signal.get("npyPreview"):
+        sys.stdout.write(json.dumps(parsed_signal, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return 0
     if parsed_signal.get("tableDetected"):
         completed_signals = []
         complex_signal_names = []

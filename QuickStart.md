@@ -418,6 +418,16 @@ Cycle,CurSt,SigA
 - 想下次复用：**保存预设**保存解析和公式配置；**保存波形库**保存实际导入的数据，二者不能互相代替。
 
 <a id="scope-hands-on"></a>
+### 12.9 导入 NPY 数组
+
+数据目录选择 `inc/import/Data/QuickStart`，预设选择 [07-npy.json](inc/import/SchemeCollection/QuickStart/07-npy.json)，搜索后展开 `capture.npy`，核对后确定导入。示例为 8 个从 0 到 7 的数值。
+
+```json
+{"paths": [{"usrGen": {"folder": ".", "grepKeys": "^capture\\.npy$", "name": "capture"}}]}
+```
+
+第一维是时间：`(N,)` 为单信号，`(N,M)` 为每时刻 M 个元素的数组，复数自动拆 I/Q。默认自动编号，需要时再勾选第一列为序号。服务的 Python 需安装 NumPy；详细规则见 [NPY 文件](ReadMe.md#import-npy)。
+
 ## 13. 示波器：查看、计算和简化数据
 
 导入完成后，点击这张图框上的 **示波器**。

@@ -189,6 +189,7 @@ type collectionSearchEntry struct {
 	PreviewColumns   []string                 `json:"previewColumns,omitempty"`
 	PreviewRows      [][]string               `json:"previewRows,omitempty"`
 	PreviewTruncated bool                     `json:"previewTruncated,omitempty"`
+	NPY              map[string]any           `json:"npy,omitempty"`
 	AutoGenChanged   bool                     `json:"autoGenChanged,omitempty"`
 	Status           string                   `json:"status"`
 	Message          string                   `json:"message,omitempty"`
@@ -2313,7 +2314,15 @@ func prepareCollectionEntry(
 	rule collectionPresetPath,
 	match collectionFileMatch,
 	forcedHeaderRow int,
+	managers ...*importManager,
 ) (collectionPresetPath, collectionSearchEntry, error) {
+	if isNPYFile(match.Path) {
+		var manager *importManager
+		if len(managers) > 0 {
+			manager = managers[0]
+		}
+		return prepareNPYCollectionEntry(rule, match, manager)
+	}
 	lines, err := readCollectionPreviewLines(match.Path)
 	if err != nil {
 		return rule, collectionSearchEntry{}, err
@@ -2475,6 +2484,7 @@ func searchCollectionFiles(
 	preset collectionPreset,
 	variables map[string]string,
 	runner collectionRegexSearchRunner,
+	managers ...*importManager,
 ) (collectionSearchResult, error) {
 	startedAt := time.Now()
 	rootPath, err := resolveCollectionRoot(rawRootPath, baseDir)
@@ -2633,7 +2643,7 @@ func searchCollectionFiles(
 			runtimeRule.Name = collectionDefaultSignalName(entry.Matches[0].FileName) + entry.NameSuffix
 		}
 		preparedRule, preparedEntry, prepareErr := prepareCollectionEntry(
-			runtimeRule, entry.Matches[0], 0)
+			runtimeRule, entry.Matches[0], 0, managers...)
 		if prepareErr != nil {
 			entry.Status = "config-error"
 			entry.Message = prepareErr.Error()
@@ -2665,6 +2675,7 @@ func searchCollectionFiles(
 		entry.PreviewColumns = preparedEntry.PreviewColumns
 		entry.PreviewRows = preparedEntry.PreviewRows
 		entry.PreviewTruncated = preparedEntry.PreviewTruncated
+		entry.NPY = preparedEntry.NPY
 		entry.AutoGenChanged = preparedEntry.AutoGenChanged
 		result.ResultCount++
 	}
@@ -2862,6 +2873,9 @@ func (s *service) parseCollectionEntry(
 		}
 	}
 	rule.Name = entry.Name
+	if isNPYFile(sourcePath) {
+		return s.parseNPYCollectionEntry(ctx, rule, entry, match)
+	}
 	preparedRule, preparedEntry, err := prepareCollectionEntry(rule, match, 0)
 	if err != nil {
 		return collectionImportEntryResult{err: fmt.Errorf("%s: %w", match.RelativePath, err)}
@@ -3354,7 +3368,7 @@ func (s *service) previewCollectionEntry(
 	runtimeRule := preset.Paths[sourceIndex]
 	runtimeRule.Name = cachedEntry.Name
 	preparedRule, preparedEntry, err := prepareCollectionEntry(
-		runtimeRule, cachedEntry.Matches[0], headerRow)
+		runtimeRule, cachedEntry.Matches[0], headerRow, s.imports)
 	if err != nil {
 		return nil, err
 	}
@@ -3377,6 +3391,7 @@ func (s *service) previewCollectionEntry(
 	entry.PreviewColumns = preparedEntry.PreviewColumns
 	entry.PreviewRows = preparedEntry.PreviewRows
 	entry.PreviewTruncated = preparedEntry.PreviewTruncated
+	entry.NPY = preparedEntry.NPY
 	entry.AutoGenChanged = preparedEntry.AutoGenChanged
 	if len(entry.Matches) == 1 {
 		entry.Status = "matched"
@@ -3437,6 +3452,15 @@ func (s *service) previewCollectionSingleFile(
 		return nil, errors.New("单文件预览原始规则序号无效")
 	}
 	match := selected.Matches[0]
+	if isNPYFile(match.Path) {
+		preview, err := s.imports.npyPreview(match.Path, npyHasSequence(preset.Paths[sourceIndex]), startLine, lineCount)
+		if err != nil {
+			return nil, err
+		}
+		preview["ok"], preview["index"] = true, ruleIndex
+		preview["path"], preview["relativePath"] = match.Path, match.RelativePath
+		return preview, nil
+	}
 	quick := len(quickMode) > 0 && quickMode[0] && startLine == 1
 	if quick {
 		lines, hasMore, readErr := readCollectionSinglePreviewHead(match.Path, lineCount)
@@ -3714,6 +3738,7 @@ func (s *service) handleImportCollection(writer http.ResponseWriter, request *ht
 				preset,
 				variables,
 				s.imports.runCollectionRegexSearch,
+				s.imports,
 			)
 			if searchErr != nil {
 				sendJSON(writer, 400, map[string]any{"error": searchErr.Error()})

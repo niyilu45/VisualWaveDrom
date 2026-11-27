@@ -1,0 +1,6 @@
+{
+  "InnerType": "VisualWaveDrom.BatchWaveImportPreset",
+  "paths": [
+    { "usrGen": { "folder": ".", "grepKeys": "^capture\\.npy$", "name": "capture" } }
+  ]
+}

@@ -116,6 +116,8 @@ description: Generate or revise editable VisualWaveDrom timing diagrams from nat
 
 `folder` 相对于用户选择的数据根目录，只搜索该目录，不递归文件；`grepKeys` 是 Python re 语法的文件名匹配，JSON 需要转义反斜杠。模板变量用 `{ch}`，不写 `${ch}`，也不用给表达式加 `f` 前缀。不必手写 `vars` 或推测整套 `autoGen`；明确序号规则可用 `usrGen.hasSeq`。CSV 的标题、选列和筛选先在导入预览中确认，不猜测用户未提供的列。
 
+NPY 也直接使用文件匹配预设，例如 `"grepKeys":"^capture\\.npy$"`。第一维是时间，`(N,)` 是单信号，`(N,M)` 是每时刻 M 个数组元素，不擅自转置；高维的后续维度按 C 顺序展开。默认自动编号，只有用户明确要求才设 `usrGen.hasSeq: true`。服务 Python 需有 NumPy，不读取 object/pickle 或 NPZ。
+
 采样公式是 Python 语法，信号变量写 `{raw}`，偏移如 `{raw}[-1]`，步长可为 0.5；这与标签参数 `{$N}` 不同。公式放在 `usrGen.formula` 下，使用 `cycle0`、`cycle05`；只填写需要计算的相位，留空相位不额外计算。依赖库由工具识别，可用 math、cmath、numpy；缺少信号、越界和循环依赖应保留为错误或未知，不改成 0。复数文件会拆为 `_I`、`_Q`，引用时使用拆分后的真实信号名。
 
 ## 交付前检查

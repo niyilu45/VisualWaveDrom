@@ -1,5 +1,300 @@
 [
   {
+    "version": "2026.11.27.1",
+    "date": "2026-11-27T08:57:05Z",
+    "head": "5e5d175e6915d909f896b080b193e8b21316b916",
+    "notes": [
+      "Add NPY waveform preset import with bounded numeric previews, array and complex I/Q support, optional sequence columns, sparse offsets, and safe NumPy loading."
+    ],
+    "commits": [
+      {
+        "id": "5e5d175e6915d909f896b080b193e8b21316b916",
+        "date": "2026-11-26T22:16:24+08:00",
+        "title": "Protect multi-document undo history and refine waveform tooltips",
+        "body": "Keep per-document editor histories across switches. Restore only library-operation deltas so undo cannot overwrite unrelated edits; validate patches and archived sources, guard asynchronous restores, preserve pending JSON input, and load complete documents before deletion.\n\nShow content tooltips only for populated data segments and connection labels, without duplicating parameter hints.\n\nAdd a reusable AI waveform-generation skill, usage guide, and two validated examples. Update user documentation, script cache key, and release checksums. Exclude personal libraries, temporary files, and unrelated local changes."
+      },
+      {
+        "id": "e0aac134f0d01ba92b622cc2fd6362c756b5dc7d",
+        "date": "2026-11-21T18:44:15+08:00",
+        "title": "Keep Linux browsers alive across launcher exit and page reload",
+        "body": "Launch Linux browsers in an independent session and inherit real stderr instead of Go-owned output pipes, so a short-lived service-reuse launcher cannot interrupt cold startup. Remove the output-tail pipe implementation and add delayed-start lifetime regression coverage.\n\nTrack pending HTML page loads during reloads, preserving startup grace until new clients register while retaining normal shutdown behavior and bounded abandoned-load lifetime. Add concurrent-page and reconnect tests, UTF-8 coverage, updated documentation and rebuilt Windows/Linux services with refreshed checksums.\n\nVerified focused Windows/Linux Go tests and three independent headful Linux Chromium 104.0.5112.20 cold starts, waveform rendering, repeated reloads, warm browser reopening and Chinese DOM/screenshot rendering. Tests used temporary profiles and libraries; browser windows were closed afterward. This is the same browser generation, not the exact user build 104.0.5099.0."
+      },
+      {
+        "id": "3c6628f29a1fb600cfed05352cb5fa641db4fe10",
+        "date": "2026-11-21T17:54:11+08:00",
+        "title": "Wait for HTTP readiness before launching the browser",
+        "body": "Start HTTP request handling and pass a lightweight health check before printing the running address and requesting a browser launch. Forward browser stderr to the terminal, log the actual executable and process exits, and retain only a thread-safe 16 KiB output tail.\n\nUpdate focused tests, documentation, Windows/Linux services and release checksums. Verified focused Go tests and three Ubuntu cold starts using an HTTP-requesting browser test executable; this does not constitute real Linux Chrome rendering validation or confirmation of the reported intermittent blank-page root cause."
+      },
+      {
+        "id": "eb523d7c4684bce1a6f08fba963379aa3d398863",
+        "date": "2026-11-21T17:33:25+08:00",
+        "title": "Prefer the chrome executable for browser selection",
+        "body": "Try chrome before google-chrome and google-chrome-stable when --browser chrome is requested. Update the command-order regression test and document executable names versus interactive shell aliases.\n\nRebuild Windows/Linux services and refresh release checksums. Verified focused Go tests and Ubuntu SH startup with both an exact chrome executable and the Google Chrome fallback."
+      },
+      {
+        "id": "6bb9ef874d02779a7b3597d5a3353620f260659e",
+        "date": "2026-11-20T16:04:28+08:00",
+        "title": "Add browser selection to the Linux launcher",
+        "body": "Support --browser names and executable paths while preserving the system default when omitted. Add Firefox, Chrome, Chromium and Edge aliases, honor --no-open, and apply the requested browser when reusing an existing service. Report selected-browser failures without silently switching browsers.\n\nAdd SH help and Python usage examples, focused browser argument tests, rebuilt Windows/Linux services and refreshed release checksums. Verified focused Go tests on Windows/Ubuntu and SH startup through Python Popen from /tmp using test browser executables, including paths with spaces, service reuse, defaults and error handling."
+      },
+      {
+        "id": "5eed88168d872485a95b4ff5bc08c55fad7b6903",
+        "date": "2026-11-18T18:07:07+08:00",
+        "title": "Support system presets on legacy Linux services",
+        "body": "When the system preset configuration action is unavailable, read bin/config.json through the existing static service and use the existing recursive search endpoint. Resolve relative configuration paths against the service tool root, retain config validation and actionable errors, and record compatibility diagnostics.\n\nUpdate the browser asset revision, release checksums and documentation. Verified Windows browser flows and actual legacy Linux API 33 launched through Python Popen from /tmp, including directory navigation, preset loading, missing config defaults and invalid configuration handling."
+      },
+      {
+        "id": "8144d02c480fdcc556311dec3ef882ec3538fc6c",
+        "date": "2026-11-18T17:52:42+08:00",
+        "title": "Show preset searches as collapsed directory trees",
+        "body": "Render both system and manual preset searches as nested folders, collapsed by default, with clickable preset files and no redundant relative-directory column. Preserve the actual search root and configuration hints.\n\nRaise the service API to 34 and require system preset capability before reusing an existing service. Match unsupported-action errors precisely and report the active address and tool directory. Refresh Windows/Linux servers, release checksums and documentation.\n\nVerified focused Go tests on Windows and Ubuntu, browser tree navigation and preset loading, and Python Popen startup from /tmp with a legacy API 33 service already running."
+      },
+      {
+        "id": "97b555e5c42207f25d8768e2233c3307a85cf530",
+        "date": "2026-11-18T17:22:03+08:00",
+        "title": "Add configured system preset discovery",
+        "body": "Replace the preset directory picker with System Presets. Read sysWaveJsonPath from bin/config.json on each search, resolving relative paths against the launcher tool directory rather than the caller working directory. Show the resolved search root, editable config location, file names and relative directories while preserving manual recursive searches.\n\nAdd configuration and HTTP regression coverage, update the usage guide and rebuild Windows/Linux static servers with refreshed release hashes. Verified focused Go tests and browser flows on Windows and Ubuntu, including SH startup from /tmp."
+      },
+      {
+        "id": "37222ffaab8ac0d96b8d34d17cfe899b2544b7fe",
+        "date": "2026-11-18T01:58:23+08:00",
+        "title": "Improve waveform scrolling and same-directory document switching",
+        "body": "Patch newly visible waveform rows incrementally, bound offscreen glyph caching and reuse active source mappings for selection. Defer hidden JSON selection work and preserve complete-data screenshots.\n\nReuse unchanged previews and one bounded suspended editor frame, invalidate on data/parameter/layout changes, cancel obsolete render tasks and track resize observers per host.\n\nLimit large preview canvases to 1280 pixels wide, merge equal-color normal and sparse runs, release pixel buffers explicitly, and reuse parsed metadata and row mappings. Update documentation and resource hashes.\n\nValidated 560 long-signal interaction/switch benchmarks, cached editing isolation, nested group mapping, layout invalidation, undo/redo, clipboard connections, multiline screenshots, preset import order and sparse preview pixels."
+      },
+      {
+        "id": "733de9f9275ba952b3541607e487c469a1d60e16",
+        "date": "2026-11-18T00:42:24+08:00",
+        "title": "Improve large preset import and waveform rendering performance",
+        "body": "Render full waveform glyphs only near the vertical viewport for 120+ signal rows, preserving source data, connections, multiline layout and full-data screenshots.\n\nReduce repeated sample-array decoding, JSON parsing, save response payloads and undo archive escaping. Rebuild Windows/Linux services and refresh resource hashes.\n\nValidated 170 CSV files / 560 signals / 7000 points, repeated imports, undo/redo, multiline rendering, scope synchronization and Ubuntu service compatibility."
+      },
+      {
+        "id": "bbd38b2e3b820ad7b1cff2ce5479bcfaf6f3e447",
+        "date": "2026-11-17T20:42:56+08:00",
+        "title": "Archive waveform undo history with configurable storage quota",
+        "body": "Keep large import history in the local SQLite operations store and let users raise the default 1 GiB limit or explicitly trim oldest records. Preserve batch undo and redo without retaining large history in memory; skip save and scope reload for unchanged imports."
+      },
+      {
+        "id": "24ab63f93b3780a1f98e42971610981221dfb406",
+        "date": "2026-11-17T10:12:43+08:00",
+        "title": "Allow RTL TXT import on compatible older services",
+        "body": "Allow the TXT workflow on service API 28 through 31 while keeping TOML and remembered settings gated on API 32. Verified API 28 and 33 Linux binaries in Ubuntu WSL."
+      },
+      {
+        "id": "8c5ff1e062b956c4f3be90ccb134947775751d37",
+        "date": "2026-11-16T23:59:15+08:00",
+        "title": "Fix comparison scrollbar thumb and left-shifted unknown tails",
+        "body": "Keep the viewport thumb visible at high zoom and map drag position to the full range. Trim trailing unknown padding from left-shifted comparison signals without changing source data or internal gaps."
+      },
+      {
+        "id": "0467b14deae5ec302798e6e0487f6327eb40ea39",
+        "date": "2026-11-16T21:20:47+08:00",
+        "title": "Fix oscilloscope cursor ranges, delay views, and waveform import",
+        "body": "Allow range selection with either comparison cursor active and keep full-extent views current after a delay edit. Trim negative offsets after cycle zero. Report each invalid file during batch preset import and restore the active waveform position after deleting all content."
+      },
+      {
+        "id": "78321e8eb12707eab6e7575d3e101596fa81e225",
+        "date": "2026-11-16T16:38:15+08:00",
+        "title": "Import RTL TXT with per-wave settings and TOML mappings"
+      },
+      {
+        "id": "37d173ae5ee071804a868569f8eb95c8fcbe6afc",
+        "date": "2026-11-15T00:18:50+08:00",
+        "title": "Filter comparison signals by cursor differences"
+      },
+      {
+        "id": "d342bdfa6dc0dfafa22da9ea74807f97daa01834",
+        "date": "2026-11-14T17:03:29+08:00",
+        "title": "Add RTL waveform import for UVD TXT, VCD, and USDB"
+      },
+      {
+        "id": "af0c3d2edb0bfd1e388687873013dc69b5fe8d1f",
+        "date": "2026-11-14T10:56:57+08:00",
+        "title": "Resize comparison rows and navigate per-signal differences",
+        "body": "Keep overlay pair heights aligned with split layouts and allow resizing all expanded rows from a signal label. Navigate chronological per-signal runs so overlapping long errors do not hide short differences."
+      },
+      {
+        "id": "6e305c0a58b3de1df493d5ac7d0726c0f77c68c0",
+        "date": "2026-11-14T10:35:50+08:00",
+        "title": "Fix overlay layout compatibility and improve scope performance",
+        "body": "Reuse comparison window data across layouts and cancel stale viewport work. Skip long unchanged runs while comparing waveforms. Apply smart-case matching in both signal filters."
+      },
+      {
+        "id": "dd546a460b39419066c531194459cf60a016d5b5",
+        "date": "2026-11-14T03:46:35+08:00",
+        "title": "Refine scope comparison layout and error navigation",
+        "body": "Separate signal pairs while keeping A/B lanes flush. Move the active cursor when navigating consecutive differences, hide the signal heading with its name column, and remove the redundant row-style toolbar."
+      },
+      {
+        "id": "6a5c9b791ae939a925e52b00a5cafd0b065b4cb8",
+        "date": "2026-11-14T00:55:13+08:00",
+        "title": "Add scope signal filters and improve comparison navigation",
+        "body": "Apply regex-filtered signal selection without rendering hidden rows. Navigate contiguous differences across all signals. Draw A and B in separate half-height lanes and allow independent name columns in side-by-side comparison."
+      },
+      {
+        "id": "45b51647d102dad6fe317ffd73ec1278d2b8f0c1",
+        "date": "2026-11-12T15:00:49+08:00",
+        "title": "Scale scope overlays and respect preset file matches",
+        "body": "Add per-signal scale controls and exclude hidden overlay series from plotting work. Emphasize fractional cursor positions and snap point labels to half cycles. Prevent missing preset files from importing or using stale dependencies."
+      },
+      {
+        "id": "641a6ddd5372b701084fea27fe21dffd1d328241",
+        "date": "2026-11-12T10:45:43+08:00",
+        "title": "Keep preset usage and expand only variables used by each file rule",
+        "body": "Persist the preset path, JSON and variable values per waveform across service restarts without modifying the source preset. Scope file combinations and suffixes to regex variables and preserve derived signal bindings.\n\nConfirm oversized arrays before writing, avoid caching local HTTP responses, and update the service binaries, checksums, documentation and regression tests."
+      },
+      {
+        "id": "fc8c4b3ffb03c4cd8171d3b7a3de3be2c1ffa2cd",
+        "date": "2026-11-11T09:52:53+08:00",
+        "title": "Fix sparse preset imports and refresh sequence detection",
+        "body": "Keep indexed data compact when large missing ranges outweigh frequent changes. Re-detect sequence columns instead of trusting stale generated settings; preserve explicit user choices and support repeated sequence numbers.\n\nAvoid copying full sample arrays into JSON windows, retain hidden samples when merging edits, and add import-stage diagnostics. Update Windows/Linux service binaries, checksums, focused tests and documentation."
+      },
+      {
+        "id": "678a80c121e7aac6fbef5b215d152589bed602ed",
+        "date": "2026-11-10T16:32:29+08:00",
+        "title": "Speed up scope comparisons and difference rendering",
+        "body": "Compare matching numeric samples directly, skip constant spans, and yield to other worker tasks by elapsed time. Reduce dense highlights to visible pixels while retaining exact intervals and half-cycle inspection."
+      },
+      {
+        "id": "b108062542279d8ca9807c6cfb7d90d95e615afc",
+        "date": "2026-11-09T20:30:19+08:00",
+        "title": "Compress sparse waveform imports and add scope delays",
+        "body": "Keep absolute cycles and store long indexed runs as change points. Render visible windows and skip unchanged comparison intervals without expanding unknown padding.\n\nAdd common and per-signal scope offsets, fix preset target and numpad input, and remove dangling connections when deleting rows. Update both local service binaries and their checksums."
+      },
+      {
+        "id": "3a70477dee570f76d9383edd95fe39b51bf5623c",
+        "date": "2026-11-09T18:13:55+08:00",
+        "title": "Align presenter connection labels and speed up pen strokes"
+      },
+      {
+        "id": "3201f8dd57555d2ca1bc765c5192019ed5d14518",
+        "date": "2026-11-09T15:04:12+08:00",
+        "title": "Support indexed waveform arrays and compact scope comparisons",
+        "body": "Import fixed-size arrays from repeated sequence indices and show packed buses with independent I/Q expansion. Open comparisons with one source and merge adjacent folded rows. Improve side-button compatibility and bound rendering when fitting close cursors."
+      },
+      {
+        "id": "4964da22c24c2cca442e643a191de356cd2f46ec",
+        "date": "2026-11-07T23:55:53+08:00",
+        "title": "Fix oscilloscope cursor shortcuts and mouse side buttons",
+        "body": "Handle comparison shortcuts at the popup document and restore focus to the waveform after loading. Share native side button and browser back/forward handling between both scope views, deduplicate mouse phases, and use the viewport start when C is unset."
+      },
+      {
+        "id": "597345a2058c43e656161e3bfe0cc95fe1095377",
+        "date": "2026-11-07T22:40:40+08:00",
+        "title": "Improve oscilloscope comparison navigation and highlights",
+        "body": "Group both waveform selectors by numbered library paths. Add cursor and selection fit, keyboard navigation, and a proportional horizontal scrollbar.\n\nCache nearby waveform data for responsive panning and reuse canvas buffers. Add a pale fill behind exact mismatch regions without obscuring the traces."
+      },
+      {
+        "id": "c5b0c2f728ec12920fe742518dc89f1ef3435910",
+        "date": "2026-11-07T21:46:45+08:00",
+        "title": "Open live scope comparisons in a separate window",
+        "body": "Use scope rendering for comparison waveforms and outline only mismatch intervals. Add independent source selectors, a cached A/B swap, cursor shortcuts and measurements, and live updates that keep the viewport.\n\nRelease obsolete comparison data before reading a replacement and reuse only unchanged sources on live refresh. Remember preset import paths per waveform, with the last successful import as a fallback."
+      },
+      {
+        "id": "a815b34f662fbf41c8ffce166f7b1dc2c5d784c0",
+        "date": "2026-11-07T18:15:04+08:00",
+        "title": "Add scope mouse shortcuts and fix parameter TOML export",
+        "body": "Use mouse back and forward buttons for previous and next matching edges without navigating away. Keep keyboard shortcuts and rename the scope fit action to Fit All.\n\nWrite TOML to the chosen directory, optionally replace spaces only in the filename, and show a copyable result path. Rebuild the Windows and Linux service binaries and update the guides."
+      },
+      {
+        "id": "7d73d1fc9f742cbd4a883663061d69d4a6f0f66b",
+        "date": "2026-11-07T10:28:26+08:00",
+        "title": "Add analog point labels and separate scope cursor navigation",
+        "body": "Add draggable X/Y measurement labels with nearest-curve snapping, Shift-add, deletion, undo and multi-wave visibility handling.\n\nAdd per-signal analog display limits with automatic-range value hints and preserve bounds across save and reimport.\n\nSeparate A/B/C cursor selection from view navigation, show live cycle positions, add Shift+A/B/C locate shortcuts and isolate text editors.\n\nUpdate ReadMe, QuickStart, cache versions and release hashes; exclude waveform libraries and temporary files."
+      },
+      {
+        "id": "0a0fa984b8b716dbcd0a96336a5f9d6b6965c05c",
+        "date": "2026-11-06T15:57:42+08:00",
+        "title": "Preserve oscilloscope view on data imports and add cursor shortcuts",
+        "body": "Retain zoom range, vertical anchor, per-signal bus/analog mode, formats, row heights, styles, collapsed state, cursors and selection when refreshing imported data. Match signals by name and duplicate occurrence so preset reordering keeps the correct display settings. Clamp only when data bounds require it.\n\nDefault ordinary signals to bus in newly opened scope windows while retaining analog-only multi-wave overlays. Synchronize single-file imports with already-open scopes, invalidate stale simplified data and preserve unsaved presentation settings.\n\nAdd a/b cursor selection toggles with same-key cancellation back to C, held-key protection and text/IME/modifier guards. Update tooltips, QuickStart, manual, asset tags and release hashes.\n\nVerified collection reimports, reordered presets, single-file live updates, duplicate names, shorter data, half-cycle cursors, bus defaults, keyboard behavior and window lifecycle cleanup."
+      },
+      {
+        "id": "35241c61092d4b39147edc08c1d701e572bd5688",
+        "date": "2026-11-06T11:05:01+08:00",
+        "title": "Enable original timing pane wheel zoom and compact healthy rows",
+        "body": "Capture Ctrl+wheel across the original pane, including its title, inputs and pan thumb. Keep the cycle under the pointer anchored and leave browser zoom and the expanded range unchanged.\n\nUse compact 44px normal rows, 56px rows with expansion notes, and 64px rows for warnings or multiline text. Share row geometry across both panes, connections, selection, hit testing and scrolling.\n\nUpdate usage documentation, asset cache tag and release hashes. Verified real wheel input, desktop/mobile layouts, split synchronization, error navigation, 70k-column rendering and disposal."
+      },
+      {
+        "id": "1d9e07fd6f1dbe0f0f5916c672f9072f42f6768b",
+        "date": "2026-11-06T10:49:48+08:00",
+        "title": "Match original timing pane to WaveDrom diagram styling",
+        "body": "Reuse native waveform glyphs and default skin colors in the original timing preview. Preserve grouping, original cycle coordinates, split layout, error navigation and linked vertical scrolling.\n\nCache native transition recipes, skip subpixel runs for dense data, and release drawing caches on close. Refresh asset cache tag, usage documentation and release hashes.\n\nVerified native rendering, 70k-column cases, desktop/mobile split behavior, proportional panning, timing invariants and window lifecycle cleanup."
+      },
+      {
+        "id": "671472b18dce55dad651e12d45c9d213769d23fd",
+        "date": "2026-11-06T10:21:52+08:00",
+        "title": "Split timing preview into original and expanded waveform panes",
+        "body": "Show the original column clock above the expanded timing view, with a draggable and keyboard-accessible divider, independent horizontal controls, synchronized row scrolling, and hide/restore controls. Remove per-row reference strips and expand/collapse buttons.\n\nNavigate error messages in both panes using original column coordinates and solved timing coordinates. Preserve unresolved timing, viewport state on refresh, and existing solver results. Capture original runs before expansion, release superseded mapped strips, and clean up both canvases on close.\n\nUpdate ReadMe and QuickStart instructions, browser cache tags and release hashes. Verified original projection variants, timing regressions, Test1, split/scroll/zoom/navigation behavior, desktop/mobile layouts and disposal."
+      },
+      {
+        "id": "8ce1686f99f64f274758d9e771554b493afba1e2",
+        "date": "2026-11-06T09:48:20+08:00",
+        "title": "Show waveform values in timing conflict explanations",
+        "body": "Include data values from both reference rows at the same comparison cycle, alongside inferred times and their difference. Resolve compressed arithmetic sequences and held data, use the right-hand value on boundaries, and explicitly identify unknown, unresolved, missing or overlapping data.\n\nKeep timing calculations unchanged; update usage notes, cache tags and release hashes. Verified value lookup, conflict display fixtures, desktop/mobile layout and neighbour regressions."
+      },
+      {
+        "id": "5a2b68c5be15d13f5f192ce31757dd882e73f9da",
+        "date": "2026-11-06T08:49:48+08:00",
+        "title": "Copy enclosed connections with waveform selections and align data origins",
+        "body": "Preserve connection styles, labels and label offsets across rectangular waveform copies, overlapping pastes, cross-document and single-window transfers, and Vim y/p. Allocate or reuse destination nodes safely and keep paste undoable as one operation.\n\nAlign matching first data boundaries before default timing origins, while preserving explicit connection and phase priority. Fix Test1 grouped onsets without promoting fallback alignment to an explicit timing constraint.\n\nUpdate usage notes, browser cache tags and release file hashes. Verified with targeted clipboard/UI checks, Test1, and timing regressions."
+      },
+      {
+        "id": "58dd193eab0aac6b6468510c4857b4fefc2045ce",
+        "date": "2026-11-05T17:12:08+08:00",
+        "title": "Release scope and timing window resources on close",
+        "body": "Cancel workers and pending refresh jobs, release comparison canvases and caches, remove closed popup registrations, and preserve lightweight transient formula settings for reopening."
+      },
+      {
+        "id": "7745da5754f4b3c11565ab02a169df164771c2a0",
+        "date": "2026-11-05T16:08:46+08:00",
+        "title": "Optimize parameter rendering and bound rebuildable waveform caches",
+        "body": "Reuse parameter lookup and expression results, decorate only rendered labels, release inactive directory previews, and limit parsed document metadata without dropping edits or undo history."
+      },
+      {
+        "id": "dd1921672873e2d14fe8d7150bca287fd892c861",
+        "date": "2026-11-05T15:33:55+08:00",
+        "title": "Add noCalc display option and clarify timing uncertainty",
+        "body": "Keep substituted formulas compact without evaluating their display, while timing checks use calculated values. Summarize unresolved intervals and connection issues with clickable locations."
+      },
+      {
+        "id": "804189d705cdae7f14f68be399371f39722c04c6",
+        "date": "2026-11-05T12:14:03+08:00",
+        "title": "Support drag sorting for parameter references and directory items",
+        "body": "Reorder referenced rows in their source tables and move or reorder parameter folders and tables with undo and redo."
+      },
+      {
+        "id": "cb540dd39a613139fca903d98c187466a2324150",
+        "date": "2026-11-05T11:36:38+08:00",
+        "title": "Improve parameter formula hints and comparison saving",
+        "body": "Highlight resolved formula references and show their values on hover. Enable comparison saving only for pending edits and keep the dialog open after saving."
+      },
+      {
+        "id": "c266adc09e5a920646c2d1be50e426b4d848b61d",
+        "date": "2026-11-05T11:21:33+08:00",
+        "title": "feat: edit referenced parameter rows and preserve editor focus",
+        "body": "Support row selection, clipboard insertion, source-table entry rows and timing diagram jumps in reference sections. For mixed text formulas, substitute values without performing arithmetic and reject symbolic results as timing delays.\n\nPreserve the caret and selection through reference refresh and cross-window synchronization. Keep row paste scrolling inside the parameter grid."
+      },
+      {
+        "id": "e79b9a9f938ac70043a8b02e9b74e65d2ceac79e",
+        "date": "2026-11-05T10:55:55+08:00",
+        "title": "feat: keep a blank entry row at the end of parameter tables",
+        "body": "Promote the trailing editor on commit, collapse cleared tail rows, and exclude blank rows from references. Remove the add-variable dialog, document insertion below selected rows, and refresh the quick start illustration."
+      },
+      {
+        "id": "d24b33b2ad23d24cecf67671755ea705e54bf20a",
+        "date": "2026-11-05T10:43:47+08:00",
+        "title": "feat: copy multiple parameter rows across tables",
+        "body": "Support disjoint and range selection from row numbers. Paste the selected rows in table order, preserving formulas and descriptions, resolving duplicate names without overwriting, and recording one undo step."
+      },
+      {
+        "id": "42d873a9060f935eab45c041bf5c1e34a964b906",
+        "date": "2026-11-05T09:21:15+08:00",
+        "title": "fix: discover handwritten presets and preserve import order",
+        "body": "Find valid usrGen-only presets without requiring InnerType, and accept UTF-8 BOM files while filtering unrelated JSON. Include updated Windows and Linux server builds and discovery tests.\n\nApply the latest preset order to imported files, formulas and overlays, including existing rows on reimport. Preserve unrelated rows, groups and connection nodes, and synchronize the open scope view. Document the behavior and verify the release checksums."
+      }
+    ],
+    "uncommitted": true
+  },
+  {
     "version": "2026.11.4.1",
     "date": "2026-11-04T15:51:29Z",
     "head": "4cf5c51206e43616e418bd56b60a2332a636de54",

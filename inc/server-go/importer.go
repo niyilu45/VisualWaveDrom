@@ -961,6 +961,9 @@ func (m *importManager) runParserContext(
 	if err = json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		return nil, fmt.Errorf("Python parser returned invalid JSON: %w", err)
 	}
+	if mapping.Parser == "preview_npy_data" && boolValue(result["npyPreview"], false) {
+		return result, nil
+	}
 	if boolValue(result["tableDetected"], false) {
 		if err = normalizeTableParserResult(result); err != nil {
 			return nil, err

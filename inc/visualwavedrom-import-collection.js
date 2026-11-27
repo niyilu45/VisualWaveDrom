@@ -2042,6 +2042,11 @@
       return 'parse_index_data';
     }
 
+    function isNpyEntry(entry) {
+      return entry && (entry.parser === 'parse_npy_data'
+        || entry.matches && entry.matches[0] && /\.npy$/i.test(String(entry.matches[0].fileName || entry.matches[0].path || '')));
+    }
+
     function firstSequenceField(line, delimiter) {
       const source = String(line == null ? '' : line);
       const trimmed = source.trim();
@@ -2247,6 +2252,7 @@
         ? searchResult.entries
         : [];
       const targets = entries.filter((entry) => entry.importMode === 'single'
+        && !isNpyEntry(entry)
         && Array.isArray(entry.matches)
         && entry.matches.length > 0);
       if (!targets.length) return true;
@@ -2308,7 +2314,7 @@
         delimiter: entry.delimiter || 'auto',
         parser: importMode === 'table'
           ? 'parse_table_data'
-          : singleEntryParser(!!entry.hasSeq, entry.delimiter),
+          : (isNpyEntry(entry) ? 'parse_npy_data' : singleEntryParser(!!entry.hasSeq, entry.delimiter)),
         schemaHash: entry.schemaHash || ''
       });
       if (entry.importMode === 'table') {
@@ -2615,6 +2621,10 @@
         previewState.relativePath = String(payload.relativePath || '');
         previewState.lines = Array.isArray(payload.lines) ? payload.lines : [];
         previewState.sequenceColumnHidden = !!payload.sequenceColumnHidden;
+        if (payload.npy) {
+          const entry = (searchResult.entries || []).find((item) => item.index === entryIndex);
+          if (entry) entry.npy = payload.npy;
+        }
         setHint(
           '已显示第 ' + previewState.startLine + ' 行起的 '
             + previewState.lines.length + ' 行；文件共 '
@@ -2785,6 +2795,7 @@
           const sequenceCheckbox = document.createElement('input');
           sequenceCheckbox.type = 'checkbox';
           sequenceCheckbox.checked = !!entry.hasSeq;
+          sequenceCheckbox.disabled = !!(entry.npy && !entry.hasSeq && (entry.npy.shape || []).length < 2);
           sequenceCheckbox.setAttribute(
             'aria-label', String(entry.name || '单波形文件') + ' 第一列为序号');
           const sequenceText = document.createElement('span');
@@ -2818,6 +2829,13 @@
           sequenceLabel.appendChild(sequenceCheckbox);
           sequenceLabel.appendChild(sequenceText);
           config.appendChild(sequenceLabel);
+          if (entry.npy) {
+            const info = document.createElement('span');
+            info.textContent = 'NPY · ' + entry.npy.dtype + ' · shape (' + (entry.npy.shape || []).join(', ')
+              + ') · 每时刻 ' + entry.npy.arrayLength + ' 个值'
+              + (entry.npy.complexDetected ? ' · 复数，将拆分 I/Q' : '');
+            config.appendChild(info);
+          }
 
           if (previewState && previewState.expanded) {
             const preview = document.createElement('section');
