@@ -19,6 +19,7 @@ import sys
 WAVE_SYMBOLS = set("01xzpnPNhHlLuUdD.|=23456789")
 DATA_SYMBOLS = set("=23456789")
 DIGITAL_WAVE_SYMBOLS = WAVE_SYMBOLS.difference(DATA_SYMBOLS)
+_session_file_bytes = None
 
 
 class FileProcError(Exception):
@@ -40,6 +41,12 @@ def _positive_int(value, name, default_value):
 def _read_text(file_path, options):
     encoding = str(options.get("encoding") or "utf-8-sig")
     try:
+        if _session_file_bytes is not None:
+            key = os.path.normcase(os.path.realpath(file_path))
+            if key not in _session_file_bytes:
+                with open(file_path, "rb") as handle:
+                    _session_file_bytes[key] = handle.read()
+            return _session_file_bytes[key].decode(encoding)
         with io.open(file_path, "r", encoding=encoding, newline="") as handle:
             return handle.read()
     except (IOError, OSError, UnicodeError) as error:
@@ -1039,7 +1046,7 @@ def _parse_args(argv):
     parser = argparse.ArgumentParser(description="VisualWaveDrom row waveform file parser")
     parser.add_argument(
         "--mode",
-        choices=("parse", "regex-search"),
+        choices=("parse", "regex-search", "session"),
         default="parse",
         help="operation mode"
     )
@@ -1050,21 +1057,9 @@ def _parse_args(argv):
     return parser.parse_args(argv)
 
 
-def main(argv=None):
-    args = _parse_args(argv)
-    if args.mode == "regex-search":
-        try:
-            payload = json.load(sys.stdin)
-        except (TypeError, ValueError) as error:
-            raise FileProcError("regex search input is invalid JSON: %s" % error)
-        result = _search_python_regex(payload)
-        sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-        sys.stdout.write("\n")
-        return 0
-
-    if not args.file:
+def _run_file_parser(parser_name, file_path, options):
+    if not file_path:
         raise FileProcError("--file is required")
-    parser_name = args.parser or args.legacy_parser
     if not parser_name:
         raise FileProcError("--parser is required")
     parser_function = FILE_PARSERS.get(parser_name)
@@ -1073,16 +1068,11 @@ def main(argv=None):
             "unknown parser function %s; available functions: %s"
             % (parser_name, ", ".join(sorted(FILE_PARSERS.keys())))
         )
-    try:
-        options = json.loads(args.options_json)
-    except (TypeError, ValueError) as error:
-        raise FileProcError("options-json is invalid: %s" % error)
     if not isinstance(options, dict):
         raise FileProcError("options-json must contain an object")
-    parsed_signal = parser_function(args.file, options)
+    parsed_signal = parser_function(file_path, options)
     if parsed_signal.get("npyPreview"):
-        sys.stdout.write(json.dumps(parsed_signal, ensure_ascii=False, separators=(",", ":")) + "\n")
-        return 0
+        return parsed_signal
     if parsed_signal.get("tableDetected"):
         completed_signals = []
         complex_signal_names = []
@@ -1110,6 +1100,60 @@ def main(argv=None):
         result = complete_previous_value(parsed_signal, options)
     result["parser"] = parser_name
     result["completion"] = "complete_previous_value"
+    return result
+
+
+def _run_parser_session():
+    from npyProc import shared_arrays, shared_array_loads
+    global _session_file_bytes
+    _session_file_bytes = {}
+    last_key, last_result = None, None
+    try:
+        with shared_arrays():
+            for raw in sys.stdin.buffer:
+                try:
+                    request = json.loads(raw.decode("utf-8"))
+                    key = json.dumps(request, sort_keys=True, separators=(",", ":"))
+                    cacheable = request.get("parser") in (
+                        "parse_index_data", "parse_csv_index_data", "parse_tsv_index_data",
+                        "parse_single_column", "parse_table_data", "parse_npy_data", "preview_npy_data")
+                    if not cacheable or key != last_key:
+                        result = _run_file_parser(request.get("parser"), request.get("file"), request.get("options", {}))
+                        last_result = json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                        del result
+                        last_key = key if cacheable else None
+                    stats = json.dumps({"text": len(_session_file_bytes), "npy": shared_array_loads()}).encode("ascii")
+                    sys.stdout.buffer.write(b'{"ok":true,"result":')
+                    sys.stdout.buffer.write(last_result)
+                    sys.stdout.buffer.write(b',"sourceLoads":')
+                    sys.stdout.buffer.write(stats)
+                    sys.stdout.buffer.write(b'}\n')
+                except Exception as error:
+                    response = json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True) + "\n"
+                    sys.stdout.buffer.write(response.encode("ascii"))
+                sys.stdout.buffer.flush()
+    finally:
+        _session_file_bytes.clear()
+        _session_file_bytes = None
+    return 0
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    if args.mode == "session":
+        return _run_parser_session()
+    if args.mode == "regex-search":
+        try:
+            payload = json.load(sys.stdin)
+        except (TypeError, ValueError) as error:
+            raise FileProcError("regex search input is invalid JSON: %s" % error)
+        result = _search_python_regex(payload)
+    else:
+        try:
+            options = json.loads(args.options_json)
+        except (TypeError, ValueError) as error:
+            raise FileProcError("options-json is invalid: %s" % error)
+        result = _run_file_parser(args.parser or args.legacy_parser, args.file, options)
     sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     sys.stdout.write("\n")
     return 0

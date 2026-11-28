@@ -929,6 +929,8 @@
             <span id="scope-library-name"></span>
           </div>
           <div class="scope-toolbar-group" aria-label="视图控制">
+            <button type="button" class="scope-command-btn" id="scope-import-preset"
+                title="与来源波形图共用预设配置，确认导入后同步更新来源图" disabled>导入波形预设</button>
             <button type="button" class="scope-command-btn" id="scope-compare">比较示波器</button>
             <button type="button" class="scope-command-btn" id="scope-signal-filter" aria-haspopup="dialog">信号筛选</button>
             <button type="button" class="scope-command-btn" id="scope-add-signal"
@@ -1386,6 +1388,24 @@
 
     bindEvents() {
       this.pointLabels.attach();
+      const importPresetButton = this.root.querySelector('#scope-import-preset');
+      importPresetButton.disabled = typeof this.adapter.importCollection !== 'function';
+      importPresetButton.addEventListener('click', async () => {
+        if (!this.meta || this.saveInFlight || this.destroyed) return;
+        if (this.dataDraftDirty && !global.confirm('重新导入会替换当前未保存的数据编辑，是否继续？')) return;
+        importPresetButton.disabled = true;
+        this.closeDisplayPopover();
+        this.closeStylePopover();
+        try {
+          this.persistTransientFormulaState({ comparison: false });
+          await this.adapter.importCollection();
+        } catch (error) {
+          this.setStatus('打开预设导入失败：' + (error.message || String(error)));
+          this.log('collection-import', { phase: 'scope-open-error', message: error.message || String(error) });
+        } finally {
+          if (!this.destroyed) importPresetButton.disabled = false;
+        }
+      });
       this.root.querySelector('#scope-zoom-in').addEventListener('click', () => this.zoom(0.5));
       this.root.querySelector('#scope-zoom-out').addEventListener('click', () => this.zoom(2));
       this.root.querySelector('#scope-fit').addEventListener('click', () => this.fit());
@@ -1764,6 +1784,7 @@
       }, signal);
 
       global.addEventListener('keydown', (event) => {
+        if (document.getElementById('wave-collection-import-modal')?.hidden === false) return;
         if (this.destroyed) return;
         if (event.key === 'Escape' && this.signalRowDrag) {
           event.preventDefault();

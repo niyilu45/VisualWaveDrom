@@ -41,6 +41,15 @@ func prepareNPYCollectionEntry(rule collectionPresetPath, match collectionFileMa
 	if err != nil {
 		return rule, entry, err
 	}
+	return npyCollectionEntryFromPreview(rule, match, preview)
+}
+
+func npyCollectionEntryFromPreview(rule collectionPresetPath, match collectionFileMatch, preview map[string]any) (collectionPresetPath, collectionSearchEntry, error) {
+	entry := collectionSearchEntry{Index: -1, ImportMode: "single", Parser: "parse_npy_data", Delimiter: "tab", Name: rule.Name, HasSeq: npyHasSequence(rule)}
+	if rule.UsrGen.ImportMode == "table" {
+		return rule, entry, errors.New("NPY uses the first axis as time; use single import mode instead of table")
+	}
+	var err error
 	entry.NPY, _ = preview["npy"].(map[string]any)
 	entry.ComplexDetected = boolValue(entry.NPY["complexDetected"], false)
 	if entry.Name == "" {

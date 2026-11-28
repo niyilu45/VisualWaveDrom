@@ -83,7 +83,7 @@ body.scope-wave-view {
 }
 
 body.scope-wave-view > .app,
-body.scope-wave-view > .modal-overlay,
+body.scope-wave-view > .modal-overlay:not(#wave-collection-import-modal),
 body.scope-wave-view > #vim-help-modal {
   display: none !important;
 }

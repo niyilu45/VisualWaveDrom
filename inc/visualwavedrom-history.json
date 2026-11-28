@@ -1,5 +1,32 @@
 [
   {
+    "version": "2026.11.28.1",
+    "date": "2026-11-28T03:45:48Z",
+    "head": "50d179c7dd87f5621fdc8582cc326bea9b0a19d5",
+    "notes": [
+      "Add waveform preset import to the oscilloscope toolbar. Share per-wave paths, preset JSON and options with the source diagram; refresh source data and all open views without resetting zoom, scroll or signal display settings. Keep explicit library saving and include buffered source edits."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.11.27.2",
+    "date": "2026-11-27T13:18:14Z",
+    "head": "50d179c7dd87f5621fdc8582cc326bea9b0a19d5",
+    "notes": [
+      "Reuse source input for repeated waveform preset rules. Keep sequence, column, filter and mapping options independent, preserve preset order, release per-file parser sessions on completion/cancel, and report source reuse counts in debug logs."
+    ],
+    "commits": [
+      {
+        "id": "50d179c7dd87f5621fdc8582cc326bea9b0a19d5",
+        "date": "2026-11-27T17:00:14+08:00",
+        "title": "Add NPY waveform preset import support",
+        "body": "Read numeric NumPy arrays through the existing parse/completion pipeline with safe, memory-mapped loading and no pickle. Support first-axis time, scalar and array signals, complex I/Q, optional sequence columns, sparse indexed spans, exact large integer labels, and unknown non-finite values.\n\nAdd bounded decoded previews with dtype/shape information and preserve parser selection when sequence options change. Include a sample NPY file and preset, update QuickStart/README/AI skill guidance, and rebuild Windows/Linux services as 2026.11.27.1 with release checksums and history.\n\nVerified targeted Python and Go cases, actual browser search/preview/import, and Ubuntu WSL execution. Exclude personal Wave libraries, caches, temporary files, and unrelated local changes."
+      }
+    ],
+    "uncommitted": true
+  },
+  {
     "version": "2026.11.27.1",
     "date": "2026-11-27T08:57:05Z",
     "head": "5e5d175e6915d909f896b080b193e8b21316b916",

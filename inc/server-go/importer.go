@@ -916,6 +916,18 @@ func (m *importManager) runParserContext(
 	mapping importMapping,
 	python pythonRuntime,
 ) (map[string]any, error) {
+	if parent != nil {
+		if scope, ok := parent.Value(collectionReadScopeKey{}).(*collectionReadScope); ok && scope.parser != nil {
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
+			result, err := scope.parser.run(mapping)
+			if err != nil {
+				return nil, err
+			}
+			return normalizePythonParserResult(mapping, result)
+		}
+	}
 	if info, err := os.Stat(m.fileProcPath); err != nil || info.IsDir() {
 		return nil, fmt.Errorf("file parser was not found: %s", m.fileProcPath)
 	}
@@ -961,16 +973,20 @@ func (m *importManager) runParserContext(
 	if err = json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		return nil, fmt.Errorf("Python parser returned invalid JSON: %w", err)
 	}
+	return normalizePythonParserResult(mapping, result)
+}
+
+func normalizePythonParserResult(mapping importMapping, result map[string]any) (map[string]any, error) {
 	if mapping.Parser == "preview_npy_data" && boolValue(result["npyPreview"], false) {
 		return result, nil
 	}
 	if boolValue(result["tableDetected"], false) {
-		if err = normalizeTableParserResult(result); err != nil {
+		if err := normalizeTableParserResult(result); err != nil {
 			return nil, err
 		}
 		return result, nil
 	}
-	if err = normalizeCompletedParserResult(result); err != nil {
+	if err := normalizeCompletedParserResult(result); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -1264,7 +1280,7 @@ func (m *importManager) runSourceFileContext(
 	if err != nil {
 		return nil, err
 	}
-	lines, err := readImportSampleLines(sourcePath)
+	lines, err := importSampleForContext(ctx, sourcePath)
 	if err != nil {
 		return nil, err
 	}

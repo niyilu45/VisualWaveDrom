@@ -15927,8 +15927,8 @@ ${lines.join('\n')}`;
       }
     }
 
-    function notifyScopeOpener(documentSnapshot, sourceWaveId, isNewInstance) {
-      notifyWaveDocumentSync(documentSnapshot);
+    function notifyScopeOpener(documentSnapshot, sourceWaveId, isNewInstance, importState) {
+      if (notifyWaveDocumentSync(documentSnapshot, importState) && importState) return;
       try {
         if (window.opener && !window.opener.closed) {
           window.opener.postMessage({
@@ -15936,6 +15936,8 @@ ${lines.join('\n')}`;
             libraryId: currentWaveLibraryId,
             sourceWaveId: sourceWaveId || '',
             isNewInstance: !!isNewInstance,
+            collectionImport: !!importState,
+            transientState: importState && importState.transientState,
             document: documentSnapshot
           }, '*');
         }
@@ -16219,6 +16221,32 @@ ${lines.join('\n')}`;
           return Object.assign({}, tag, { transientState: scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, name)) || null });
         },
         getDocument: async () => Object.assign({}, await resolveInitialTag()),
+        importCollection: async () => {
+          if (!waveCollectionImporter) throw new Error('预设集合导入模块未加载');
+          await ensureScopeLibraryState();
+          if (!waveLibraryServerMode) throw new Error('预设集合导入需要通过 BAT 或 SH 启动');
+          let source = await requestComparisonFromOpener('import-source', requestedWaveDocumentName);
+          if (!source) {
+            const query = new URLSearchParams({ libraryId: currentWaveLibraryId, waveId: requestedWaveDocumentName });
+            const response = await fetch('/api/wave-document?' + query.toString(), { cache: 'no-store' });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || '无法读取来源波形图');
+            source = result.document;
+          }
+          const stored = normalizeSavedTag(source);
+          if (!stored || stored.name !== requestedWaveDocumentName) throw new Error('来源波形图不存在');
+          const index = findSavedTagIndex(stored.name);
+          if (index >= 0) savedTags[index] = stored;
+          else savedTags.push(stored);
+          rebuildSavedTagIndex();
+          editingWaveDocumentName = activeTagName = stored.name;
+          activateEditorHistoryContext(stored.name);
+          setEditorValue(stored.content, { clearCodeMirrorHistory: true });
+          setEditorHistoryBaseline(stored.content);
+          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, stored.name), scopeTransientState);
+          vwdDebugLog('collection-import', { phase: 'scope-open', documentName: stored.name, libraryId: currentWaveLibraryId });
+          await waveCollectionImporter.open();
+        },
         getTransientState: async () => {
           await resolveInitialTag();
           return scopeTransientState;
@@ -16610,17 +16638,20 @@ ${lines.join('\n')}`;
         && (left.waveEditMode || '') === (right.waveEditMode || '');
     }
 
-    function notifyWaveDocumentSync(document) {
-      if (!waveLibrarySyncChannel || !document) return;
+    function notifyWaveDocumentSync(document, importState) {
+      if (!waveLibrarySyncChannel || !document) return false;
       try {
         waveLibrarySyncChannel.postMessage({
           type: 'wave-document-saved',
           sourceClientId: waveLibraryClientId,
           libraryId: currentWaveLibraryId,
           waveId: document.name,
-          revision: document.revision
+          revision: document.revision,
+          collectionImport: !!importState,
+          transientState: importState && importState.transientState
         });
-      } catch (_e) { /* page is closing */ }
+        return true;
+      } catch (_e) { return false; }
     }
 
     async function saveSingleWaveDocumentToServer(options) {
@@ -17605,7 +17636,7 @@ ${lines.join('\n')}`;
             || message.libraryId !== currentWaveLibraryId
             || !message.waveId) return;
         const messageWaveId = String(message.waveId);
-        if (singleWaveViewActive && messageWaveId !== requestedWaveDocumentName) {
+        if ((singleWaveViewActive || scopeWaveViewActive) && messageWaveId !== requestedWaveDocumentName) {
           vwdDebugLog('wave-library', {
             phase: 'cross-page-sync-ignored',
             reason: 'different-standalone-document',
@@ -17633,12 +17664,24 @@ ${lines.join('\n')}`;
           if (singleWaveViewActive && remote.name === requestedWaveDocumentName) {
             lastSingleWaveSyncedSignature = singleWaveSyncSignature(remote);
           }
-          if (remote.name === editingWaveDocumentName) loadSavedTag(remote.name);
+          if (message.collectionImport) {
+            scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), message.transientState || null);
+          }
+          if (scopeWaveViewActive) {
+            if (remote.name === editingWaveDocumentName) {
+              setEditorValue(remote.content, { clearCodeMirrorHistory: true });
+              setEditorHistoryBaseline(remote.content);
+            }
+            if (message.collectionImport) {
+              await window.__visualWaveDromScopeView?.applyImportedSource(remote, message.transientState);
+            }
+          } else if (remote.name === editingWaveDocumentName) loadSavedTag(remote.name);
           else {
             refreshWaveDocumentCard(remote.name);
             refreshWaveDocumentTitle(remote.name, true);
           }
-          notifyScopeComparisonWindows(remote.name, remote);
+          notifyScopeComparisonWindows(remote.name, message.collectionImport
+            ? Object.assign({}, remote, { transientState: message.transientState }) : remote);
           vwdDebugLog('wave-library', {
             phase: 'cross-page-sync',
             documentName: remote.name,
@@ -17857,6 +17900,19 @@ ${lines.join('\n')}`;
             requestId: message.requestId, libraryId, result, error }, '*');
           if (message.action === 'list') {
             respond(listScopeComparisonDocuments());
+          } else if (message.action === 'import-source') {
+            event.source.postMessage({ type: 'visualwavedrom-scope-compare-response', requestId: message.requestId,
+              libraryId, pending: true }, '*');
+            void ensureWaveDocumentLoaded(String(message.waveId || '')).then(async (tag) => {
+              if (!tag) throw new Error('来源波形图不存在或已被删除');
+              if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
+              // Include buffered JSON edits before the scope reads its shared import source.
+              if (tag.name === editingWaveDocumentName) flushPersistEditorJson();
+              flushPersistSavedTags();
+              if (!await flushScheduledWaveLibraryServerSave()) throw new Error('来源波形图工作数据同步失败');
+              if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
+              respond(getWaveDocumentServerSnapshot(getSavedTagByName(tag.name), tag.name === editingWaveDocumentName));
+            }).catch((error) => respond(null, error.message));
           } else if (message.action === 'load') {
             event.source.postMessage({ type: 'visualwavedrom-scope-compare-response', requestId: message.requestId,
               libraryId, pending: true }, '*');
@@ -17986,6 +18042,10 @@ ${lines.join('\n')}`;
           upsertSavedTag(remote.name, remote, { skipSort: true, skipListRefresh: true });
         }
 
+        if (message.collectionImport) {
+          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), message.transientState || null);
+          notifyOpenScopeWindowsAfterCollectionImport(remote.name, message.transientState, event.source);
+        }
         if (message.isNewInstance) {
           const parent = findNavDocumentParent(navTreeState, message.sourceWaveId) || navTreeState;
           parent.documents = Array.isArray(parent.documents) ? parent.documents : [];
@@ -18499,6 +18559,7 @@ ${lines.join('\n')}`;
       applyEditorChange(newText, selectionStart, selectionEnd, {
         skipFocus: true,
         skipSyncPersist: true,
+        skipRender: scopeWaveViewActive,
         source: parsed,
         metrics: serialized.metrics
       });
@@ -19026,14 +19087,15 @@ ${lines.join('\n')}`;
       return state;
     }
 
-    function notifyOpenScopeWindowsAfterCollectionImport(documentName, transientState) {
+    function notifyOpenScopeWindowsAfterCollectionImport(documentName, transientState, sourceWindow) {
       const refs = scopeWindowRefs.get(documentName);
       const comparisons = scopeComparisonTargets(documentName);
-      if ((!refs || !refs.size) && !comparisons.size) return;
       const tag = getSavedTagByName(documentName);
       const snapshot = getWaveDocumentServerSnapshot(tag, true);
       if (!snapshot) return;
       if (comparisons.size) notifyScopeComparisonWindows(documentName, Object.assign({}, snapshot, { transientState }));
+      // Broadcast also reaches scopes opened directly, without a retained opener reference.
+      if (notifyWaveDocumentSync(snapshot, { transientState })) return;
       if (!refs || !refs.size) return;
       let notified = 0;
       Array.from(refs).forEach((scopeWindow) => {
@@ -19041,6 +19103,7 @@ ${lines.join('\n')}`;
           refs.delete(scopeWindow);
           return;
         }
+        if (scopeWindow === sourceWindow) return;
         try {
           scopeWindow.postMessage({
             type: 'visualwavedrom-scope-import-applied',
@@ -26198,7 +26261,13 @@ ${lines.join('\n')}`;
             return [];
           }
         },
-        setStatus,
+        setStatus: (ok, message) => {
+          setStatus(ok, message);
+          if (scopeWaveViewActive) window.__visualWaveDromScopeView?.setStatus(message);
+        },
+        onClose: () => {
+          if (scopeWaveViewActive) document.getElementById('scope-import-preset')?.focus({ preventScroll: true });
+        },
         debugLog: vwdDebugLog,
         refreshEditors: () => {
           if (codeMirrorEditor && !app.classList.contains('json-panel-hidden')) codeMirrorEditor.refresh();
@@ -26270,7 +26339,12 @@ ${lines.join('\n')}`;
           }
           if (result.changed || JSON.stringify(previousScopeState ?? null) !== JSON.stringify(scopeTransientState)) {
             await reportApplyStage('notifying', true);
-            notifyOpenScopeWindowsAfterCollectionImport(documentName, scopeTransientState);
+            if (!scopeWaveViewActive) notifyOpenScopeWindowsAfterCollectionImport(documentName, scopeTransientState);
+          }
+          if (scopeWaveViewActive) {
+            const snapshot = getWaveDocumentServerSnapshot(getSavedTagByName(documentName), false);
+            await window.__visualWaveDromScopeView.applyImportedSource(snapshot, scopeTransientState);
+            notifyScopeOpener(snapshot, documentName, false, { transientState: scopeTransientState });
           }
           await reportApplyStage('finalizing', false);
           result.formulaResult = resolvedPayload.formulaResult || null;

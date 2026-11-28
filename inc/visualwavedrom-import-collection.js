@@ -4101,6 +4101,8 @@
           updateCount: result.count,
           createdCount: result.createdCount,
           workerCount: payload.workerCount,
+          uniqueFileCount: payload.uniqueFileCount,
+          reusedFileCount: payload.reusedFileCount,
           parseDurationMs: payload.parseDurationMs,
           serverDurationMs: payload.durationMs,
           clientDurationMs: Math.round(progressNow() - startedAt)
@@ -4242,6 +4244,7 @@
       clearPresetNavigationHighlight();
       stopProgress();
       debug({ phase: 'modal-close' });
+      if (typeof settings.onClose === 'function') settings.onClose();
     }
 
     pickRootButton.addEventListener('click', () => { void chooseRoot(); });

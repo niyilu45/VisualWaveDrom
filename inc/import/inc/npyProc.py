@@ -3,7 +3,28 @@
 from __future__ import print_function
 
 import math
+import os
 from contextlib import contextmanager
+
+_shared_arrays = None
+
+
+@contextmanager
+def shared_arrays():
+    global _shared_arrays
+    _shared_arrays = {}
+    try:
+        yield
+    finally:
+        for array in _shared_arrays.values():
+            if getattr(array, "_mmap", None) is not None:
+                array._mmap.close()
+        _shared_arrays.clear()
+        _shared_arrays = None
+
+
+def shared_array_loads():
+    return len(_shared_arrays or {})
 
 
 @contextmanager
@@ -14,7 +35,10 @@ def open_array(file_path):
         raise ValueError("NPY import requires numpy in the Python runtime used by the service")
     array = None
     try:
-        array = np.load(file_path, mmap_mode="r", allow_pickle=False)
+        key = os.path.normcase(os.path.realpath(file_path))
+        array = _shared_arrays.get(key) if _shared_arrays is not None else None
+        if array is None:
+            array = np.load(file_path, mmap_mode="r", allow_pickle=False)
         if not isinstance(array, np.ndarray):
             raise ValueError("expected a single .npy array, not an .npz archive")
         if array.dtype.kind not in "biufc" or array.dtype.hasobject:
@@ -23,13 +47,16 @@ def open_array(file_path):
             raise ValueError("NPY floating point dtype is too wide; use float16/32/64 or complex64/128")
         if not array.size:
             raise ValueError("NPY array is empty")
+        if _shared_arrays is not None:
+            _shared_arrays[key] = array
         yield array
     except (IOError, OSError, TypeError, ValueError) as error:
         raise ValueError("cannot read NPY: %s" % error)
     finally:
-        if getattr(array, "_mmap", None) is not None:
+        cached = _shared_arrays is not None and any(item is array for item in _shared_arrays.values())
+        if not cached and getattr(array, "_mmap", None) is not None:
             array._mmap.close()
-        elif hasattr(array, "close"):
+        elif not cached and hasattr(array, "close"):
             array.close()
 
 

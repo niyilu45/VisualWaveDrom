@@ -2327,6 +2327,10 @@ func prepareCollectionEntry(
 	if err != nil {
 		return rule, collectionSearchEntry{}, err
 	}
+	return prepareCollectionTextEntry(rule, match, forcedHeaderRow, lines)
+}
+
+func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileMatch, forcedHeaderRow int, lines []string) (collectionPresetPath, collectionSearchEntry, error) {
 	prepared := rule
 	entry := collectionSearchEntry{
 		Index: -1, Name: rule.Name, HasSeq: rule.HasSeq,
@@ -2487,6 +2491,11 @@ func searchCollectionFiles(
 	managers ...*importManager,
 ) (collectionSearchResult, error) {
 	startedAt := time.Now()
+	reads := newCollectionReadScope()
+	var manager *importManager
+	if len(managers) > 0 {
+		manager = managers[0]
+	}
 	rootPath, err := resolveCollectionRoot(rawRootPath, baseDir)
 	if err != nil {
 		return collectionSearchResult{}, err
@@ -2613,14 +2622,20 @@ func searchCollectionFiles(
 	if err = scanCollectionFiles(rootPath, rules, &result, runner); err != nil {
 		return collectionSearchResult{}, fmt.Errorf("collection search failed: %w", err)
 	}
+	remainingReads := make(map[string]int)
+	for _, entry := range result.Entries {
+		sort.Slice(entry.Matches, func(left, right int) bool {
+			return entry.Matches[left].RelativePath < entry.Matches[right].RelativePath
+		})
+		if len(entry.Matches) > 0 {
+			remainingReads[collectionPathKey(canonicalExistingPath(entry.Matches[0].Path))]++
+		}
+	}
 	for index := range result.Entries {
 		entry := &result.Entries[index]
 		if entry.Status == "formula" {
 			continue
 		}
-		sort.Slice(entry.Matches, func(left, right int) bool {
-			return entry.Matches[left].RelativePath < entry.Matches[right].RelativePath
-		})
 		switch len(entry.Matches) {
 		case 0:
 			if entry.Status != "folder-missing" {
@@ -2642,8 +2657,12 @@ func searchCollectionFiles(
 		if runtimeRule.Name == "" {
 			runtimeRule.Name = collectionDefaultSignalName(entry.Matches[0].FileName) + entry.NameSuffix
 		}
-		preparedRule, preparedEntry, prepareErr := prepareCollectionEntry(
-			runtimeRule, entry.Matches[0], 0, managers...)
+		preparedRule, preparedEntry, prepareErr := reads.prepare(runtimeRule, entry.Matches[0], manager)
+		readKey := collectionPathKey(canonicalExistingPath(entry.Matches[0].Path))
+		remainingReads[readKey]--
+		if remainingReads[readKey] == 0 {
+			delete(reads.sources, readKey)
+		}
 		if prepareErr != nil {
 			entry.Status = "config-error"
 			entry.Message = prepareErr.Error()
@@ -2876,7 +2895,14 @@ func (s *service) parseCollectionEntry(
 	if isNPYFile(sourcePath) {
 		return s.parseNPYCollectionEntry(ctx, rule, entry, match)
 	}
-	preparedRule, preparedEntry, err := prepareCollectionEntry(rule, match, 0)
+	var preparedRule collectionPresetPath
+	var preparedEntry collectionSearchEntry
+	var err error
+	if scope, ok := ctx.Value(collectionReadScopeKey{}).(*collectionReadScope); ok {
+		preparedRule, preparedEntry, err = scope.prepare(rule, match, s.imports)
+	} else {
+		preparedRule, preparedEntry, err = prepareCollectionEntry(rule, match, 0)
+	}
 	if err != nil {
 		return collectionImportEntryResult{err: fmt.Errorf("%s: %w", match.RelativePath, err)}
 	}
@@ -2904,7 +2930,7 @@ func (s *service) parseCollectionEntry(
 			"delimiter":   preparedRule.Delimiter,
 		}
 	} else {
-		lines, readErr := readImportSampleLines(sourcePath)
+		lines, readErr := importSampleForContext(ctx, sourcePath)
 		if readErr != nil {
 			return collectionImportEntryResult{err: readErr}
 		}
@@ -3225,12 +3251,13 @@ func (s *service) importCollectionFiles(
 		return nil, errors.New(python.Error)
 	}
 	entryResults := make([]collectionImportEntryResult, len(importEntries))
+	groups := groupCollectionImports(importEntries)
 	workerCount := runtime.GOMAXPROCS(0)
 	if workerCount > collectionParserWorkers {
 		workerCount = collectionParserWorkers
 	}
-	if workerCount > len(importEntries) {
-		workerCount = len(importEntries)
+	if workerCount > len(groups) {
+		workerCount = len(groups)
 	}
 	if workerCount < 1 {
 		workerCount = 1
@@ -3253,28 +3280,12 @@ func (s *service) importCollectionFiles(
 						return
 					}
 				}
-				entry := importEntries[index]
-				var result collectionImportEntryResult
-				ruleIndex := collectionEntryRuleIndex(entry)
-				if ruleIndex < 0 || ruleIndex >= len(preset.Paths) {
-					result = collectionImportEntryResult{
-						err: errors.New("collection rule index is invalid"),
-					}
-				} else {
-					result = s.parseCollectionEntry(
-						ctx, catalog, search, entry, preset.Paths[ruleIndex])
-					for _, update := range result.updates {
-						update["commDly"] = preset.CommDly
-						update["dly"] = preset.Paths[ruleIndex].UsrGen.Dly
-					}
-				}
-				entryResults[index] = result
-				s.recordCollectionImportProgress(progressToken, result)
+				s.parseCollectionImportGroup(ctx, catalog, search, preset, importEntries, groups[index], entryResults, progressToken, python)
 			}
 		}()
 	}
 enqueueJobs:
-	for index := range importEntries {
+	for index := range groups {
 		select {
 		case <-ctx.Done():
 			break enqueueJobs
@@ -3325,9 +3336,10 @@ enqueueJobs:
 	return map[string]any{
 		"rootPath": search.RootPath, "preset": preset, "variables": variables,
 		"search": search, "files": files, "updates": updates,
-		"skippedCount": len(search.Entries) - len(importEntries) - formulaCount,
-		"formulaCount": formulaCount,
-		"workerCount":  workerCount, "parseDurationMs": parseDurationMS,
+		"skippedCount":    len(search.Entries) - len(importEntries) - formulaCount,
+		"formulaCount":    formulaCount,
+		"uniqueFileCount": len(groups), "reusedFileCount": len(importEntries) - len(groups),
+		"workerCount": workerCount, "parseDurationMs": parseDurationMS,
 		"durationMs": time.Since(startedAt).Milliseconds(),
 	}, nil
 }
