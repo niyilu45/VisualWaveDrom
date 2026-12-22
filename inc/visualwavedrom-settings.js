@@ -140,6 +140,7 @@
     let draft = [];
     let backdrop = false;
     const classifier = () => window.visualWaveDromClassifier;
+    const visibleClasses = () => draft.slice(0, Number(dialog.querySelector('#wave-classifier-count').value));
 
     function closeClassifier() {
       dialog.hidden = true;
@@ -151,7 +152,7 @@
       const count = dialog.querySelector('#wave-classifier-count');
       const result = count.value === '' || !count.validity.valid
         ? { error: '\u5206\u7c7b\u6570\u91cf\u5e94\u4e3a 0 \u81f3 ' + classifier().maxClasses + ' \u7684\u6574\u6570', index: -1 }
-        : classifier().validate(draft);
+        : classifier().validate(visibleClasses());
       dialog.querySelector('#wave-classifier-status').textContent = result.error || '';
       dialog.querySelector('#wave-classifier-save').disabled = !!result.error;
       count.setAttribute('aria-invalid', String(result.index === -1));
@@ -164,7 +165,7 @@
     function renderRows() {
       const list = dialog.querySelector('#wave-classifier-list');
       list.replaceChildren();
-      draft.forEach((value, index) => {
+      visibleClasses().forEach((value, index) => {
         const label = document.createElement('label');
         label.className = 'wave-classifier-row';
         const name = document.createElement('span');
@@ -218,7 +219,8 @@
         count.max = String(classifier().maxClasses);
         count.addEventListener('input', () => {
           if (count.value !== '' && count.validity.valid) {
-            draft = Array.from({ length: Number(count.value) }, (_, index) => draft[index] || '');
+            // A count like 10 passes through 1 while typing. Only discard hidden rows on save.
+            while (draft.length < Number(count.value)) draft.push('');
             renderRows();
           } else validateDraft();
         });
@@ -230,8 +232,9 @@
         });
         dialog.querySelector('#wave-classifier-cancel').addEventListener('click', closeClassifier);
         dialog.querySelector('#wave-classifier-save').addEventListener('click', () => {
-          if (validateDraft().error) return;
-          const result = classifier().save(draft, dialog.querySelector('#wave-classifier-enabled').checked);
+          const checked = validateDraft();
+          if (checked.error) return;
+          const result = classifier().save(checked.classes, dialog.querySelector('#wave-classifier-enabled').checked);
           if (result.persisted) closeClassifier();
           else dialog.querySelector('#wave-classifier-status').textContent =
             '\u5206\u7c7b\u5df2\u5e94\u7528\uff0c\u4f46\u6d4f\u89c8\u5668\u672a\u5141\u8bb8\u4fdd\u5b58\u8bbe\u7f6e\uff1b\u5173\u95ed\u9875\u9762\u540e\u5c06\u6062\u590d\u539f\u914d\u7f6e\u3002';

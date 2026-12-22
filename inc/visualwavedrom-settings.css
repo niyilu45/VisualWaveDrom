@@ -225,11 +225,36 @@
 .wave-shortcut-feedback {
   padding: 0.5rem 1.5rem;
   overflow-wrap: anywhere;
+  max-height: 26vh;
+  overflow-y: auto;
 }
 
 #wave-shortcut-status {
   color: var(--error, #ef4444);
   font-size: 0.8125rem;
+}
+
+@media (max-width: 560px), (max-height: 560px) {
+  .ui-settings-dialog .modal-header,
+  .wave-shortcut-dialog .modal-header {
+    padding: 7px 10px;
+    font-size: min(1rem, 21px);
+  }
+  .ui-settings-dialog .modal-footer,
+  .wave-shortcut-dialog .modal-footer {
+    flex-wrap: wrap;
+    padding: 8px;
+    gap: 6px;
+  }
+  .ui-settings-dialog .modal-footer .modal-btn,
+  .wave-shortcut-dialog .modal-footer .modal-btn {
+    min-height: 36px;
+    padding: 5px 8px;
+    font-size: min(.875rem, 18px);
+    white-space: nowrap;
+  }
+  .wave-shortcut-feedback { padding: 4px 10px; }
+  .wave-shortcut-dialog .modal-body { padding: 8px 10px; }
 }
 
 @media (max-width: 560px) {

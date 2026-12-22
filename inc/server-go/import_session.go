@@ -17,9 +17,9 @@ import (
 type collectionReadScopeKey struct{}
 
 type collectionSourceRead struct {
-	lines []string
-	npy   map[string]any
-	err   error
+	text collectionTextPreview
+	npy  map[string]any
+	err  error
 }
 
 type collectionReadScope struct {
@@ -31,19 +31,19 @@ func newCollectionReadScope() *collectionReadScope {
 	return &collectionReadScope{sources: make(map[string]collectionSourceRead)}
 }
 
-func (scope *collectionReadScope) text(path string) ([]string, error) {
+func (scope *collectionReadScope) text(path string, headerRow int) (collectionTextPreview, error) {
 	key := collectionPathKey(canonicalExistingPath(path))
-	if source, ok := scope.sources[key]; ok {
-		return source.lines, source.err
+	if source, ok := scope.sources[key]; ok && source.err == nil && (headerRow < collectionPreviewLines || source.text.headerStart == headerRow) {
+		return source.text, source.err
 	}
-	lines, err := readCollectionPreviewLines(path)
-	scope.sources[key] = collectionSourceRead{lines: lines, err: err}
+	lines, err := readCollectionPreviewLines(path, headerRow)
+	scope.sources[key] = collectionSourceRead{text: lines, err: err}
 	return lines, err
 }
 
 func (scope *collectionReadScope) prepare(rule collectionPresetPath, match collectionFileMatch, manager *importManager) (collectionPresetPath, collectionSearchEntry, error) {
 	if !isNPYFile(match.Path) {
-		lines, err := scope.text(match.Path)
+		lines, err := scope.text(match.Path, rule.HeaderRow)
 		if err != nil {
 			return rule, collectionSearchEntry{}, err
 		}
@@ -62,22 +62,14 @@ func (scope *collectionReadScope) prepare(rule collectionPresetPath, match colle
 		return rule, collectionSearchEntry{}, source.err
 	}
 	preview := cloneJSONValue(source.npy, map[string]any{}).(map[string]any)
-	info, _ := preview["npy"].(map[string]any)
-	if npyHasSequence(rule) {
-		shape, _ := info["shape"].([]any)
-		width := intValue(info["arrayLength"], 1)
-		if len(shape) < 2 || width < 2 {
-			return rule, collectionSearchEntry{}, errors.New("NPY first-column sequence requires at least two columns")
-		}
-		info["arrayLength"] = width - 1
-	}
 	return npyCollectionEntryFromPreview(rule, match, preview)
 }
 
 func importSampleForContext(ctx context.Context, path string) ([]string, error) {
 	if ctx != nil {
 		if scope, ok := ctx.Value(collectionReadScopeKey{}).(*collectionReadScope); ok {
-			lines, err := scope.text(path)
+			preview, err := scope.text(path, 0)
+			lines := preview.lines
 			if len(lines) > importSampleLineLimit {
 				lines = lines[:importSampleLineLimit]
 			}

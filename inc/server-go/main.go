@@ -28,7 +28,7 @@ import (
 const (
 	appID                      = "VisualWaveDrom"
 	protocolScheme             = "visualwavedrom"
-	serviceAPIVersion          = 34
+	serviceAPIVersion          = 35
 	defaultPort                = 4173
 	maxWaveLibraryRequestBytes = 256 * 1024 * 1024
 	importMaxUploadBytes       = 128 * 1024 * 1024
@@ -1223,11 +1223,22 @@ func (s *service) handleImportSchemes(writer http.ResponseWriter, _ *http.Reques
 
 func (s *service) handleImportAnalyze(writer http.ResponseWriter, request *http.Request) {
 	payload := make(map[string]any)
-	if err := decodeJSONBody(writer, request, 64*1024, &payload); err != nil {
+	tableUpload := request.URL.Query().Get("importMode") == "table" &&
+		strings.HasPrefix(request.Header.Get("Content-Type"), "application/octet-stream")
+	if tableUpload {
+		payload["fileName"] = request.URL.Query().Get("fileName")
+		payload["importMode"] = "table"
+		payload["headerRow"] = request.URL.Query().Get("headerRow")
+	} else if err := decodeJSONBody(writer, request, 64*1024, &payload); err != nil {
 		sendJSON(writer, 400, map[string]any{"error": err.Error()})
 		return
 	}
+	importMode := strings.ToLower(strings.TrimSpace(stringValue(payload["importMode"])))
 	var sourceFile map[string]any
+	var tableReader io.Reader
+	if tableUpload {
+		tableReader = http.MaxBytesReader(writer, request.Body, importMaxUploadBytes)
+	}
 	if _, supplied := payload["sourcePath"]; supplied {
 		sourcePath, info, err := resolvePastedImportPath(
 			stringValue(payload["sourcePath"]), s.config.rootDir)
@@ -1235,20 +1246,43 @@ func (s *service) handleImportAnalyze(writer http.ResponseWriter, request *http.
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		sampleLines, err := readImportSampleLines(sourcePath)
-		if err != nil {
-			sendJSON(writer, 400, map[string]any{"error": err.Error()})
-			return
+		if importMode == "table" {
+			file, err := os.Open(sourcePath)
+			if err != nil {
+				sendJSON(writer, 400, map[string]any{"error": err.Error()})
+				return
+			}
+			defer file.Close()
+			tableReader = file
+		} else {
+			sampleLines, err := readImportSampleLines(sourcePath)
+			if err != nil {
+				sendJSON(writer, 400, map[string]any{"error": err.Error()})
+				return
+			}
+			payload["sampleLines"] = sampleLines
 		}
 		payload["fileName"] = info.Name()
-		payload["sampleLines"] = sampleLines
 		sourceFile = map[string]any{
 			"name": info.Name(), "path": sourcePath, "size": info.Size(),
 			"modifiedAt": info.ModTime().UTC().Format(time.RFC3339Nano),
 		}
 	}
+	var columns []string
+	if tableReader != nil {
+		requested, err := importTableHeaderRow(payload["headerRow"], 0)
+		if err != nil {
+			sendJSON(writer, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		sample, row, names, err := readImportTableHeader(tableReader, stringValue(payload["fileName"]), requested)
+		if err != nil {
+			sendJSON(writer, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		payload["sampleLines"], payload["headerRow"], columns = sample, row, names
+	}
 	result := s.imports.analyzeRequest(payload)
-	importMode := strings.ToLower(strings.TrimSpace(stringValue(payload["importMode"])))
 	if importMode == "table" {
 		headerRow := intValue(payload["headerRow"], 1)
 		if headerRow < 1 {
@@ -1260,13 +1294,17 @@ func (s *service) handleImportAnalyze(writer http.ResponseWriter, request *http.
 			analysis["explicitIndex"] = false
 			analysis["recommendedParser"] = "parse_table_data"
 			analysis["reason"] = fmt.Sprintf(
-				"表格模式；第 %d 行作为标题栏；每列标题作为信号名；数据从 0 自动编号",
+				"表格模式；第 %d 行作为标题栏；列标题作为信号名",
 				headerRow,
 			)
 		}
 		result["recommended"] = nil
 		result["importMode"] = "table"
 		result["headerRow"] = headerRow
+		if tableReader != nil {
+			result["tableColumns"] = columns
+			result["sampleLines"] = payload["sampleLines"]
+		}
 	}
 	result["ok"] = true
 	result["python"] = s.imports.pythonRuntime()
@@ -1280,7 +1318,7 @@ func (s *service) handleImportAnalyze(writer http.ResponseWriter, request *http.
 func (s *service) handleImportPreview(writer http.ResponseWriter, request *http.Request) {
 	if strings.HasPrefix(strings.ToLower(request.Header.Get("Content-Type")), "application/json") {
 		payload := make(map[string]any)
-		if err := decodeJSONBody(writer, request, 128*1024, &payload); err != nil {
+		if err := decodeJSONBody(writer, request, 512*1024, &payload); err != nil {
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
 		}
@@ -1292,10 +1330,13 @@ func (s *service) handleImportPreview(writer http.ResponseWriter, request *http.
 		}
 		var result map[string]any
 		if strings.EqualFold(stringValue(payload["importMode"]), "table") {
-			result, err = s.imports.runTableLocalFile(
-				sourcePath,
-				intValue(payload["headerRow"], 1),
-			)
+			options, parseErr := rowTableOptions(payload["headerRow"],
+				stringValue(payload["indexColumn"]), payload["selectedColumns"])
+			if parseErr != nil {
+				sendJSON(writer, 400, map[string]any{"error": parseErr.Error()})
+				return
+			}
+			result, err = s.imports.runTableLocalFileWithOptionsContext(request.Context(), sourcePath, options)
 		} else {
 			result, err = s.imports.runLocalFile(
 				stringValue(payload["schemeId"]),
@@ -1323,9 +1364,20 @@ func (s *service) handleImportPreview(writer http.ResponseWriter, request *http.
 	mappingIndex, _ := strconv.Atoi(request.URL.Query().Get("mappingIndex"))
 	var result map[string]any
 	if strings.EqualFold(request.URL.Query().Get("importMode"), "table") {
-		result, err = s.imports.runTableUploaded(
-			request.URL.Query().Get("fileName"), data,
-			intValue(request.URL.Query().Get("headerRow"), 1))
+		query := request.URL.Query()
+		var selection any
+		if query.Has("selectedColumns") {
+			if json.Unmarshal([]byte(query.Get("selectedColumns")), &selection) != nil || selection == nil {
+				sendJSON(writer, 400, map[string]any{"error": "无效的信号列选择"})
+				return
+			}
+		}
+		options, parseErr := rowTableOptions(query.Get("headerRow"), query.Get("indexColumn"), selection)
+		if parseErr != nil {
+			sendJSON(writer, 400, map[string]any{"error": parseErr.Error()})
+			return
+		}
+		result, err = s.imports.runTableUploaded(query.Get("fileName"), data, options)
 	} else {
 		result, err = s.imports.runUploaded(
 			request.URL.Query().Get("schemeId"), mappingIndex,
@@ -1586,10 +1638,15 @@ func (s *service) handleWaveDocument(writer http.ResponseWriter, request *http.R
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		document, err := s.store.readDocument(filePath, waveID)
-		if err != nil {
-			sendJSON(writer, 400, map[string]any{"error": err.Error()})
-			return
+		var document map[string]any
+		if request.URL.Query().Get("summary") == "1" {
+			document = documentsByName(library.Documents)[waveID]
+		} else {
+			document, err = s.store.readDocument(filePath, waveID)
+			if err != nil {
+				sendJSON(writer, 400, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		if document == nil {
 			sendJSON(writer, 404, map[string]any{"error": "Wave document not found"})

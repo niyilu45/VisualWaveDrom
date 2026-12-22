@@ -1,6 +1,12 @@
 (function (global) {
   'use strict';
   const sessions = new Map();
+  // On WebKitGTK, sharing the software canvas backend between the native
+  // glyphs and the plots avoids a texture transfer for every tiny cell.
+  const userAgent = global.navigator?.userAgent || '';
+  const canvasOptions = /^Linux\b/.test(global.navigator?.platform || '')
+    && /AppleWebKit\//.test(userAgent) && !/Chrom(?:e|ium)\//.test(userAgent)
+    ? { willReadFrequently: true } : undefined;
   const statusNames = { ok: '已确定', unknown: '无法判断', conflict: '时延冲突' };
   const alignmentNames = { 'previous-row': '上行对齐', 'next-row': '下行对齐', 'adjacent-rows': '上下行对齐', 'data-series': '等差补全', 'mixed-sources': '混合推算' };
   // Match the data fills in inc/skins/default.js; '=' uses type 2.
@@ -18,7 +24,85 @@
     locate: '<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2"/>'
   };
   function icon(name) { return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' + icons[name] + '</svg>'; }
-  function createOriginalPainter() {
+  // Keep the same aggregate limit. Dense 4K panes need more space for
+  // visible rows than for the small library of repeated skin glyphs.
+  const tilePixelLimit = 512 * 1024;
+  const tracePixelLimit = 3 * 1024 * 1024 - tilePixelLimit;
+  // Identical wave strings can have different labels or expand to different
+  // times. Compare the two panes independently, once per analysis result.
+  function shareTraceIfEqual(rows, index, other, field) {
+    const row = rows[index], prior = rows[other];
+    if (!row || !prior || row.period !== prior.period || row.phase !== prior.phase) return;
+    const a = row[field], b = prior[field];
+    if (a.length !== b.length) return;
+    for (let i = 0; i < a.length; i++) {
+      const r = a[i], s = b[i];
+      if (r.series || s.series || r.col !== s.col || r.end !== s.end || r.start !== s.start || r.finish !== s.finish
+          || r.state !== s.state || r.symbol !== s.symbol || r.value !== s.value || r.clockOrigin !== s.clockOrigin
+          || !!r.gap !== !!s.gap || r.unresolvedData !== s.unresolvedData) return;
+    }
+    row.traceId = other;
+  }
+  // Cache only the trace, never selection, warnings, edges or cursors.
+  function createTraceBands() {
+    let pixels = 0;
+    function pane() {
+      const bands = new Map(), owners = new Map();
+      let key = '', ratio = 1;
+      function release(index, band) {
+        pixels -= band.width * band.height;
+        band.width = band.height = 0;
+        bands.delete(index);
+      }
+      function clear() {
+        owners.clear();
+        for (const [index, entry] of bands) release(index, entry.band);
+      }
+      function beginFrame(canvas, dpr, from, to, first, last) {
+        key = [from, to].join(':');
+        // Reuse a visible owner's pixels only while its row is on screen.
+        owners.clear();
+        for (const [index, { band, id }] of bands) {
+          if (index < first || index >= last || band.width !== canvas.width || dpr !== ratio) release(index, band);
+          else owners.set(id, index);
+        }
+        ratio = dpr;
+      }
+      function endFrame() {
+        // Panning or zooming can make a formerly dense trace empty or sparse.
+        for (const [index, entry] of bands) if (entry.key !== key) release(index, entry.band);
+      }
+      function paint(context, row, mid, render) {
+        const id = row.traceId ?? row.index, index = owners.get(id) ?? row.index;
+        let entry = bands.get(index);
+        if (!entry) {
+          const width = context.canvas.width, height = Math.ceil(28 * ratio);
+          // Reserve two more row buffers for the original pane's strip.
+          if (pixels + 3 * width * height > tracePixelLimit) return false;
+          const band = document.createElement('canvas');
+          band.width = width; band.height = height;
+          const trace = band.getContext('2d', canvasOptions);
+          trace.scale(ratio, ratio);
+          trace.font = context.font;
+          entry = { band, trace, id, key: null };
+          bands.set(index, entry);
+          owners.set(id, index);
+          pixels += width * height;
+        }
+        const { band, trace } = entry;
+        if (entry.key !== key) {
+          if (entry.key !== null) trace.clearRect(0, 0, band.width / ratio, band.height / ratio);
+          render(trace, 14);
+          entry.key = key;
+        }
+        context.drawImage(band, 0, Math.round((mid - 14) * ratio) / ratio, band.width / ratio, band.height / ratio);
+        return true;
+      }
+      return { beginFrame, endFrame, paint, clear };
+    }
+    return { original: pane(), expanded: pane() };
+  }
+  function createOriginalPainter(bands) {
     if (!global.WaveDrom || !global.WaveSkin?.default || !global.Path2D) return null;
     const skin = global.WaveSkin.default, definitions = new Map(), styles = new Map(), glyphs = new Map(), recipes = new Map();
     const sheet = document.createElement('style'); sheet.media = 'not all';
@@ -43,10 +127,118 @@
         .map(node => ({ path: new Path2D(node[1].d), style: styles.get(node[1].class) })));
       return glyphs.get(id);
     }
-    function paintGlyph(context, id, x, y, width) {
+    // Assemble narrow glyphs in a single transparent scan strip. Drawing each
+    // tiny canvas separately can require tens of thousands of uploads per frame.
+    let pixelRatio = 1, strip = null, stripBudget = 0;
+    function clearStrip() {
+      if (!strip) return;
+      strip.sample.canvas.width = strip.paint.canvas.width = 0;
+      strip = null;
+    }
+    function prepareStrip(context) {
+      // The gap glyph extends above and below the normal 20px trace.
+      const width = context.canvas.width, pad = Math.ceil(3 * pixelRatio);
+      const height = Math.ceil(20 * pixelRatio) + pad * 2 + 1;
+      const buffer = (w) => {
+        // Keep pixel buffers in the painter's realm. Firefox otherwise crosses
+        // the popup boundary on every typed-array access.
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = height;
+        return canvas.getContext('2d', { willReadFrequently: true });
+      };
+      const paint = buffer(width), image = paint.createImageData(width, height);
+      strip = { width, height, pad, ratio: pixelRatio, paint, image, packed: new Uint32Array(image.data.buffer),
+        sample: buffer(Math.ceil(24 * pixelRatio) + 6), tiles: new Map(), pixels: 0, left: width, right: 0 };
+    }
+    function tileFor(id, width, dx, dy) {
+      // Cache native skin pixels, including subpixel phase, not signal data.
+      // Bound the total RGBA storage rather than counting mixed-size tiles.
+      const { tiles, sample, height } = strip;
+      let phases = tiles.get(id);
+      if (!phases) tiles.set(id, phases = new Map());
+      let sizes = phases.get(dy);
+      if (!sizes) phases.set(dy, sizes = new Map());
+      const key = Math.round(width * 10000) * 32 + dx;
+      let tile = sizes.get(key);
+      if (!tile) {
+        const w = Math.ceil(width * pixelRatio) + 6;
+        sample.setTransform(1, 0, 0, 1, 0, 0);
+        sample.clearRect(0, 0, w, height);
+        sample.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        strokeGlyph(sample, id, dx / pixelRatio, dy / pixelRatio, width, 20);
+        tile = { width: w, data: sample.getImageData(0, 0, w, height).data };
+        tile.packed = new Uint32Array(tile.data.buffer);
+        sizes.set(key, tile);
+        strip.pixels += w * height;
+        if (strip.pixels >= tilePixelLimit) { tiles.clear(); strip.pixels = 0; }
+      }
+      return tile;
+    }
+    function flushStrip(context) {
+      if (!strip || strip.right <= strip.left) return;
+      stripBudget--;
+      const { left, right, top, width, height, image, paint } = strip, span = right - left;
+      paint.putImageData(image, 0, 0, left, 0, span, height);
+      context.drawImage(paint.canvas, left, 0, span, height,
+        left / pixelRatio, top / pixelRatio, span / pixelRatio, height / pixelRatio);
+      if (span === width) image.data.fill(0);
+      else for (let row = 0; row < height; row++) image.data.fill(0, (row * width + left) * 4, (row * width + right) * 4);
+      strip.left = width; strip.right = 0;
+    }
+    function paintGlyph(context, id, x, y, width, height, clipLeft = 0, clipRight = Infinity) {
+      if (!stripBudget || width <= 0 || width > 24) {
+        flushStrip(context);
+        strokeGlyph(context, id, x, y, width, height);
+        return;
+      }
+      if (!strip) prepareStrip(context);
+      const px = x * pixelRatio, py = y * pixelRatio;
+      const inset = id === 'gap' ? Math.ceil(width * pixelRatio / 2) : 0;
+      const left = Math.floor(px) - 2 - inset, top = Math.floor(py) - strip.pad;
+      const tile = tileFor(id, width, Math.round((px - left) * 4) / 4, py - top);
+      const start = Math.max(0, Math.round(clipLeft * pixelRatio) - left, -left);
+      const end = Math.min(tile.width, Math.round(clipRight * pixelRatio) - left, strip.width - left);
+      if (start >= end) return;
+      strip.left = Math.min(strip.left, left + start);
+      strip.right = Math.max(strip.right, left + end);
+      strip.top = top;
+      // Source-over on straight RGBA. Preserve overlap at transitions, and
+      // leave transparent pixels untouched for the grid and row selection.
+      const src = tile.data, dest = strip.image.data, w = tile.width;
+      const sourcePixels = tile.packed, destPixels = strip.packed;
+      const stride = strip.width, rows = strip.height;
+      for (let row = 0; row < rows; row++) {
+        let d = (row * stride + left + start) * 4;
+        const limit = (row * w + end) * 4;
+        for (let s = (row * w + start) * 4; s < limit; s += 4, d += 4) {
+          const a = src[s + 3];
+          if (!a) continue;
+          if (a === 255 || !dest[d + 3]) {
+            destPixels[d >>> 2] = sourcePixels[s >>> 2];
+          } else {
+            const b = dest[d + 3] * (255 - a) / 255, scale = 1 / (a + b);
+            dest[d] = (src[s] * a + dest[d] * b) * scale;
+            dest[d + 1] = (src[s + 1] * a + dest[d + 1] * b) * scale;
+            dest[d + 2] = (src[s + 2] * a + dest[d + 2] * b) * scale;
+            dest[d + 3] = a + b;
+          }
+        }
+      }
+    }
+    function strokeGlyph(context, id, x, y, width, height) {
+      context.save();
+      context.translate(x, y);
       for (const item of glyph(id)) {
         if (!item.style) continue;
-        const path = new Path2D(); path.addPath(item.path, new DOMMatrix([width / 20, 0, 0, 1, x, y]));
+        // Keep only the latest size per glyph. Translating the canvas reuses
+        // the path for all cells without scaling the stroke width.
+        if (item.width !== width || item.height !== height) {
+          item.scaled = new Path2D();
+          item.scaled.addPath(item.path, new DOMMatrix([width / 20, 0, 0, height / 20, 0, 0]));
+          item.width = width;
+          item.height = height;
+        }
+        const path = item.scaled;
         const style = item.style;
         if (style.fill !== 'none') { context.fillStyle = style.fill; context.fill(path); }
         if (style.stroke !== 'none') {
@@ -54,32 +246,47 @@
           context.lineCap = 'round'; context.lineJoin = 'miter'; context.stroke(path);
         }
       }
+      context.restore();
     }
     let seedId = 0, signals = [], groups = [];
-    function recipe(previous, symbol) {
-      const supported = /^[01xzpPnNhHlLud2-9=]$/;
-      previous = previous ? supported.test(previous) ? previous : 'x' : '';
-      symbol = supported.test(symbol) ? symbol : 'x';
-      const key = previous + ':' + symbol;
-      if (recipes.has(key)) return recipes.get(key);
-      // Reuse the main diagram's parser on a tiny seed, never on a full source row.
+    const supported = /^[01xzpPnNhHlLud2-9=]$/;
+    function recipeKey(runs, index, continuation) {
+      const previous = continuation ? '' : runs[index - 1]?.symbol;
+      const symbol = runs[index].symbol;
+      return (previous ? supported.test(previous) ? previous : 'x' : '') + (supported.test(symbol) ? symbol : 'x');
+    }
+    function prepareRecipes(rows) {
+      // Parse the distinct transitions together. Rendering a seed SVG for each
+      // new transition during the first scroll blocks the entire frame.
+      const needed = new Set();
+      for (const row of rows) {
+        const wave = signals[row.index]?.wave || '', runs = row.referenceRuns;
+        for (let i = 0; i < runs.length; i++) {
+          const key = recipeKey(runs, i, /[.| ]/.test(wave[runs[i].col] || ''));
+          if (!recipes.has(key)) needed.add(key);
+        }
+      }
+      if (!needed.size) return;
       const mount = document.createElement('div'), prefix = 'timing-native-seed-' + (++seedId) + '-';
       mount.id = prefix + '0'; mount.hidden = true; document.body.appendChild(mount);
       try {
-        const source = { signal: [{ wave: previous + symbol + '..' }], config: { hscale: 1 } };
+        const keys = Array.from(needed);
+        const source = { signal: keys.map(key => ({ wave: key + '..' })), config: { hscale: 1 } };
         global.WaveDrom.RenderWaveForm(0, source, prefix, false);
         const svg = mount.querySelector('svg');
         global.VisualWaveDromWaveGeometry?.alignDataTransitions(svg, source);
-        const uses = Array.from(svg.querySelector('[id^="wavelane_draw_"]').children).filter(node => node.localName === 'use');
-        const offset = previous ? 2 : 0, origin = offset * 20;
         const read = (use, base) => ({ id: (use.getAttribute('href') || use.getAttribute('xlink:href')).slice(1),
           x: (use.transform.baseVal.consolidate()?.matrix.e || 0) - base });
-        const result = { initial: uses.slice(offset, offset + 2).map(use => read(use, origin)),
-          repeat: uses.slice(offset + 2, offset + 4).map(use => read(use, origin + 40)) };
-        recipes.set(key, result); return result;
+        svg.querySelectorAll('[id^="wavelane_draw_"]').forEach((lane, index) => {
+          const uses = Array.from(lane.children).filter(node => node.localName === 'use');
+          const key = keys[index], offset = key.length === 2 ? 2 : 0, origin = offset * 20;
+          recipes.set(key, { initial: uses.slice(offset, offset + 2).map(use => read(use, origin)),
+            repeat: uses.slice(offset + 2, offset + 4).map(use => read(use, origin + 40)) });
+        });
       } finally { mount.remove(); }
     }
-    function configure(source) {
+    function configure(source, rows, expanded) {
+      bands.clear();
       signals = []; groups = [];
       function walk(list, depth) {
         for (const entry of list || []) {
@@ -91,10 +298,36 @@
         }
       }
       walk(source.signal, 0);
+      const candidates = new Map();
+      signals.forEach(({ wave }, index) => {
+        if (typeof wave !== 'string' || wave.length < 128) return;
+        const other = candidates.get(wave);
+        if (other === undefined) { candidates.set(wave, index); return; }
+        shareTraceIfEqual(rows, index, other, 'referenceRuns');
+        shareTraceIfEqual(expanded, index, other, 'drawRuns');
+      });
+      prepareRecipes(rows);
     }
-    function paint(row, context, x, from, to, mid, first) {
+    function beginFrame(canvas, ratio, from, to, first, last) {
+      if (strip && (strip.width !== canvas.width || strip.ratio !== ratio)) clearStrip();
+      pixelRatio = ratio;
+      bands.beginFrame(canvas, ratio, from, to, first, last);
+    }
+    function paint(row, context, x, from, to, mid, first, height) {
+      const runs = row.referenceRuns;
+      if (first >= runs.length || runs[first].start > to) return;
+      // Clocks and hatched unknowns can span thousands of cells in one run.
+      const dense = height === 20 && (x(from + 1) - x(from)) * row.period < 8
+        && (runs.length >= 128 || runs.some(run => run.end - run.col >= 128 && /[pnxud]/i.test(run.state)));
+      const render = (trace, y) => paintTrace(row, trace, x, from, to, y, first, height);
+      if (!dense || !bands.paint(context, row, mid, render)) render(context, mid);
+    }
+    function paintTrace(row, context, x, from, to, mid, first, height) {
       const runs = row.referenceRuns, wave = signals[row.index]?.wave || '', scale = x(from + 1) - x(from);
-      const cycleWidth = row.period * scale, top = mid - 10, labels = [];
+      const cycleWidth = row.period * scale, top = mid - height / 2, labels = [];
+      // Alternating long holds and short native transitions can flush a
+      // strip per cell. Bound uploads per row; use paths for the remaining runs.
+      stripBudget = height === 20 && cycleWidth < 16 ? 2 : 0;
       let previousPixel = -Infinity;
       context.save(); context.font = '14.6667px Helvetica, Arial, sans-serif';
       for (let index = first; index < runs.length; index++) {
@@ -108,55 +341,67 @@
           if (lo > index) { index = lo - 1; continue; }
         }
         previousPixel = x2;
-        const previous = runs[index - 1], continuation = /[.| ]/.test(wave[run.col] || '');
-        const native = recipe(continuation ? '' : previous?.symbol || '', run.symbol);
+        const continuation = /[.| ]/.test(wave[run.col] || '');
+        const native = recipes.get(recipeKey(runs, index, continuation));
         const clock = /[pn]/i.test(run.state), hatched = ['x', 'u', 'd'].includes(run.state.toLowerCase());
         if (clock || hatched) {
           const origin = clock ? run.clockOrigin : run.start;
           const stride = Math.max(1, Math.ceil(3 / cycleWidth)), duration = row.period * stride;
           const begin = Math.max(0, Math.floor((Math.max(from, run.start) - origin) / duration));
-          context.save(); context.beginPath(); context.rect(x1, top - 3, Math.max(0, x2 - x1), 26); context.clip();
-          for (let cell = begin; origin + cell * duration < Math.min(to, run.finish); cell++) {
-            const px = x(origin + cell * duration), width = cycleWidth * stride;
-            for (const use of native.repeat) paintGlyph(context, use.id, px + use.x / 40 * width, top, width / 2);
+          const width = cycleWidth * stride, useStrip = stripBudget > 0;
+          if (!useStrip) {
+            flushStrip(context);
+            context.save(); context.beginPath(); context.rect(x1, top - 3, Math.max(0, x2 - x1), height + 6); context.clip();
           }
-          context.restore();
-        } else if (x2 > x1) paintGlyph(context, native.repeat[1].id, x1, top, x2 - x1);
+          for (let cell = begin; origin + cell * duration < Math.min(to, run.finish); cell++) {
+            const px = x(origin + cell * duration);
+            for (const use of native.repeat) paintGlyph(context, use.id, px + use.x / 40 * width, top, width / 2, height, x1, x2);
+          }
+          if (!useStrip) context.restore();
+        } else if (x2 > x1) paintGlyph(context, native.repeat[1].id, x1, top, x2 - x1, height);
         if (!continuation && run.start >= from - row.period && run.start <= to) {
           const width = clock ? cycleWidth / 2 : Math.min(20, cycleWidth / 2);
-          for (const use of native.initial) paintGlyph(context, use.id, x(run.start) + use.x / 20 * width, top, width);
+          for (const use of native.initial) paintGlyph(context, use.id, x(run.start) + use.x / 20 * width, top, width, height);
         }
         if (run.gap) {
           const begin = Math.max(run.col, Math.floor((from + row.phase) / row.period));
           const finish = Math.min(run.end, Math.ceil((to + row.phase) / row.period));
           const stride = Math.max(1, Math.ceil(8 / cycleWidth));
           for (let col = wave.indexOf('|', begin); col >= 0 && col < finish; col = wave.indexOf('|', col + stride))
-            paintGlyph(context, 'gap', x((col + 0.5) * row.period - row.phase), top, Math.min(20, cycleWidth));
+            paintGlyph(context, 'gap', x((col + 0.5) * row.period - row.phase), top, Math.min(20, cycleWidth), height);
         }
         if (run.state === 'bus' && (!continuation || index === 0 || index === first)) {
           let finish = run.finish;
           for (let next = index + 1; next < runs.length && runs[next].state === 'bus'
             && /[.| ]/.test(wave[runs[next].col] || ''); next++) finish = runs[next].finish;
-          if (!continuation || index === 0) labels.push({ start: run.start, finish, value: run.value });
-          else if (index === first) {
+          if (!continuation || index === 0) {
+            if (x(finish) - x(run.start) >= 20) labels.push({ start: run.start, finish, value: run.value });
+          } else if (index === first) {
             let begin = index;
             while (begin > 0 && /[.| ]/.test(wave[runs[begin].col] || '')) begin--;
             labels.push({ start: runs[begin].start, finish, value: run.value });
           }
         }
       }
+      flushStrip(context);
       context.fillStyle = '#000000'; context.textAlign = 'center'; context.setLineDash([]);
       for (const label of labels) {
         const left = Math.max(x(label.start) + 4, x(from)), right = Math.min(x(label.finish) - 4, x(to));
         if (right - left < 12) continue;
         const lines = String(label.value).split(/\r\n|\r|\n/);
-        context.save(); context.beginPath(); context.rect(left, mid - 23, right - left, 46); context.clip();
-        lines.forEach((line, index) => context.fillText(line, (left + right) / 2, mid + 5 + (index - (lines.length - 1) / 2) * 16));
+        context.save(); context.beginPath(); context.rect(left, top, right - left, height); context.clip();
+        lines.forEach((line, index) => context.fillText(line, (left + right) / 2,
+          mid + 5 + (index - (lines.length - 1) / 2) * 16, right - left - 2));
         context.restore();
       }
       context.restore();
     }
-    return { configure, paint, groups: () => groups, dispose() { signals = []; groups = []; glyphs.clear(); recipes.clear(); definitions.clear(); styles.clear(); } };
+    function dispose() {
+      bands.clear();
+      clearStrip();
+      signals = []; groups = []; glyphs.clear(); recipes.clear(); definitions.clear(); styles.clear();
+    }
+    return { configure, beginFrame, paint, hide() { bands.clear(); clearStrip(); }, groups: () => groups, dispose };
   }
   function open(host) {
     const old = sessions.get(host.id);
@@ -169,7 +414,7 @@
     doc.write('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>时延检查</title></head><body class="timing-view"></body></html>');
     doc.close();
     const stylesheet = doc.createElement('link'); stylesheet.rel = 'stylesheet';
-    stylesheet.href = new URL('inc/visualwavedrom-timing.css?v=timing-split-original-v1', document.baseURI).href;
+    stylesheet.href = new URL('inc/visualwavedrom-timing.css?v=timing-lines-v3', document.baseURI).href;
     doc.head.appendChild(stylesheet);
     doc.documentElement.style.fontSize = getComputedStyle(document.documentElement).fontSize;
     doc.body.innerHTML = `
@@ -229,19 +474,23 @@
     const $ = (id) => doc.getElementById('timing-' + id);
     const core = global.VisualWaveDromTimingCore, fmt = core.format;
     let source = null, model = null, worker = null, version = 0, timer = 0, disposed = false, reading = false;
+    let workerUrl = '';
     let start = 0, end = 10, active = 'a', a = 0, b = 0, selected = -1, highlighted = new Set(), highlightedEdges = new Set();
     let frame = 0, drag = null, panDrag = null, configKey = '', requestTime = 0, selectedColumn = -1, rowOffsets = [0];
     let focusedProblem = null;
     let displayMinimum = 0, displayMaximum = 1, originalMinimum = 0, originalMaximum = 1;
-    let originalStart = 0, originalEnd = 10, originalVisible = true, splitRatio = 0.5, splitDrag = null;
+    let originalStart = 0, originalEnd = 10, originalVisible = true, splitRatio = 0.5, preferredSplit = 0.5, splitDrag = null;
     const expectedScroll = new Map();
     const rowHeight = 64, ruler = 34;
-    const canvas = $('canvas'), scroll = $('scroll'), context = canvas.getContext('2d');
-    const originalCanvas = $('original-canvas'), originalScroll = $('original-scroll'), originalContext = originalCanvas.getContext('2d');
-    const originalPainter = createOriginalPainter();
+    let minimumLane = rowHeight;
+    const canvas = $('canvas'), scroll = $('scroll'), context = canvas.getContext('2d', canvasOptions);
+    const originalCanvas = $('original-canvas'), originalScroll = $('original-scroll'), originalContext = originalCanvas.getContext('2d', canvasOptions);
+    let scrollDriver = scroll, paintedTop = -1;
+    const bands = createTraceBands(), originalPainter = createOriginalPainter(bands.original);
     const dimensions = (surface = scroll) => ({ width: surface.clientWidth, height: surface.clientHeight, left: Math.min(190, Math.max(105, surface.clientWidth * 0.25)) });
     const rowSize = index => rowOffsets[index + 1] - rowOffsets[index] || rowHeight;
-    const rowMiddle = index => rowSize(index) < rowHeight ? 20 : 25;
+    const rowExtra = index => model.rows[index]?.labelExtra || 0;
+    const rowMiddle = index => (rowSize(index) - rowExtra(index) < rowHeight ? 20 : 25) + rowExtra(index) / 2;
     function rowAt(offset) {
       if (offset < 0) return -1;
       let lo = 0, hi = rowOffsets.length - 1;
@@ -251,13 +500,20 @@
     function layoutRows() {
       const anchor = rowAt(scroll.scrollTop), offset = scroll.scrollTop - (rowOffsets[anchor] || 0);
       rowOffsets = [0]; displayMinimum = model.minimum; displayMaximum = model.maximum;
+      minimumLane = rowHeight;
       model.rows.forEach(row => {
-        const multiline = model.originalRows?.[row.index]?.referenceRuns.some(run => run.state === 'bus' && /[\r\n]/.test(run.value));
-        const height = row.status !== 'ok' || multiline ? rowHeight
+        let lines = 1;
+        for (const run of model.originalRows?.[row.index]?.referenceRuns || []) {
+          if (run.state === 'bus' && /[\r\n]/.test(run.value)) lines = Math.max(lines, String(run.value).split(/\r\n|\r|\n/).length);
+        }
+        row.labelExtra = (lines - 1) * 16;
+        const height = row.status !== 'ok' ? rowHeight
           : row.gaps.some(id => !model.gaps[id].ignored) ? 56 : 44;
-        rowOffsets.push(rowOffsets[rowOffsets.length - 1] + height);
+        // Reserve up to four lines. Longer labels remain vertically scrollable.
+        minimumLane = Math.max(minimumLane, height + Math.min(row.labelExtra, 48));
+        rowOffsets.push(rowOffsets[rowOffsets.length - 1] + height + row.labelExtra);
       });
-      updateScrollExtents();
+      updateSplit();
       if (anchor >= 0 && anchor < model.rows.length) scroll.scrollTop = rowOffsets[anchor]
         + Math.min(offset, rowOffsets[anchor + 1] - rowOffsets[anchor] - 1);
       originalMinimum = 0; originalMaximum = 1;
@@ -302,7 +558,7 @@
           nextEnd = nextStart + width;
         }
       }
-      start = nextStart; end = nextEnd; refreshControls(); drawSoon();
+      start = nextStart; end = nextEnd; refreshControls(); drawSoon('expanded');
     }
     function fit() { if (model) range(displayMinimum, displayMinimum + fullSpan()); }
     function originalSpan() { return Math.max(1e-8, originalMaximum - originalMinimum); }
@@ -324,7 +580,7 @@
       if (!Number.isFinite(nextStart) || !Number.isFinite(nextEnd) || !Number.isFinite(span) || span < 1e-8) return;
       const width = Math.min(span, originalSpan());
       originalStart = Math.max(originalMinimum, Math.min(originalMaximum - width, nextStart)); originalEnd = originalStart + width;
-      refreshOriginalControls(); drawSoon();
+      refreshOriginalControls(); drawSoon('original');
     }
     function fitOriginal() { if (model) originalRange(originalMinimum, originalMaximum); }
     function setScrollTop(surface, top) {
@@ -333,15 +589,30 @@
       expectedScroll.set(surface, next); surface.scrollTop = next;
     }
     function syncVerticalScroll(from, to) {
+      scrollDriver = from;
       if (originalVisible) setScrollTop(to, from.scrollTop);
     }
-    function updateScrollExtents() {
+    let lastPlotHeight = 0;
+    function updateScrollExtents(restoreTop) {
       if (!model) return;
       const minimum = originalVisible ? Math.min(scroll.clientHeight, originalScroll.clientHeight) : scroll.clientHeight;
       const height = ruler + rowOffsets[rowOffsets.length - 1];
       // Equalize scroll limits even when the toolbars or splitter change pane heights.
       for (const [surface, spacer] of [[scroll, $('spacer')], [originalScroll, $('original-spacer')]])
         spacer.style.height = (height + Math.max(0, surface.clientHeight - minimum)) + 'px';
+      // A browser can resurrect the old split scrollTop when the single
+      // plot was clamped at its bottom. Start from the actual visible row.
+      if (restoreTop !== undefined) setScrollTop(scroll, restoreTop);
+      // Keep a previously visible selection in view as the panes shrink,
+      // without snapping back to it after the user has scrolled away.
+      if (minimum < lastPlotHeight && minimum >= ruler + rowHeight && highlighted.has(selected)) {
+        const top = scroll.scrollTop, bottom = rowOffsets[selected + 1] + ruler;
+        if (rowOffsets[selected] >= top && bottom <= top + lastPlotHeight + 1 && bottom > top + minimum) {
+          setScrollTop(scroll, bottom - minimum);
+          syncVerticalScroll(scroll, originalScroll);
+        }
+      }
+      lastPlotHeight = minimum;
     }
     function locateRow(index) {
       updateScrollExtents();
@@ -349,24 +620,41 @@
       const top = Math.max(0, rowOffsets[index] - Math.max(0, available - rowSize(index)) / 2);
       setScrollTop(scroll, top); setScrollTop(originalScroll, top);
     }
-    function updateSplit(next) {
-      const height = Math.max(1, $('plots').clientHeight - 8);
-      const minimum = pane => Array.from(pane.querySelectorAll('.timing-toolbar,.timing-pan')).reduce((sum, node) => sum + node.offsetHeight, rowHeight + 8);
-      let low = Math.max(0.15, minimum($('original-pane')) / height), high = Math.min(0.85, 1 - minimum($('expanded-pane')) / height);
-      if (low > high) { low = 0.15; high = 0.85; }
-      splitRatio = Math.max(low, Math.min(high, next));
-      $('plots').style.gridTemplateRows = originalVisible ? 'minmax(0, ' + splitRatio + 'fr) 8px minmax(0, ' + (1 - splitRatio) + 'fr)' : 'minmax(0, 1fr)';
+    function updateSplit(next, restoreTop) {
+      const plots = $('plots');
+      // Toolbars can wrap. Reserve the ruler and one full row in both plots
+      // before dividing the remaining space, even in short popups.
+      const minimum = pane => Array.from(pane.querySelectorAll('.timing-toolbar,.timing-pan')).reduce((sum, node) => {
+        const style = view.getComputedStyle(node);
+        return sum + node.offsetHeight + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+      }, ruler + minimumLane + 2);
+      const top = originalVisible ? minimum($('original-pane')) : 0, bottom = minimum($('expanded-pane'));
+      const required = Math.ceil(top + bottom + (originalVisible ? 8 : 0));
+      plots.style.minHeight = required + 'px';
+      plots.closest('.timing-workspace').style.setProperty('--timing-plot-space', (required + $('position').offsetHeight) + 'px');
+      const height = Math.max(1, plots.clientHeight - 8);
+      const low = Math.max(0.15, top / height), high = Math.min(0.85, 1 - bottom / height);
+      if (originalVisible) {
+        splitRatio = Math.max(low, Math.min(high, next ?? preferredSplit));
+        if (next !== undefined) preferredSplit = splitRatio;
+      }
+      plots.style.gridTemplateRows = originalVisible ? 'minmax(0, ' + splitRatio + 'fr) 8px minmax(0, ' + (1 - splitRatio) + 'fr)' : 'minmax(0, 1fr)';
       $('splitter').setAttribute('aria-valuemin', String(Math.round(low * 100)));
       $('splitter').setAttribute('aria-valuemax', String(Math.round(high * 100)));
       $('splitter').setAttribute('aria-valuenow', String(Math.round(splitRatio * 100)));
-      updateScrollExtents();
+      updateScrollExtents(restoreTop);
       drawSoon();
     }
     function showOriginal(visible) {
+      const restoreTop = visible ? scroll.scrollTop : undefined;
       originalVisible = visible; $('original-pane').hidden = !visible; $('splitter').hidden = !visible;
-      $('show-original').hidden = visible; updateSplit(splitRatio);
+      $('show-original').hidden = visible; updateSplit(undefined, restoreTop);
       if (visible) syncVerticalScroll(scroll, originalScroll);
-      else { originalCanvas.width = originalCanvas.height = 0; $('show-original').focus({ preventScroll: true }); }
+      else {
+        originalPainter?.hide();
+        originalCanvas.width = originalCanvas.height = 0;
+        $('show-original').focus({ preventScroll: true });
+      }
       host.log && host.log({ phase: 'split-layout', originalVisible, splitRatio });
     }
     function originalInterval(index, target) {
@@ -455,7 +743,7 @@
           });
         } else if (entry.edges.length) {
           entry.edges.forEach((id) => {
-            const edge = model.edges[id], scope = '连接 ' + (id + 1) + ' ' + edge.from + '→' + edge.to;
+            const edge = model.edges[id], scope = '连接 ' + edge.number + ' ' + edge.from + '→' + edge.to;
             const reason = edge.invalid ? entry.reason : edge.timing.reason || entry.reason;
             const target = ranges.find((range) => [edge.fromNode, edge.toNode].some((node) =>
               node?.row === row.index && node.col >= range.col && node.col <= range.end));
@@ -495,7 +783,7 @@
         else if (run.series) {
           const sample = Math.floor((cycle - run.start) / run.series.cellDuration);
           if (sample < 0 || sample >= run.series.count) continue;
-          text = core.seriesLabel(run.series.first + sample * run.series.step, run.series.style);
+          text = core.seriesSample(run.series, sample);
           data = true;
         } else if (state === 'p' || state === 'n') {
           const even = Math.floor((cycle - run.clockOrigin) / (row.period / 2)) % 2 === 0;
@@ -648,7 +936,7 @@
         title.textContent = '公式转换结果'; heading.appendChild(title); detailTarget.appendChild(heading);
         conversions.forEach((conversion) => {
           const path = conversion.path || [], dataField = path.indexOf('data');
-          const label = path[0] === 'edge' ? '连接 ' + (Number(path[1]) + 1)
+          const label = path[0] === 'edge' ? '连接 ' + (model.edges[path[1]]?.number ?? Number(path[1]) + 1)
             : dataField >= 0 ? '数据标签' + (path[dataField + 1] === undefined ? '' : ' ' + (Number(path[dataField + 1]) + 1))
             : path[0] === 'signal' ? Number.isInteger(conversion.row) ? '本行 ' + path[path.length - 1] : '分组标签' : path.join('.');
           const errors = conversion.expressions.filter((entry) => entry.error).map((entry) => entry.error);
@@ -699,16 +987,16 @@
           const series = gap.series;
           if (series.evidence) paragraph('等差依据：' + series.evidence.map((item) => item.before + ' → ' + item.after
             + (item.distance > 1 ? '（跨 ' + item.distance + ' 项，含已确认的省略或空白数据格）' : '')).join('；') + '。');
-          paragraph('数据 ' + series.before + ' → ' + series.after + '；公差 ' + fmt(series.step) + '；| 省略部分 '
+          paragraph('数据 ' + series.before + ' → ' + series.after + '；公差 ' + series.step + '；| 省略部分 '
             + series.count + ' 项 × ' + fmt(series.cellDuration) + ' cycle/项 = ' + fmt(gap.duration) + ' cycle；补全 '
-            + core.seriesLabel(series.first, series.style) + (series.count > 1 ? ' … ' + core.seriesLabel(series.first + (series.count - 1) * series.step, series.style) : '') + '。');
+            + core.seriesSample(series, 0) + (series.count > 1 ? ' … ' + core.seriesSample(series, series.count - 1) : '') + '。');
           if (series.filledCount) paragraph('另补齐 ' + series.filledCount + ' 个已有空白数据格，保持原宽度；完整补全区间共 '
             + (series.count + series.filledCount) + ' 项、' + fmt(gap.duration + gap.seriesContext.blankColumns * row.period) + ' cycle。');
           if (gap.seriesConfirmation) paragraph(gap.seriesConfirmation + '。');
         }
       });
       model.edges.filter((edge) => edge.fromNode && edge.fromNode.row === index || edge.toNode && edge.toNode.row === index).forEach((edge) => {
-        paragraph('连接 ' + (edge.index + 1) + ' ' + edge.from + '→' + edge.to + '：' + (edge.label || '(无标签)')
+        paragraph('连接 ' + edge.number + ' ' + edge.from + '→' + edge.to + '：' + (edge.label || '(无标签)')
           + (edge.actual === null ? '；位置未定' : '；计算差值 ' + fmt(edge.actual) + ' cycle')
           + (edge.timing.kind === 'ignored' ? '；不参与时延约束' : ''), edge.status);
       });
@@ -746,7 +1034,23 @@
       $('row-list').appendChild(fragment);
       if (!$('row-list').childElementCount) $('row-list').textContent = model.rows.length ? '没有异常行' : '没有信号行';
     }
-    function drawSoon() { if (!frame && !disposed) frame = view.requestAnimationFrame(() => { frame = 0; draw(); }); }
+    let originalDirty = false, expandedDirty = false;
+    function drawSoon(pane) {
+      if (disposed) return;
+      if (pane !== 'expanded') originalDirty = true;
+      if (pane !== 'original') expandedDirty = true;
+      if (frame) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = 0;
+        // A newer scroll position can already be visible on the driver
+        // before its scroll event has reached the other pane.
+        const frameTop = (originalVisible ? scrollDriver : scroll).scrollTop;
+        if (frameTop !== paintedTop) originalDirty = expandedDirty = true;
+        if (originalDirty) { originalDirty = false; drawOriginal(frameTop); }
+        if (expandedDirty) { expandedDirty = false; draw(frameTop); }
+        paintedTop = frameTop;
+      });
+    }
     function firstRun(row, time, reference) {
       const ends = reference ? row.referenceEnds : row.drawEnds;
       let lo = 0, hi = ends.length;
@@ -755,42 +1059,76 @@
     }
     function paintRuns(row, x, from, to, left, right, mid, reference, context) {
       const runs = reference ? row.referenceRuns : row.drawRuns, scale = (right - left) / (to - from);
+      const halfHeight = 12 + rowExtra(row.index) / 2;
+      const ratio = Math.min(view.devicePixelRatio || 1, 2);
       let previousPixel = -Infinity;
       context.save();
       function paintBus(x1, x2, state, text, symbol) {
         const cap = Math.min(4, (x2 - x1) / 3);
         context.fillStyle = state === 'bus' || state === 'unresolved' ? dataColors[symbol] || dataColors['=']
           : reference ? '#eef1f5' : '#eceff2';
-        context.beginPath(); context.moveTo(x1, mid); context.lineTo(x1 + cap, mid - 12); context.lineTo(x2 - cap, mid - 12);
-        context.lineTo(x2, mid); context.lineTo(x2 - cap, mid + 12); context.lineTo(x1 + cap, mid + 12); context.closePath(); context.fill(); context.stroke();
-        context.fillStyle = reference ? '#364152' : state === 'unresolved' ? '#8a5a08' : '#173426';
-        if (x2 - x1 > 16) { context.save(); context.beginPath(); context.rect(x1 + 5, mid - 10, Math.max(0, x2 - x1 - 10), 20); context.clip(); context.textAlign = 'center'; context.fillText(text, (x1 + x2) / 2, mid + 4); context.restore(); }
+        context.beginPath(); context.moveTo(x1, mid); context.lineTo(x1 + cap, mid - halfHeight); context.lineTo(x2 - cap, mid - halfHeight);
+        context.lineTo(x2, mid); context.lineTo(x2 - cap, mid + halfHeight); context.lineTo(x1 + cap, mid + halfHeight); context.closePath(); context.fill(); context.stroke();
+        if (x2 - x1 > 16) {
+          context.fillStyle = reference ? '#364152' : state === 'unresolved' ? '#8a5a08' : '#173426';
+          const width = x2 - x1 - 10;
+          context.save(); context.beginPath(); context.rect(x1 + 5, mid - halfHeight + 2, width, 2 * halfHeight - 4); context.clip();
+          context.textAlign = 'center';
+          const lines = String(text).split(/\r\n|\r|\n/);
+          lines.forEach((line, index) => context.fillText(line, (x1 + x2) / 2,
+            mid + 4 + (index - (lines.length - 1) / 2) * 16, width - 2));
+          context.restore();
+        }
       }
+      let dashed = null;
+      context.lineWidth = 1.5;
       for (let j = firstRun(row, from, reference); j < runs.length; j++) {
         const run = runs[j]; if (run.start > to) break;
         const x1 = Math.max(left, x(run.start)), x2 = Math.min(right, x(run.finish));
         if (x2 <= x1) continue;
+        // Two sloping 1.5px outlines obscure the entire fill in a narrow
+        // cell. Sample at device-pixel centers and keep just the bus rails.
+        if (!reference && run.state === 'bus' && !run.unresolvedData && x2 - x1 < 3) {
+          const begin = Math.round(x1 * ratio), finish = Math.round(x2 * ratio);
+          if (begin === finish) {
+            const next = firstRun(row, from + ((begin + 0.5) / ratio - left) / scale, false);
+            if (next > j) j = next - 1;
+            continue;
+          }
+          previousPixel = x2;
+          const px = begin / ratio, span = (finish - begin) / ratio;
+          context.fillStyle = dataColors[run.symbol] || dataColors['='];
+          context.fillRect(px, mid - halfHeight, span, 2 * halfHeight);
+          context.fillStyle = '#235681';
+          context.fillRect(px, mid - halfHeight - 0.75, span, 1.5);
+          context.fillRect(px, mid + halfHeight - 0.75, span, 1.5);
+          continue;
+        }
         if (x2 - x1 < 1 && x2 < previousPixel + 1) {
           const next = firstRun(row, from + (previousPixel + 1 - left) / scale, reference);
           if (next > j) { j = next - 1; continue; }
         }
         previousPixel = x2;
         const state = run.state.toLowerCase();
-        context.strokeStyle = run.unresolvedData || reference && run.provisional ? '#8a5a08' : '#235681'; context.lineWidth = 1.5;
-        context.setLineDash(run.unresolvedData || reference && run.provisional ? [4, 2] : []);
+        const provisional = !!(run.unresolvedData || reference && run.provisional);
+        if (dashed !== provisional) {
+          dashed = provisional;
+          context.strokeStyle = dashed ? '#8a5a08' : '#235681';
+          context.setLineDash(dashed ? [4, 2] : []);
+        }
         if (reference && run.gap && (!run.stretch || run.omission)) {
-          context.setLineDash([]); context.fillStyle = '#8a5a08';
+          context.fillStyle = '#8a5a08';
           context.fillText(run.provisional ? '| ?' : '|', (x1 + x2) / 2 - 2, mid + 4);
         } else if (run.series && !reference) {
           const series = run.series, cell = series.cellDuration;
           const first = Math.max(0, Math.floor((Math.max(from, run.start) - run.start) / cell));
           const last = Math.min(series.count, Math.ceil((Math.min(to, run.finish) - run.start) / cell));
           if (cell * scale < 12) {
-            paintBus(x1, x2, 'bus', core.seriesLabel(series.first + first * series.step, series.style) + ' … '
-              + core.seriesLabel(series.first + (last - 1) * series.step, series.style) + ' [' + (last - first) + ']', run.symbol);
+            paintBus(x1, x2, 'bus', core.seriesSample(series, first) + ' … '
+              + core.seriesSample(series, last - 1) + ' [' + (last - first) + ']', run.symbol);
           } else for (let sample = first; sample < last; sample++) {
             paintBus(Math.max(x1, x(run.start + sample * cell)), Math.min(x2, x(run.start + (sample + 1) * cell)),
-              'bus', core.seriesLabel(series.first + sample * series.step, series.style), run.symbol);
+              'bus', core.seriesSample(series, sample), run.symbol);
           }
         } else if (state === 'p' || state === 'n') {
           const half = row.period / 2, highFirst = state === 'p';
@@ -877,7 +1215,17 @@
       }
       context.restore();
     }
-    function drawOriginal() {
+    function drawTickLabels(ctx, x, from, to, step, width) {
+      let right = -Infinity;
+      for (let tick = Math.ceil(from / step) * step, count = 0; tick <= to && count++ < 100; tick += step) {
+        const label = fmt(tick), size = ctx.measureText(label).width;
+        const left = Math.min(x(tick) + 3, width - size - 4);
+        if (left < right + 6) continue;
+        ctx.fillText(label, left, 21);
+        right = left + size;
+      }
+    }
+    function drawOriginal(frameTop) {
       if (!originalVisible) return;
       const { width, height, left } = dimensions(originalScroll), context = originalContext;
       if (!width || !height) return;
@@ -890,8 +1238,9 @@
       context.fillStyle = '#ffffff'; context.fillRect(0, 0, width, height);
       if (!model?.originalRows) return;
       const x = time => left + (time - originalStart) * Math.max(1, width - left - 16) / (originalEnd - originalStart);
-      const y = row => ruler + rowOffsets[row] - originalScroll.scrollTop;
-      const first = Math.max(0, rowAt(originalScroll.scrollTop)), last = Math.min(model.rows.length, rowAt(originalScroll.scrollTop + height - ruler) + 1);
+      const y = row => ruler + rowOffsets[row] - frameTop;
+      const first = Math.max(0, rowAt(frameTop)), last = Math.min(model.rows.length, rowAt(frameTop + height - ruler) + 1);
+      originalPainter?.beginFrame(originalCanvas, ratio, originalStart, originalEnd, first, last);
       context.font = '14.6667px Helvetica, Arial, sans-serif'; context.lineWidth = 1;
       const rawStep = (originalEnd - originalStart) / Math.max(2, (width - left) / 85);
       const power = Math.pow(10, Math.floor(Math.log10(rawStep))), step = [1, 2, 5, 10].find(n => n * power >= rawStep) * power;
@@ -904,7 +1253,7 @@
         if (highlighted.has(index)) { context.fillStyle = '#eaf3ff'; context.fillRect(0, top, width, laneHeight); }
         const clipTop = Math.max(ruler, top), clipHeight = Math.max(0, Math.min(top + laneHeight, height) - clipTop);
         context.save(); context.beginPath(); context.rect(left, clipTop, width - left, clipHeight); context.clip();
-        if (originalPainter) originalPainter.paint(row, context, x, originalStart, originalEnd, mid, firstRun(row, originalStart, true));
+        if (originalPainter) originalPainter.paint(row, context, x, originalStart, originalEnd, mid, firstRun(row, originalStart, true), 20 + rowExtra(index));
         else paintRuns(row, x, originalStart, originalEnd, left, width - 16, mid, true, context);
         const map = ranges => ranges.map(range => originalInterval(index, range));
         paintProblemRanges(map(checked.dataUnknownRanges), x, left, width - 8, top, laneHeight, false, true, context);
@@ -920,8 +1269,10 @@
         context.fillStyle = '#0041c4'; context.textAlign = 'right'; context.fillText(row.name, left - 12, mid + 5); context.restore();
       }
       context.save(); context.beginPath(); context.rect(0, ruler, left - 1, height - ruler); context.clip();
+      bands.original.endFrame();
       for (const group of originalPainter?.groups() || []) {
-        const top = y(group.start) + rowMiddle(group.start) - 17, bottom = y(group.end - 1) + rowMiddle(group.end - 1) + 17, gx = 20 + group.depth * 18;
+        const top = y(group.start) + rowMiddle(group.start) - rowExtra(group.start) / 2 - 17;
+        const bottom = y(group.end - 1) + rowMiddle(group.end - 1) + rowExtra(group.end - 1) / 2 + 17, gx = 20 + group.depth * 18;
         if (bottom < ruler || top > height) continue;
         context.strokeStyle = '#000000'; context.lineWidth = 1; context.beginPath();
         context.moveTo(gx + 5, top); context.lineTo(gx, top); context.lineTo(gx, bottom); context.lineTo(gx + 5, bottom); context.stroke();
@@ -945,10 +1296,9 @@
       }
       context.restore(); context.setLineDash([]);
       context.fillStyle = '#f0f3f7'; context.fillRect(0, 0, width, ruler); context.fillStyle = '#3f5063';
-      for (let tick = Math.ceil(originalStart / step) * step, count = 0; tick <= originalEnd && count++ < 100; tick += step) context.fillText(fmt(tick), x(tick) + 3, 21);
+      drawTickLabels(context, x, originalStart, originalEnd, step, width);
     }
-    function draw() {
-      drawOriginal();
+    function draw(frameTop) {
       const { width, height, left } = dimensions();
       if (!width || !height) return;
       const ratio = Math.min(view.devicePixelRatio || 1, 2);
@@ -960,9 +1310,10 @@
       context.fillStyle = '#ffffff'; context.fillRect(0, 0, width, height);
       if (!model) return;
       const scale = Math.max(1, width - left - 16) / (end - start), x = (t) => left + (t - start) * scale;
-      const y = (row) => ruler + rowOffsets[row] - scroll.scrollTop;
-      const first = Math.max(0, rowAt(scroll.scrollTop));
-      const last = Math.min(model.rows.length, rowAt(scroll.scrollTop + height - ruler) + 1);
+      const y = (row) => ruler + rowOffsets[row] - frameTop;
+      const first = Math.max(0, rowAt(frameTop));
+      const last = Math.min(model.rows.length, rowAt(frameTop + height - ruler) + 1);
+      bands.expanded.beginFrame(canvas, ratio, start, end, first, last);
       context.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif'; context.lineWidth = 1;
       const rawStep = (end - start) / Math.max(2, (width - left) / 85);
       const power = Math.pow(10, Math.floor(Math.log10(rawStep))), step = [1, 2, 5, 10].find((n) => n * power >= rawStep) * power;
@@ -978,7 +1329,17 @@
         context.strokeStyle = '#e2e8ed'; context.beginPath(); context.moveTo(0, top + laneHeight); context.lineTo(width, top + laneHeight); context.stroke();
         const clipTop = Math.max(ruler, top), clipHeight = Math.max(0, Math.min(top + laneHeight, height) - clipTop);
         context.save(); context.beginPath(); context.rect(left, clipTop, width - left, clipHeight); context.clip();
-        paintRuns(row, x, start, end, left, x(end), mid, false, context);
+        const runs = row.drawRuns;
+        if (runs.length && runs[0].start < end && row.drawEnds[runs.length - 1] > start) {
+          // A single clock run can draw hundreds of edges. Below four
+          // pixels per cycle it is already represented by one filled box.
+          const cycleWidth = row.period * scale;
+          const dense = !rowExtra(i) && cycleWidth < 16 && (runs.length >= 128 || cycleWidth >= 4
+            && runs.some(run => /^[pn]$/i.test(run.state) && run.finish - run.start >= 128 * row.period));
+          const render = (trace, y) => paintRuns(row, x, start, end, left, x(end), y, false, trace);
+          if (!dense || !bands.expanded.paint(context, row, mid, render)) render(context, mid);
+        }
+        let inferredBorder = null;
         row.gaps.forEach((id, gapIndex) => {
           const gap = model.gaps[id];
           if (gap.ignored) {
@@ -993,15 +1354,25 @@
             const x1 = Math.max(left, x(completion?.start ?? gap.start)), x2 = Math.min(width - 8, x(completion?.finish ?? gap.end));
             if (x2 > x1) {
               const inferred = !!alignmentNames[gap.durationSource];
-              context.strokeStyle = inferred ? '#237963' : '#5277b4'; context.lineWidth = 1; context.setLineDash([]); context.strokeRect(x1, mid - 16, x2 - x1, 33);
+              if (inferredBorder !== inferred) {
+                inferredBorder = inferred;
+                context.strokeStyle = inferred ? '#237963' : '#5277b4';
+                context.lineWidth = 1; context.setLineDash([]);
+              }
+              context.strokeRect(x1, mid - 16, x2 - x1, 33);
+              const available = x2 - x1 - 8;
+              if (available <= 0) return;
               context.fillStyle = inferred ? '#21634f' : '#294c81';
               const prefix = gap.kind === 'stretch' ? /[pPnN]/.test(gap.state) ? '时钟展开 = ' : gap.holdStart !== undefined ? '保持展开 = ' : '同值展开 = ' : '| = ';
               const summary = completion ? '等差补全 ' + (gap.series.count + gap.series.filledCount) + ' 项' : prefix + fmt(gap.duration);
               let label = completion ? summary + ' · ' + fmt(completion.finish - completion.start) + ' cycle'
                 : summary + (inferred ? ' · ' + alignmentNames[gap.durationSource] : '');
-              if (context.measureText(label).width > x2 - x1 - 8) label = summary;
-              if (context.measureText(label).width > x2 - x1 - 8) label = completion ? '补全 ' + (gap.series.count + gap.series.filledCount) + ' 项' : '= ' + fmt(gap.duration);
-              if (context.measureText(label).width <= x2 - x1 - 8) context.fillText(label, x1 + 4, top + laneHeight - 9);
+              if (label !== summary && context.measureText(label).width > available) label = summary;
+              if (label === summary && context.measureText(summary).width > available) {
+                label = completion ? '补全 ' + (gap.series.count + gap.series.filledCount) + ' 项' : '= ' + fmt(gap.duration);
+                if (context.measureText(label).width > available) return;
+              }
+              context.fillText(label, x1 + 4, top + laneHeight - 9);
             }
           }
           if (gap.duration === undefined) {
@@ -1018,6 +1389,7 @@
             const boxLeft = Math.max(left, Math.min(px, far)), boxRight = Math.min(width - 8, Math.max(px + 5, far));
             context.fillStyle = '#ffefbc';
             context.globalAlpha = 0.65; context.fillRect(boxLeft, top + 4, boxRight - boxLeft, laneHeight - 8); context.globalAlpha = 1;
+            inferredBorder = null;
             context.strokeStyle = color; context.lineWidth = 2; context.setLineDash([5, 4]);
             context.strokeRect(boxLeft, top + 4, boxRight - boxLeft, laneHeight - 8); context.setLineDash([]);
             context.fillStyle = color;
@@ -1038,13 +1410,15 @@
         context.restore();
         context.save(); context.beginPath(); context.rect(0, clipTop, left - 1, clipHeight); context.clip();
         context.fillStyle = row.status === 'unknown' ? '#fff0c8' : highlighted.has(i) ? '#eaf3ff' : '#f4f6f8'; context.fillRect(0, top, left - 1, laneHeight);
-        context.fillStyle = '#1b2732'; context.fillText((i + 1) + '. ' + row.name, 10, top + (laneHeight === 44 ? 17 : 23));
+        const nameTop = top + rowExtra(i) / 2, compact = laneHeight - rowExtra(i) === 44;
+        context.fillStyle = '#1b2732'; context.fillText((i + 1) + '. ' + row.name, 10, nameTop + (compact ? 17 : 23));
         context.fillStyle = row.status === 'conflict' ? '#b62e3b' : row.status === 'unknown' ? '#8a5a08' : '#21633d';
-        context.fillText(rowStatusName(row), 10, top + (laneHeight === 44 ? 34 : 43)); context.restore();
+        context.fillText(rowStatusName(row), 10, nameTop + (compact ? 34 : 43)); context.restore();
       }
+      bands.expanded.endFrame();
       paintEdges(context, width, height, left, x, y, start, end, false);
       context.fillStyle = '#f0f3f7'; context.fillRect(0, 0, width, ruler); context.fillStyle = '#3f5063'; context.textAlign = 'left';
-      for (let tick = Math.ceil(start / step) * step, count = 0; tick <= end && count++ < 100; tick += step) context.fillText(fmt(tick), x(tick) + 3, 21);
+      drawTickLabels(context, x, start, end, step, width);
       [['a', a, '#b75514'], ['b', b, '#6744ad']].forEach(([key, value, color]) => {
         const px = x(value); if (px < left || px > width - 8) return;
         context.strokeStyle = color; context.lineWidth = active === key ? 2 : 1; context.setLineDash([5, 3]);
@@ -1077,8 +1451,12 @@
     }
     function receive(result) {
       const firstResult = !model;
+      const fitExpanded = firstResult || end - start >= fullSpan() * (1 - 1e-10);
+      const fitSource = firstResult || originalEnd - originalStart >= originalSpan() * (1 - 1e-10);
       model = result;
-      originalPainter?.configure(source);
+      focusedProblem = null;
+      bands.expanded.clear();
+      originalPainter?.configure(source, model.originalRows || [], model.rows);
       const unknownByRow = model.rows.map(() => []);
       model.issues.forEach((entry, issueId) => {
         if (entry.kind === 'unknown') entry.rows.forEach((index) => unknownByRow[index].push({ entry, issueId }));
@@ -1104,12 +1482,28 @@
       if (selected >= model.rows.length) selected = -1;
       if (selected >= 0) selectRow(selected);
       else if (model.rows.length) selectRow(model.rows.findIndex((row) => row.status !== 'ok') >= 0 ? model.rows.findIndex((row) => row.status !== 'ok') : 0, firstResult);
-      else { $('detail').textContent = '没有可检查的信号'; $('locate').disabled = true; }
-      if (firstResult) { a = model.minimum; b = model.minimum; fit(); fitOriginal(); }
+      else {
+        highlighted.clear(); highlightedEdges.clear();
+        $('detail-title').textContent = '检查详情'; $('detail').textContent = '没有可检查的信号';
+        $('position').textContent = '列号从 0 开始 · 展开预览只读'; $('locate').disabled = true;
+      }
+      if (firstResult) { a = model.minimum; b = model.minimum; }
+      if (fitExpanded) fit();
+      if (fitSource) fitOriginal();
       refreshControls(); drawSoon();
       host.log && host.log({ phase: 'checked', rows: model.rows.length, gaps: model.gaps.length, counts, alignedRows: alignedCount,
         originalExtent: [originalMinimum, originalMaximum], expandedExtent: [displayMinimum, displayMaximum], originalVisible, splitRatio,
         elapsedMs: Math.round(performance.now() - requestTime) });
+    }
+    function stopCheck() {
+      if (worker) {
+        worker.onmessage = worker.onerror = null;
+        worker.terminate();
+        worker = null;
+      }
+      // WebKit can still be loading the script after the Worker constructor returns.
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
+      workerUrl = '';
     }
     async function refresh() {
       if (disposed || reading || view.closed) return;
@@ -1124,36 +1518,42 @@
           configKey = nextKey; $('period').value = config.cycleTimeNs || ''; $('tolerance').value = config.tolerance ?? 1e-7;
           $('fill').value = config.gapContent === 'unknown' ? 'unknown' : 'hold';
         }
-        if (worker) worker.terminate();
+        stopCheck();
         const current = ++version; requestTime = performance.now();
         message(model ? '正在重新检查，当前为上次结果...' : '正在计算连接时延...');
         const script = 'const engine=(' + global.createVisualWaveDromTimingEngine.toString() + ')();onmessage=(e)=>{try{postMessage({result:engine.analyze(e.data.source,e.data.edgeTimings,e.data.parameterConversions,{original:true})})}catch(error){postMessage({error:error.message})}};';
-        const url = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
-        try { worker = new Worker(url); } finally { URL.revokeObjectURL(url); }
+        workerUrl = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
+        worker = new Worker(workerUrl);
         worker.onmessage = (event) => {
           if (disposed || current !== version) return;
+          stopCheck();
           if (event.data.error) { message('检查失败：' + event.data.error + (model ? '（画面保留上次结果）' : ''), true); host.log && host.log({ phase: 'error', message: event.data.error }); }
           else receive(event.data.result);
-          worker.terminate(); worker = null;
         };
-        worker.onerror = (event) => { if (current === version && !disposed) { message('后台检查失败：' + event.message, true); worker.terminate(); worker = null; } };
+        worker.onerror = (event) => {
+          if (disposed || current !== version) return;
+          stopCheck();
+          message('后台检查失败：' + (event.message || '无法加载或运行检查脚本，请重新打开时延检查'), true);
+        };
         worker.postMessage({ source, edgeTimings: snapshot.edgeTimings, parameterConversions: snapshot.parameterConversions });
       } catch (error) {
         if (disposed || view.closed) return;
-        version++; if (worker) worker.terminate(); worker = null; source = null;
+        version++; stopCheck(); source = null;
         message('无法检查：' + error.message + (model ? '（画面保留上次结果）' : ''), true);
       } finally { reading = false; }
     }
     function dispose() {
       if (disposed) return;
-      disposed = true; clearInterval(timer); if (worker) worker.terminate(); if (frame) view.cancelAnimationFrame(frame);
-      timer = frame = 0; worker = null; version++;
+      disposed = true; clearInterval(timer); stopCheck(); if (frame) view.cancelAnimationFrame(frame);
+      timer = frame = 0; version++;
       observer.disconnect();
+      if (resizeFrame) view.cancelAnimationFrame(resizeFrame);
       if (sessions.get(host.id) === view) sessions.delete(host.id);
       source = model = null; panDrag = drag = splitDrag = focusedProblem = null;
       expectedScroll.clear(); highlighted.clear(); highlightedEdges.clear();
       canvas.width = canvas.height = 0;
       originalCanvas.width = originalCanvas.height = 0;
+      bands.expanded.clear();
       originalPainter?.dispose();
       if (typeof host.dispose === 'function') host.dispose();
       host.log && host.log({ phase: 'disposed', activeSessions: sessions.size });
@@ -1256,17 +1656,16 @@
       });
     }
     ['a', 'b'].forEach((key) => {
-      $('pick-' + key).onclick = () => { active = key; refreshControls(); drawSoon(); };
-      $(key).onchange = () => { const value = Number($(key).value); if (!Number.isFinite(value)) return; if (key === 'a') a = value; else b = value; refreshControls(); drawSoon(); };
+      $('pick-' + key).onclick = () => { active = key; refreshControls(); drawSoon('expanded'); };
+      $(key).onchange = () => { const value = Number($(key).value); if (!Number.isFinite(value)) return; if (key === 'a') a = value; else b = value; refreshControls(); drawSoon('expanded'); };
     });
     function pointer(event, choose) {
       if (!model) return;
       const bounds = scroll.getBoundingClientRect(), { width, left } = dimensions(), px = event.clientX - bounds.left, py = event.clientY - bounds.top;
       const rowIndex = rowAt(py - ruler + scroll.scrollTop), row = model.rows[rowIndex];
       if (choose && row && py >= ruler) selectRow(rowIndex);
-      if (choose) selectedColumn = -1;
+      if (selectedColumn >= 0) { selectedColumn = -1; drawSoon('original'); }
       if (px < left || px > width - 8) return;
-      selectedColumn = -1;
       let value = start + (px - left) / Math.max(1, width - left - 16) * (end - start);
       const radius = 8 / Math.max(1, width - left - 16) * (end - start);
       let nearest = value, distance = radius;
@@ -1281,7 +1680,7 @@
       value = distance < radius ? nearest : Math.round(value * 2) / 2;
       if (active === 'a') a = value; else b = value;
       $('position').textContent = (row ? '第' + (rowIndex + 1) + '行 ' + row.name + ' · ' : '') + fmt(value) + ' cycle · 展开预览只读';
-      refreshControls(); drawSoon();
+      refreshControls(); drawSoon('expanded');
     }
     scroll.addEventListener('pointerdown', (event) => {
       if (event.button !== 0 || !model) return;
@@ -1296,7 +1695,8 @@
     scroll.addEventListener('pointerup', () => { drag = null; }); scroll.addEventListener('pointercancel', () => { drag = null; });
     for (const surface of [scroll, originalScroll]) surface.addEventListener('scroll', () => {
       const expected = expectedScroll.get(surface); expectedScroll.delete(surface);
-      if (expected === undefined || Math.abs(expected - surface.scrollTop) > 0.5) syncVerticalScroll(surface, surface === scroll ? originalScroll : scroll);
+      if (expected !== undefined && Math.abs(expected - surface.scrollTop) <= 0.5) return;
+      syncVerticalScroll(surface, surface === scroll ? originalScroll : scroll);
       drawSoon();
     }, { passive: true });
     originalScroll.addEventListener('pointerdown', event => {
@@ -1330,8 +1730,16 @@
       }
     }, { passive: false });
     doc.addEventListener('keydown', (event) => { if (event.key === 'Escape') { highlighted.clear(); highlightedEdges.clear(); drawSoon(); } });
-    const observer = new view.ResizeObserver(() => { updateSplit(splitRatio); drawSoon(); });
+    let resizeFrame = 0;
+    const observer = new view.ResizeObserver(() => {
+      if (resizeFrame || disposed) return;
+      resizeFrame = view.requestAnimationFrame(() => {
+        resizeFrame = 0;
+        updateSplit();
+      });
+    });
     observer.observe(scroll); observer.observe(originalScroll);
+    for (const bar of doc.querySelectorAll('.timing-pane .timing-toolbar')) observer.observe(bar);
     view.addEventListener('pagehide', dispose, { once: true });
     timer = setInterval(() => { if (view.closed) dispose(); else void refresh(); }, 600);
     void refresh();

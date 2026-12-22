@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,10 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
 
 	_ "modernc.org/sqlite"
 )
@@ -25,6 +26,12 @@ const (
 )
 
 var sqliteHeader = []byte("SQLite format 3\x00")
+
+// Keep one watermark, not deleted documents or a growing list of their IDs.
+// Older libraries acquire it on write, never during read-only inspection.
+const documentClockSQL = `CREATE TABLE IF NOT EXISTS vwd_document_clock (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1), min_revision INTEGER NOT NULL
+)`
 
 const schemaSQL = `
 PRAGMA journal_mode=DELETE;
@@ -263,14 +270,22 @@ func (s *sqliteStore) isLibraryFile(filePath string) bool {
 }
 
 func utf16Length(text string) int {
-	return len(utf16.Encode([]rune(text)))
+	length := 0
+	for _, r := range text {
+		length++
+		if r > 0xffff {
+			length++
+		}
+	}
+	return length
 }
 
 func splitDocumentContent(content string) []string {
-	if utf16Length(content) < documentChunkThreshold {
+	length := utf16Length(content)
+	if length < documentChunkThreshold {
 		return nil
 	}
-	chunks := make([]string, 0, utf16Length(content)/documentChunkSize+1)
+	chunks := make([]string, 0, length/documentChunkSize+1)
 	startByte := 0
 	units := 0
 	for byteIndex, character := range content {
@@ -349,12 +364,52 @@ func integerValue(value any) (int, bool) {
 	return 0, false
 }
 
+// Match the editor's flattened JsonML labels without rounding numeric text.
+func captionText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if raw[0] == '"' {
+		var text string
+		_ = json.Unmarshal(raw, &text)
+		return text
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return ""
+	}
+	var text strings.Builder
+	var visit func(any)
+	visit = func(item any) {
+		switch v := item.(type) {
+		case []any:
+			if len(v) > 0 && v[0] == "tspan" {
+				v = v[1:]
+			}
+			for _, child := range v {
+				visit(child)
+			}
+		case string:
+			text.WriteString(v)
+		case json.Number:
+			text.WriteString(v.String())
+		case bool:
+			text.WriteString(fmt.Sprint(v))
+		}
+	}
+	visit(value)
+	return text.String()
+}
+
 func documentMetadata(content, fallbackName string) (string, string, any, error) {
 	// Ignore sample arrays while decoding metadata; validate them without allocating them.
 	var source *struct {
 		Title           json.RawMessage `json:"title"`
 		Head            json.RawMessage `json:"head"`
 		Description     json.RawMessage `json:"description"`
+		Describe        json.RawMessage `json:"describe"`
 		ParameterTables any             `json:"parameterTables"`
 	}
 	if err := json.Unmarshal([]byte(content), &source); err != nil {
@@ -363,24 +418,24 @@ func documentMetadata(content, fallbackName string) (string, string, any, error)
 	if source == nil {
 		return "", "", nil, errors.New("wave document root must be an object")
 	}
-	var title, description string
+	var title string
 	_ = json.Unmarshal(source.Title, &title)
 	title = strings.TrimSpace(title)
-	head := ""
-	var headObject map[string]any
-	if json.Unmarshal(source.Head, &headObject) == nil {
-		if headText, ok := headObject["text"].(string); ok {
-			head = strings.TrimSpace(headText)
+	if title == "" {
+		var head struct {
+			Text json.RawMessage `json:"text"`
+		}
+		if json.Unmarshal(source.Head, &head) == nil {
+			title = strings.TrimSpace(captionText(head.Text))
 		}
 	}
-	_ = json.Unmarshal(source.Description, &description)
-	if title == "" {
-		title = head
+	if source.Description == nil {
+		source.Description = source.Describe
 	}
 	if title == "" {
 		title = fallbackName
 	}
-	return title, description, source.ParameterTables, nil
+	return title, captionText(source.Description), source.ParameterTables, nil
 }
 
 func prepareDocument(document map[string]any, sortOrder int) (preparedDocument, error) {
@@ -610,7 +665,9 @@ func (s *sqliteStore) readLibraryRow(filePath string) (waveLibrary, error) {
 
 func documentFromRow(row documentRow, summaryOnly bool, content string) map[string]any {
 	extra := make(map[string]any)
-	_ = json.Unmarshal([]byte(row.ExtraJSON), &extra)
+	if err := json.Unmarshal([]byte(row.ExtraJSON), &extra); err != nil || extra == nil {
+		extra = make(map[string]any)
+	}
 	extra["name"] = row.Name
 	extra["hscale"] = row.Hscale
 	extra["waveEditMode"] = row.WaveEditMode
@@ -642,35 +699,51 @@ func scanDocument(scanner interface{ Scan(...any) error }, withContent bool) (do
 	return row, err
 }
 
-func readChunkContent(db *libraryDB, documentName string) (string, bool, error) {
-	if db.documentChunks == nil {
-		var count int
-		if err := db.DB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", db.prefix+"vwd_document_chunks").Scan(&count); err != nil {
-			return "", false, err
-		}
-		exists := count != 0
-		db.documentChunks = &exists
+// A legacy document stores the entire JSON inline. Only an empty inline field
+// indicates that the body must be reconstructed from an ordered chunk sequence.
+func readDocumentContent(db *libraryDB, row documentRow) (string, error) {
+	if row.Content != "" {
+		return row.Content, nil
 	}
-	if !*db.documentChunks {
-		return "", false, nil
+	var builder strings.Builder
+	if err := scanDocumentChunks(db, row.Name, row.ContentLength, &builder); err != nil {
+		return "", err
 	}
-	rows, err := db.Query(`SELECT content_chunk FROM vwd_document_chunks
-		WHERE document_name=? ORDER BY chunk_index`, documentName)
+	return builder.String(), nil
+}
+
+func scanDocumentChunks(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, name string, expectedLength int, output *strings.Builder) error {
+	rows, err := db.Query(`SELECT chunk_index, content_chunk FROM vwd_document_chunks
+		WHERE document_name=? ORDER BY chunk_index`, name)
 	if err != nil {
-		return "", false, err
+		return fmt.Errorf("波形图 %q 的分块读取失败: %w", name, err)
 	}
 	defer rows.Close()
-	var builder strings.Builder
-	found := false
+	count, length := 0, 0
 	for rows.Next() {
+		var index int
 		var part string
-		if err = rows.Scan(&part); err != nil {
-			return "", false, err
+		if err = rows.Scan(&index, &part); err != nil {
+			return err
 		}
-		found = true
-		builder.WriteString(part)
+		if index != count || part == "" {
+			return fmt.Errorf("波形图 %q 缺少分块 %d", name, count)
+		}
+		if output != nil {
+			output.WriteString(part)
+		}
+		length += utf16Length(part)
+		count++
 	}
-	return builder.String(), found, rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count == 0 || expectedLength > 0 && length != expectedLength {
+		return fmt.Errorf("波形图 %q 分块不完整：预期长度 %d，实际 %d", name, expectedLength, length)
+	}
+	return nil
 }
 
 func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrary, error) {
@@ -715,12 +788,9 @@ func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrar
 	for _, row := range documentRows {
 		content := row.Content
 		if !summaryOnly {
-			chunkContent, found, chunkErr := readChunkContent(db, row.Name)
-			if chunkErr != nil {
-				return waveLibrary{}, chunkErr
-			}
-			if found {
-				content = chunkContent
+			content, err = readDocumentContent(db, row)
+			if err != nil {
+				return waveLibrary{}, err
 			}
 		}
 		library.Documents = append(library.Documents, documentFromRow(row, summaryOnly, content))
@@ -743,12 +813,9 @@ func (s *sqliteStore) readDocument(filePath, waveID string) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	content, found, err := readChunkContent(db, waveID)
+	content, err := readDocumentContent(db, row)
 	if err != nil {
 		return nil, err
-	}
-	if !found {
-		content = row.Content
 	}
 	return documentFromRow(row, false, content), nil
 }
@@ -866,6 +933,11 @@ func (s *sqliteStore) patchLibraryState(filePath string, payload map[string]any)
 			if readErr != nil {
 				return patchResult{}, readErr
 			}
+			// Closing a stale tab sends edits without a directory change. Only
+			// a structural patch (create, restore or repair) may add a document.
+			if previous == nil && payload["directories"] == nil && payload["rootDocuments"] == nil {
+				return patchResult{Status: 409, Error: "Wave document revision conflict", WaveID: name}, nil
+			}
 			previousByName[name] = previous
 			incomingDocuments = append(incomingDocuments, document)
 		}
@@ -890,6 +962,15 @@ func (s *sqliteStore) patchLibraryState(filePath string, payload map[string]any)
 	}
 	prepared := make([]preparedDocument, 0, len(incomingDocuments))
 	revisions := make([]revisionResult, 0, len(incomingDocuments))
+	minRevision := 0
+	if len(deleted) > 0 || len(incomingDocuments) > 0 {
+		if _, err = tx.Exec(documentClockSQL); err != nil {
+			return patchResult{}, err
+		}
+		if err = tx.QueryRow("SELECT COALESCE(MAX(min_revision), 0) FROM vwd_document_clock").Scan(&minRevision); err != nil {
+			return patchResult{}, err
+		}
+	}
 	for _, incoming := range incomingDocuments {
 		name := strings.TrimSpace(stringValue(incoming["name"]))
 		if name == "" {
@@ -927,7 +1008,7 @@ func (s *sqliteStore) patchLibraryState(filePath string, payload map[string]any)
 		for key, value := range incoming {
 			merged[key] = value
 		}
-		revision := 0
+		revision := minRevision
 		if previous != nil {
 			revision = intValue(previous["revision"], 0) + 1
 		}
@@ -943,12 +1024,19 @@ func (s *sqliteStore) patchLibraryState(filePath string, payload map[string]any)
 		revisions = append(revisions, revisionResult{Name: name, Revision: revision, SavedAt: savedAt})
 	}
 
-	if value, ok := payload["directories"]; ok {
-		library.Directories = cloneJSONValue(value, library.Directories)
+	directories := cloneJSONValue(payload["directories"], library.Directories)
+	root := cloneJSONValue(payload["rootDocuments"], library.RootDocuments)
+	if expected, present := payload["expectedDirectoryState"].(map[string]any); present {
+		// A recovery replay can match the result instead of the original snapshot.
+		matches := func(dirs, docs any) bool {
+			return reflect.DeepEqual(library.Directories, dirs) && reflect.DeepEqual(library.RootDocuments, docs)
+		}
+		if !matches(cloneJSONValue(expected["directories"], nil), cloneJSONValue(expected["rootDocuments"], nil)) &&
+			!matches(directories, root) {
+			return patchResult{Status: 409, Error: "Wave directory conflict"}, nil
+		}
 	}
-	if value, ok := payload["rootDocuments"]; ok {
-		library.RootDocuments = cloneJSONValue(value, library.RootDocuments)
-	}
+	library.Directories, library.RootDocuments = directories, root
 	if value, ok := payload["activeDocumentName"].(string); ok {
 		library.ActiveDocumentName = value
 	}
@@ -957,7 +1045,33 @@ func (s *sqliteStore) patchLibraryState(filePath string, payload map[string]any)
 	}
 	library.UpdatedAt = isoNow()
 
+	// Older clients only sent names. Check newer clients' revisions in the same
+	// transaction as the delete; an already absent row is a safe recovery replay.
+	expectedDeletes, _ := payload["deletedDocumentRevisions"].(map[string]any)
 	for _, name := range deleted {
+		if expectedDeletes != nil {
+			expected, valid := integerValue(expectedDeletes[name])
+			if !valid || expected < 0 {
+				return patchResult{}, errors.New("invalid deleted document revision")
+			}
+			var current int
+			err = tx.QueryRow("SELECT revision FROM vwd_documents WHERE name=?", name).Scan(&current)
+			if err == sql.ErrNoRows {
+				continue
+			}
+			if err != nil {
+				return patchResult{}, err
+			}
+			if current != expected {
+				return patchResult{Status: 409, Error: "Wave document deletion conflict", WaveID: name}, nil
+			}
+		}
+		// Recreating this ID after undo must not make an old window current again.
+		if _, err = tx.Exec(`INSERT INTO vwd_document_clock(singleton,min_revision)
+SELECT 1, revision + 1 FROM vwd_documents WHERE name=?
+ON CONFLICT(singleton) DO UPDATE SET min_revision=MAX(min_revision,excluded.min_revision)`, name); err != nil {
+			return patchResult{}, err
+		}
 		if _, err = tx.Exec("DELETE FROM vwd_documents WHERE name=?", name); err != nil {
 			return patchResult{}, err
 		}

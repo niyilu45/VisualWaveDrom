@@ -1,8 +1,10 @@
 (function (global) {
   'use strict';
-  const tokenPattern = /\{((?=[^{}]*(?:\$|:\s*(?:noTrans|noCalc)\b))\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/g;
+  const tokenPattern = new RegExp(global.VisualWaveDromBigData?.parameterToken ||
+    /\{((?=[^{}]*(?:\$|:\s*(?:noTrans|noCalc)\b))\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/, 'g');
   const parameterValuePattern = /\{(\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/g;
-  const dataTokenPattern = /(?:\{(?=[^{}]*(?:\$|:\s*(?:noTrans|noCalc)\b))\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*\}|\S)+/g;
+  const variablePattern = /\$[^{}\s$(),]+/g;
+  const dataTokenPattern = new RegExp('(?:' + tokenPattern.source + '|\\S)+', 'g');
   const numericPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const matrix = global.VWDParameterMatrix;
@@ -19,6 +21,7 @@
   let referenceWindowFamily = referenceClientId, lastReferenceJumpId = '';
   let dirty = 0, savedGeneration = 0, timer = null, saving = null, failure = '';
   let modal = null, channel = null;
+  let pendingParameterView = null;
   let comparisonCommit = false;
   let tableViewId = '', selectedRow = null;
   let selectedRows = new Set(), rowSelectionAnchor = null;
@@ -30,7 +33,7 @@
   let parameterClipboard = null, clipboardRequest = 0;
   let parameterUndoStack = [], parameterRedoStack = [];
   let activeCellEdit = null;
-  let matrixDispose = null;
+  let matrixDispose = null, activeMatrixView = null;
   let pendingCatalog = null, syncedCatalog = null;
   let catalogLoadError = '', rejectedCatalog = null, catalogWarnings = [];
   const expanded = new Set(['']);
@@ -111,6 +114,24 @@
     return matrixTables;
   }
   function effectiveTable(tableId) { return effectiveTables().find((table) => table.id === tableId); }
+  function decimalParts(raw) {
+    const [mantissa, exponent = '0'] = raw.replace(/^[+-]/, '').split(/[eE]/);
+    const [whole, fraction = ''] = mantissa.split('.');
+    const digits = whole + fraction, start = digits.search(/[1-9]/);
+    if (start < 0) return { sign: 0 };
+    return { sign: raw.startsWith('-') ? -1 : 1, order: BigInt(exponent) + BigInt(whole.length - start),
+      digits: digits.slice(start).replace(/0+$/, '') };
+  }
+  // Distinct decimal strings can round to the same Number.
+  function compareDecimalTie(left, right) {
+    if (left === right) return 0;
+    const a = decimalParts(left), b = decimalParts(right);
+    if (a.sign !== b.sign) return a.sign - b.sign;
+    if (!a.sign) return 0;
+    if (a.order !== b.order) return a.order > b.order ? a.sign : -a.sign;
+    if (a.digits === b.digits) return 0;
+    return a.digits > b.digits ? a.sign : -a.sign;
+  }
   function parseExpression(raw) {
     const separator = raw.indexOf(':');
     const expression = (separator < 0 ? raw : raw.slice(0, separator)).trim();
@@ -124,7 +145,7 @@
     const names = new Set();
     if (typeof raw !== 'string' || !raw.includes('$')) return names;
     for (const match of raw.matchAll(tokenPattern)) {
-      for (const variable of parseExpression(match[1]).expression.matchAll(/\$[^{}\s$(),]+/g)) names.add(variable[0].slice(1));
+      for (const variable of parseExpression(match[1]).expression.matchAll(variablePattern)) names.add(variable[0].slice(1));
     }
     return names;
   }
@@ -160,7 +181,10 @@
     }
     async function rows(items) {
       for (const row of items || []) {
-        if (Array.isArray(row)) { add(row[0]); await rows(row.slice(1)); }
+        if (Array.isArray(row)) {
+          if (typeof row[0] === 'string') add(row[0]);
+          await rows(row);
+        }
         else if (row && typeof row === 'object') {
           add(row.name);
           const values = Array.isArray(row.data) ? row.data : [row.data];
@@ -272,7 +296,7 @@
     const dialog = element('div', 'modal-dialog parameter-reference-dialog');
     dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'parameter-reference-title');
     const header = element('div', 'modal-header'), title = element('h2', '', '跳转到引用 $' + name + ' 的时序图'); title.id = 'parameter-reference-title';
-    const close = () => { overlay.remove(); modal = null; if (anchor.isConnected) anchor.focus({ preventScroll: true }); };
+    const close = () => { closeParameterModal(overlay); if (anchor.isConnected) anchor.focus({ preventScroll: true }); };
     header.append(title, button('关闭', close, 'close'));
     const body = element('div', 'modal-body parameter-reference-choices');
     documents.forEach((document) => {
@@ -310,16 +334,25 @@
     jump.classList.add('parameter-reference-jump');
     view.jump = jump;
     view.table = table;
+    paintReferenceJump(view);
     return jump;
+  }
+  function paintReferenceJump(view) {
+    if (!view.jump) return;
+    const count = view.references?.length;
+    view.jump.disabled = !count;
+    view.jump.title = view.referenceError || (!view.references ? '正在查找引用...'
+      : count ? '跳转到引用此参数的时序图（' + count + ' 张）' : '没有时序图引用此参数');
+    view.jump.setAttribute('aria-label', view.jump.title + '：' + String(view.row.name || ''));
   }
   async function updateReferenceButtons(views, workspace) {
     if (!views.length || !bridge || !bridge.referenceDocuments || !libraryId || activePage !== 'parameters') return;
     const sequence = ++referenceScan, identity = libraryId;
     const tableIds = new Set(views.map((view) => view.table.id));
-    views.forEach((view) => { view.jump.disabled = true; view.jump.title = '正在查找引用...'; });
+    views.forEach((view) => { view.references = null; view.referenceError = ''; paintReferenceJump(view); });
     const found = new Map();
     let skipped = 0;
-    const current = () => sequence === referenceScan && identity === libraryId && workspace.contains(views[0] && views[0].line);
+    const current = () => sequence === referenceScan && identity === libraryId && workspace.isConnected;
     try {
       const documents = await bridge.referenceDocuments();
       for (const document of documents) {
@@ -345,19 +378,18 @@
         });
       }
       if (!current()) return;
+      const nameIndexes = new Map();
       views.forEach((view) => {
         const table = view.table;
         const name = String(view.row.name || '');
-        view.references = table.rows.find((row) => String(row.name || '') === name) === view.row
-          ? found.get(referenceKey(table.id, name)) || [] : [];
-        view.jump.disabled = !view.references.length;
-        view.jump.title = view.references.length ? '跳转到引用此参数的时序图（' + view.references.length + ' 张）' : '没有时序图引用此参数';
-        view.jump.setAttribute('aria-label', view.jump.title + '：' + String(view.row.name || ''));
+        const matches = found.get(referenceKey(table.id, name));
+        view.references = matches && firstNamedRow(nameIndexes, table, name) === view.row ? matches : [];
+        paintReferenceJump(view);
       });
       if (skipped) status('已跳过 ' + skipped + ' 张无法读取或 JSON 无效的时序图；可正常跳转其余引用', true);
     } catch (error) {
       if (!current()) return;
-      views.forEach((view) => { view.jump.title = '引用查找失败：' + error.message; });
+      views.forEach((view) => { view.referenceError = '引用查找失败：' + error.message; paintReferenceJump(view); });
       status('引用查找失败：' + error.message, true);
     }
   }
@@ -394,6 +426,17 @@
     else context.values.set(row, result);
     return result;
   }
+  function firstNamedRow(indexes, table, name) {
+    if (!indexes.has(table)) {
+      const index = new Map();
+      for (const item of table.rows) {
+        const key = String(item.name || '');
+        if (!index.has(key)) index.set(key, item);
+      }
+      indexes.set(table, index);
+    }
+    return indexes.get(table).get(name);
+  }
   function resolveName(name, source, state) {
     state = state || parameterContext(source);
     for (const tableId of linked(source)) {
@@ -401,28 +444,25 @@
       let row;
       if (table && state) {
         if (!state.nameIndexes) state.nameIndexes = new Map();
-        if (!state.nameIndexes.has(table)) {
-          const index = new Map(); table.rows.forEach((item) => { const key = String(item.name || ''); if (!index.has(key)) index.set(key, item); });
-          state.nameIndexes.set(table, index);
-        }
-        row = state.nameIndexes.get(table).get(name);
+        row = firstNamedRow(state.nameIndexes, table, name);
       } else row = table && table.rows.find((item) => String(item.name || '') === name);
       if (row) return resolveParameterRow(table, row, source, state);
     }
     return null;
   }
-  function formulaReferenceTokens(raw, tableId, row) {
+  function formulaReferenceTokens(raw, tableId, row, origin = tableId) {
     const tokens = [];
     if (!raw.includes('$')) return tokens;
     const source = { parameterTables: [tableId] };
-    const self = effectiveTable(tableId)?.rows.find((item) => item.id === row.id) || row;
+    const self = effectiveTable(tableId)?.rows.find((item) => item.id === row.id
+      && (item.referenceSource?.tableId || tableId) === origin) || row;
     const context = { stack: [{ row: self, name: String(row.name || '') }], values: new Map() };
     const resolved = new Map();
     for (const match of raw.matchAll(parameterValuePattern)) {
       const parsed = parseExpression(match[1]);
       if (parsed.error) continue;
       const start = match.index + 1 + match[1].indexOf(parsed.expression);
-      for (const variable of parsed.expression.matchAll(/\$[^{}\s$(),]+/g)) {
+      for (const variable of parsed.expression.matchAll(variablePattern)) {
         const name = variable[0].slice(1);
         if (!resolved.has(name)) resolved.set(name, resolveName(name, source, context));
         const found = resolved.get(name);
@@ -449,6 +489,50 @@
   function mayHaveExpression(value) {
     return typeof value === 'string' && (value.includes('$') || value.includes(':'));
   }
+  // Keep whole numbers on the BigInt path. Fractions are reduced between
+  // operations, so a decimal operand cannot round a large integer or hide a zero.
+  const decimalPlacesLimit = 1024n;
+  const decimalLimit = 10n ** decimalPlacesLimit;
+  const maxSafeInteger = BigInt(Number.MAX_SAFE_INTEGER);
+  function fraction(n, d) {
+    if (!d) throw new Error('除数不能为 0');
+    if (d < 0n) { n = -n; d = -d; }
+    if (d === 1n || n % d === 0n) {
+      const integer = d === 1n ? n : n / d;
+      if (!Number.isFinite(Number(integer))) throw new Error('运算结果超出有效数字范围');
+      return integer;
+    }
+    let a = n < 0n ? -n : n, b = d;
+    while (b) [a, b] = [b, a % b];
+    n /= a; d /= a;
+    if (d > decimalLimit || n > decimalLimit || n < -decimalLimit) throw new Error('参数运算超出精度范围');
+    return { n, d };
+  }
+  function fractionText(value) {
+    if (typeof value !== 'object') return String(value);
+    const { n, d } = value;
+    const magnitude = n < 0n ? -n : n;
+    // A reduced fraction terminates only if its denominator divides a power of ten.
+    // Round a recurring quotient only when the entire expression has been evaluated.
+    let places = 1, scale = 10n;
+    if (decimalLimit % d !== 0n) {
+      if (magnitude <= maxSafeInteger && d <= maxSafeInteger) return String(Number(n) / Number(d));
+      places = Math.max(16, 16 + d.toString().length - magnitude.toString().length);
+      scale = 10n ** BigInt(places);
+    } else {
+      while (scale % d) { scale *= scale; places *= 2; }
+    }
+    const digits = ((magnitude * scale + d / 2n) / d).toString().padStart(places + 1, '0');
+    const sign = n < 0n ? '-' : '';
+    const whole = digits.slice(0, -places), tail = digits.slice(-places).replace(/0+$/, '');
+    if (!Number.isFinite(Number(whole))) throw new Error('运算结果超出有效数字范围');
+    if (!tail) return sign + whole;
+    if (whole === '0' && tail.startsWith('000000')) {
+      const first = tail.search(/[1-9]/);
+      return sign + tail[first] + (first + 1 < tail.length ? '.' + tail.slice(first + 1) : '') + 'e-' + (first + 1);
+    }
+    return sign + whole + '.' + tail;
+  }
   function evaluate(expression, source, state, options) {
     const parsed = parseExpression(expression);
     if (parsed.error) return { error: parsed.error, variables: [] };
@@ -467,14 +551,24 @@
       return numericPattern.test(String(value).trim()) && Number.isFinite(Number(value));
     }
     function number(value) {
+      if (typeof value !== 'string') return value;
       if (!isNumber(value)) {
         throw new Error(String(value) + ' 不是有效数字，不能参与运算');
       }
-      return Number(value);
+      const raw = value.trim();
+      if (/^[+-]?\d+$/.test(raw)) return BigInt(raw);
+      const { sign, order, digits } = decimalParts(raw);
+      if (!sign) return 0n;
+      const power = order - BigInt(digits.length);
+      if (power < -decimalPlacesLimit || power > decimalPlacesLimit) throw new Error('参数运算超出精度范围');
+      const coefficient = BigInt(sign) * BigInt(digits);
+      return power < 0n ? fraction(coefficient, 10n ** -power) : coefficient * 10n ** power;
     }
-    function finite(value) {
-      if (!Number.isFinite(value)) throw new Error('运算结果超出有效数字范围');
-      return value;
+    function calculate(op, left, right) {
+      const a = left.n ?? left, b = left.d ?? 1n, c = right.n ?? right, d = right.d ?? 1n;
+      if (op === '*') return fraction(a * c, b * d);
+      if (op === '/') return fraction(a * d, b * c);
+      return fraction(op === '+' ? a * d + b * c : a * d - b * c, b * d);
     }
     function primary() {
       skipSpace();
@@ -502,7 +596,8 @@
               const argument = sum();
               if (!substitute) {
                 const right = number(argument);
-                value = call[1] === 'max' ? Math.max(value, right) : Math.min(value, right);
+                const order = (right.n ?? right) * (value.d ?? 1n) - (value.n ?? value) * (right.d ?? 1n);
+                if (call[1] === 'max' ? order > 0n : order < 0n) value = right;
               }
               skipSpace();
             }
@@ -530,9 +625,7 @@
       while ((op = operator('*/'))) {
         const operand = primary();
         if (substitute) continue;
-        const left = number(value), right = number(operand);
-        if (op === '/' && right === 0) throw new Error('除数不能为 0');
-        value = finite(op === '*' ? left * right : left / right);
+        value = calculate(op, number(value), number(operand));
       }
       return value;
     }
@@ -541,14 +634,13 @@
       while ((op = operator('+-'))) {
         const operand = product();
         if (substitute) continue;
-        const left = number(value), right = number(operand);
-        value = finite(op === '+' ? left + right : left - right);
+        value = calculate(op, number(value), number(operand));
       }
       return value;
     }
     try {
       // Decide before parsing any arithmetic, including subexpressions preceding a text parameter.
-      for (const match of expression.matchAll(/\$[^{}\s$(),]+/g)) {
+      for (const match of expression.matchAll(variablePattern)) {
         const name = match[0].slice(1);
         if (variables.has(name)) continue;
         const found = resolveName(name, source, context);
@@ -561,10 +653,10 @@
       if (offset !== expression.length) throw new Error('表达式格式错误：第 ' + (offset + 1) + ' 个字符附近有多余内容');
       if (!hasVariables && !substitute) result = number(result);
       if (substitute && !directVariable) {
-        result = expression.replace(/\$[^{}\s$(),]+/g, (token) => variables.get(token.slice(1)).val).replace(/\s/g, '');
+        result = expression.replace(variablePattern, (token) => variables.get(token.slice(1)).val).replace(/\s/g, '');
         return finish({ value: result, variables: Array.from(variables.values()), symbolic: true });
       }
-      const resolved = { value: String(result), variables: Array.from(variables.values()) };
+      const resolved = { value: fractionText(result), variables: Array.from(variables.values()) };
       if (directVariable && variables.get(expression.slice(1))?.symbolic) resolved.symbolic = true;
       return finish(resolved);
     } catch (error) {
@@ -608,7 +700,10 @@
     function rows(items) {
       for (const item of items || []) {
         if (scanned > 20000 || expressions.length >= 32) break;
-        if (Array.isArray(item)) { add(item[0], 'group'); rows(item.slice(1)); }
+        if (Array.isArray(item)) {
+          if (typeof item[0] === 'string') add(item[0], 'group');
+          rows(item);
+        }
         else if (item && typeof item === 'object') {
           const path = 'signal[' + rowIndex++ + ']'; add(item.name, path + '.name');
           if (Array.isArray(item.data)) {
@@ -777,7 +872,10 @@
     }
     function rows(items) {
       (items || []).forEach((row) => {
-        if (Array.isArray(row)) { rows(row.slice(1)); groups.push(row[0]); }
+        if (Array.isArray(row)) {
+          rows(row);
+          groups.push(typeof row[0] === 'string' ? row[0] : '');
+        }
         else if (row && typeof row === 'object') {
           signals.push(row);
         }
@@ -972,11 +1070,13 @@
       section: input.closest('.parameter-reference-section')?.dataset.referenceId,
       draft: !!line?.classList.contains('parameter-append-row'),
       start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection,
+      all: input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length,
       left: input.scrollLeft, top: input.scrollTop
     };
   }
   function restoreParameterFocus(container, saved) {
     if (!container || !saved) return;
+    activeMatrixView?.restore(saved);
     const fields = [...container.querySelectorAll('[data-parameter-field]')].filter((input) =>
       input.dataset.parameterField === saved.field && input.dataset.referenceSourceId === saved.source
       && input.closest('.parameter-reference-section')?.dataset.referenceId === saved.section
@@ -987,7 +1087,7 @@
     const folded = input.closest('details:not([open])');
     if (folded) folded.open = true;
     input.focus({ preventScroll: true });
-    if (typeof saved.start === 'number') input.setSelectionRange(saved.start, saved.end, saved.direction);
+    if (typeof saved.start === 'number') input.setSelectionRange(saved.start, saved.all ? input.value.length : saved.end, saved.direction);
     input.scrollLeft = saved.left; input.scrollTop = saved.top;
   }
   function revealPastedRow(handle, scroller) {
@@ -1013,11 +1113,25 @@
     if (!table) throw new Error('请先选中目标参数表');
     const existingNames = new Set(table.rows.map((row) => row.name));
     const reservedNames = new Set([...existingNames, ...payload.rows.map((row) => row.name)]);
+    const renamed = new Map();
     const copied = payload.rows.map((source) => {
       const row = clone(source); row.id = id();
-      if (row.name && existingNames.has(row.name)) row.name = uniqueCopyName(row.name, reservedNames, false);
+      if (row.name && existingNames.has(row.name)) {
+        row.name = uniqueCopyName(source.name, reservedNames, false);
+        renamed.set(source.name, row.name);
+      }
       reservedNames.add(row.name);
       return row;
+    });
+    // Resolve the whole block first: a formula may precede its copied inputs.
+    if (renamed.size) copied.forEach((row) => {
+      if (typeof row.val !== 'string' || !row.val.includes('$')) return;
+      row.val = row.val.replace(parameterValuePattern, (raw, body) => {
+        const { expression, error } = parseExpression(body);
+        if (error) return raw;
+        const updated = expression.replace(variablePattern, (token) => '$' + (renamed.get(token.slice(1)) || token.slice(1)));
+        return raw.replace(expression, () => updated);
+      });
     });
     let index = -1;
     const selected = ref?.rows || selectedRows;
@@ -1142,7 +1256,7 @@
     const dialog = element('form', 'modal-dialog parameter-matrix-merge-dialog parameter-reference-dialog-editor');
     dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'parameter-references-title');
     let held = null;
-    const close = () => { held = null; overlay.remove(); modal = null; if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true }); queueMicrotask(applyPendingCatalog); };
+    const close = () => { held = null; closeParameterModal(overlay); if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true }); };
     const header = element('div', 'modal-header'), title = element('h2', '', ordering ? '修改引用顺序' : '引用参数表'); title.id = 'parameter-references-title';
     header.append(title, button('关闭', close, 'close')); dialog.append(header);
     const body = element('div', 'modal-body'), choices = element('div', 'parameter-reference-choices-editor');
@@ -1297,7 +1411,7 @@
     catalog.tables.splice(index, 1);
     finishTableHistory(null, table.parentId);
   }
-  function finishRowHistory(table, row, scrollTop) {
+  function finishRowHistory(table, row, scrollTop, preserveFilters = false) {
     clipboardRequest++;
     const switched = selectedTable !== table.id;
     selectedTable = table.id; selectedFolder = table.parentId || ''; tableViewId = table.id;
@@ -1306,7 +1420,7 @@
     changed(true, true);
     const workspace = $('parameter-workspace');
     let handle = workspace.querySelector('tr.selected .parameter-row-select');
-    if (row && !handle) {
+    if (row && !handle && !preserveFilters) {
       rowFilters.name = ''; rowFilters.val = ''; setRowSelection([row]);
       renderTable(); handle = workspace.querySelector('tr.selected .parameter-row-select');
     }
@@ -1363,6 +1477,44 @@
     finishRowHistory(table, row, scroller ? scroller.scrollTop : 0);
     return true;
   }
+  function mergeHistoryList(current, from, to) {
+    // A skipped operation can leave rows that neither side of this patch knew.
+    // Keep them in order immediately before their next surviving neighbour.
+    const known = new Set(from), live = new Set(current), wanted = new Set(to);
+    const gaps = new Map();
+    let extra = [];
+    for (const item of current) {
+      if (wanted.has(item)) {
+        if (extra.length) { gaps.set(item, extra); extra = []; }
+      } else if (!known.has(item)) extra.push(item);
+    }
+    const result = [];
+    for (const item of to) {
+      if (known.has(item) && !live.has(item)) continue;
+      if (gaps.has(item)) for (const row of gaps.get(item)) result.push(row);
+      result.push(item);
+    }
+    return result.concat(extra);
+  }
+  function rebaseListHistoryPatch(patch, redo) {
+    const from = redo ? 'before' : 'value', to = redo ? 'value' : 'before';
+    const current = patch.target[patch.field];
+    if (current === patch[from] || !current || !patch[from] || !patch[to]) return;
+    if (patch.field === 'rows') {
+      patch[to] = mergeHistoryList(current, patch[from], patch[to]);
+    } else {
+      // A partial reference stores a separate list of selected row IDs.
+      const previous = new Map(patch[from].map(ref => [ref.tableId, ref]));
+      const live = new Map(current.map(ref => [ref.tableId, ref]));
+      patch[to] = patch[to].map(ref => {
+        const beforeIds = previous.get(ref.tableId)?.rowIds, ids = live.get(ref.tableId)?.rowIds;
+        return ids && beforeIds && ref.rowIds
+          ? { ...ref, rowIds: mergeHistoryList(ids, beforeIds, ref.rowIds) } : ref;
+      });
+    }
+    // The inverse must restore the actual list, not the stale history snapshot.
+    patch[from] = current;
+  }
   function applyParameterHistory(redo) {
     if (activePage !== 'parameters' || modal || catalogLoadError) return false;
     commitParameterCell();
@@ -1384,6 +1536,7 @@
       const scroller = $('parameter-workspace').querySelector('.parameter-grid-scroll');
       const position = scroller ? [scroller.scrollLeft, scroller.scrollTop] : [0, 0];
       (redo ? entry.changes : entry.changes.slice().reverse()).forEach((patch) => {
+        if (patch.field === 'rows' || patch.field === 'references') rebaseListHistoryPatch(patch, redo);
         if (redo ? patch.present : patch.beforePresent) patch.target[patch.field] = redo ? patch.value : patch.before;
         else delete patch.target[patch.field];
       });
@@ -1446,7 +1599,7 @@
       if (redo || entry.beforePresent) entry.row[entry.field] = redo ? entry.after : entry.before;
       else delete entry.row[entry.field];
       from.pop(); to.push(entry);
-      finishRowHistory(table, entry.row, scroller ? scroller.scrollTop : 0);
+      finishRowHistory(table, entry.row, scroller ? scroller.scrollTop : 0, true);
       if (editingCell) {
         const input = $('parameter-workspace').querySelector('tr.selected [data-parameter-field="' + entry.field + '"]');
         if (input) {
@@ -1478,12 +1631,17 @@
     return true;
   }
   function onClipboardEvent(event) {
-    const type = clipboardContext(event.target); if (!type) return;
+    // Firefox may dispatch to the old text selection's container after focus
+    // has moved between a parameter row and the directory.
+    const focused = document.activeElement;
+    const target = clipboardContext(focused) ? focused : (bridge.clipboardEventTarget?.(event) || event.target);
+    const type = clipboardContext(target); if (!type) return;
     event.stopPropagation();
-    if (isTextInput(event.target)) {
+    if (isTextInput(target)) {
       if (event.type === 'copy') { parameterClipboard = null; clipboardRequest++; updateClipboardButtons(); }
       return;
     }
+    event.preventDefault();
     if (event.type === 'copy') void copyParameters(type, event);
     else void pasteParameters(type, event);
   }
@@ -1529,7 +1687,7 @@
     const context = { stack: [], values: new Map() };
     let count = 0;
     table.rows.forEach((row, index) => {
-      if (['name', 'val', 'description'].every((field) => String(row[field] ?? '') === '')) return;
+      if (isEmptyParameterRow(row)) return;
       try {
         const name = String(row.name ?? '');
         const nameError = parameterRowNameError(row, names);
@@ -1556,7 +1714,10 @@
       if (!table) throw new Error('参数表不存在或已被删除');
       let name = String(table.name || '参数表').trim().replace(/\.toml$/i, '')
         .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_');
-      name = Array.from(name).slice(0, 100).join('').replace(/[. ]+$/g, '') || '参数表';
+      // Leave room for ".toml" on filesystems limiting each path component to 255 bytes.
+      const chars = Array.from(name).slice(0, 100), encoder = new TextEncoder();
+      while (encoder.encode(chars.join('')).length > 250) chars.pop();
+      name = chars.join('').replace(/[. ]+$/g, '') || '参数表';
       if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = '_' + name;
       const filename = name + '.toml';
       const identity = libraryId, serviceMode = bridge.tomlExportService && bridge.tomlExportService();
@@ -1567,7 +1728,7 @@
       let busy = false, closed = false, completed = false, confirmedPath = '';
       function close() {
         if (busy || closed) return;
-        closed = true; overlay.remove(); modal = null;
+        closed = true; closeParameterModal(overlay);
         if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
       }
       const header = element('div', 'modal-header'), title = element('h2', '', '导出 TOML'); title.id = 'parameter-export-title';
@@ -1608,7 +1769,6 @@
       filenameOption.append(replaceSpaces, element('span', '', '自动替换文件名中的空格为下划线'));
       const error = element('p', 'parameter-count-error'); error.id = 'parameter-export-error'; error.setAttribute('role', 'alert');
       path.setAttribute('aria-describedby', error.id);
-      if (!serviceMode && !canPick) body.append(element('p', 'parameter-export-note', '当前浏览器不支持页面选择保存目录，将使用浏览器下载设置。'));
       const overwriteLabel = element('label', 'parameter-export-option'); overwriteLabel.hidden = true;
       const overwrite = element('input'); overwrite.type = 'checkbox'; overwriteLabel.append(overwrite, element('span', '', '覆盖已有文件'));
       function resetOverwrite() {
@@ -1623,6 +1783,7 @@
         resetOverwrite();
       });
       body.append(label, location, option, filenameOption, overwriteLabel, error); dialog.append(body);
+      if (!serviceMode && !canPick) body.append(element('p', 'parameter-export-note', '保存位置由浏览器下载设置决定。'));
       const footer = element('div', 'modal-footer'), cancel = button('取消', close), save = button('导出', () => {});
       save.type = 'submit'; save.classList.add('modal-btn-primary'); footer.append(cancel, save); dialog.append(footer);
       function setBusy(value) {
@@ -1654,6 +1815,7 @@
         const resultLocation = element('div', 'parameter-export-location');
         resultLocation.append(resultPath, copy);
         body.replaceChildren(resultLabel, resultLocation, feedback);
+        body.scrollTop = 0;
         const done = button('完成', close); done.classList.add('modal-btn-primary');
         footer.replaceChildren(done);
         done.focus({ preventScroll: true });
@@ -1671,8 +1833,12 @@
         setBusy(true);
         try {
           commitParameterCell();
+          // Remote updates normally wait until the dialog closes. Resolve them before exporting.
+          if (pendingCatalog && saving) await saving;
+          if (identity !== libraryId) throw new Error('波形库已切换，请关闭后重新导出');
+          if (pendingCatalog) rebasePendingCatalog();
           const current = effectiveTable(tableId);
-          if (!current || identity !== libraryId) throw new Error('目标参数表已变化，请关闭后重新导出');
+          if (!current) throw new Error('目标参数表已变化，请关闭后重新导出');
           const result = parameterTableToml(current, descriptions.checked);
           const output = replaceSpaces.checked ? tomlFilenameWithUnderscores(target) : target;
           let savedPath = output;
@@ -1700,7 +1866,13 @@
           showExportResult(savedPath, result.count);
         } catch (cause) {
           if (cause.name !== 'AbortError') error.textContent = '导出 TOML 失败：' + cause.message;
-        } finally { setBusy(false); }
+        } finally {
+          setBusy(false);
+          if (!completed && !closed) {
+            (overwriteLabel.hidden ? path : overwrite).focus({ preventScroll: true });
+            if (error.textContent) error.scrollIntoView({ block: 'nearest' });
+          }
+        }
       });
       let startedOutside = false;
       overlay.addEventListener('pointerdown', (event) => { startedOutside = event.target === overlay; });
@@ -1749,11 +1921,39 @@
     status('正在保存参数目录...');
     clearTimeout(timer); timer = setTimeout(() => { void flush(false).catch(() => {}); }, 220);
   }
+  // The service can reorder JSON keys. Property order is irrelevant, row order is not.
+  function sameParameterValue(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((key) => matrix.own(b, key) && sameParameterValue(a[key], b[key]));
+  }
+  function mergeParameterFields(base, local, remote, tableName) {
+    const merged = { ...remote };
+    for (const field of parameterFields) {
+      if (local[field] === base[field]) continue;
+      if (remote[field] !== base[field] && remote[field] !== local[field]) {
+        const label = { name: '变量名', val: '变量值', description: '变量说明' }[field];
+        throw new Error('参数表“' + tableName + '”中“' + base.name + '”的' + label + '已在其他窗口修改，当前输入未覆盖对方的修改。');
+      }
+      if (matrix.own(local, field)) merged[field] = local[field];
+      else delete merged[field];
+    }
+    return merged;
+  }
+  function matchingRowStructure(base, other) {
+    if (base.length !== other.length) return false;
+    return base.every((row, i) => {
+      const b = other[i];
+      return row.id === b.id && Object.keys(row).concat(Object.keys(b))
+        .every((key) => parameterFields.includes(key) || sameParameterValue(row[key], b[key]));
+    });
+  }
   function rebasePendingCatalog() {
     if (!pendingCatalog || pendingCatalog.libraryId !== libraryId || Number(pendingCatalog.catalog.revision) <= catalog.revision) { pendingCatalog = null; return false; }
     const incoming = normalize(pendingCatalog.catalog), baseline = syncedCatalog;
     if (!baseline) return false;
-    const next = {};
+    const next = {}, mergedTables = new Map(), remoteFields = new Map();
     for (const field of ['tables', 'directories', 'presets']) {
       const before = new Map(baseline[field].map((item) => [item.id, item]));
       const local = new Map(catalog[field].map((item) => [item.id, item]));
@@ -1762,17 +1962,55 @@
       const localOrderUnchanged = JSON.stringify([...local.keys()]) === JSON.stringify([...before.keys()]);
       const order = localOrderUnchanged ? [...remote.keys(), ...local.keys()] : [...local.keys(), ...remote.keys()];
       for (const key of new Set(order)) {
-        const b = JSON.stringify(before.get(key)), l = JSON.stringify(local.get(key)), r = JSON.stringify(remote.get(key));
-        if (l !== b && r !== b && l !== r) throw new Error('参数表在其他窗口也被修改，请保留当前输入后重新打开：' + (local.get(key)?.name || remote.get(key)?.name || key));
-        const chosen = r === b || l === r ? local.get(key) : remote.get(key);
+        const b = before.get(key), l = local.get(key), r = remote.get(key);
+        let chosen = l;
+        if (!sameParameterValue(r, b) && !sameParameterValue(l, r)) {
+          if (field === 'tables' && b && l && r && [l, r].every((table) =>
+            sameParameterValue({ ...b, rows: null }, { ...table, rows: null }) && matchingRowStructure(b.rows, table.rows))) {
+            const rows = l.rows.map((row, index) => {
+              const current = r.rows[index], base = b.rows[index];
+              const changed = parameterFields.filter((name) => current[name] !== base[name]);
+              if (changed.length) remoteFields.set(row, changed);
+              return mergeParameterFields(base, row, current, l.name);
+            });
+            chosen = { ...l, rows };
+            mergedTables.set(chosen, l);
+          } else if (sameParameterValue(l, b)) chosen = r;
+          else throw new Error('参数表在其他窗口也被修改，请保留当前输入后重新打开：' + (l?.name || r?.name || key));
+        }
         if (chosen) next[field].push(chosen);
       }
     }
     validate(next);
+    // Keep live row identities for undo, but never let undo restore a peer's old value.
+    next.tables = next.tables.map((table) => {
+      const live = mergedTables.get(table);
+      if (!live) return table;
+      live.rows.forEach((row, index) => {
+        for (const field of remoteFields.get(row) || []) {
+          if (matrix.own(table.rows[index], field)) row[field] = table.rows[index][field];
+          else delete row[field];
+        }
+      });
+      return live;
+    });
     const replaced = new Set(catalog.tables.filter((table) => next.tables.find((item) => item.id === table.id) !== table).map((table) => table.id));
+    const touched = (change) => remoteFields.get(change.row || change.target)?.includes(change.field);
+    function changesRemoteRows(change) {
+      if (change.field !== 'rows' || !remoteFields.size) return false;
+      const before = new Set(change.before), after = new Set(change.value);
+      for (const row of remoteFields.keys()) {
+        // Undoing an addition and redoing a deletion can both remove a peer's edit.
+        if (before.has(row) !== after.has(row)) return true;
+      }
+      return false;
+    }
     const unaffected = (entry) => (entry.kind !== 'tree-move' || next[entry.listKey].includes(entry.item))
       && !replaced.has(entry.tableId || entry.table?.id)
-      && !(entry.changes || []).some((change) => replaced.has(change.tableId || change.sourceTableId));
+      && !touched(entry) && !entry.table?.rows.some((row) => remoteFields.has(row))
+      && !(entry.additions || []).some((item) => replaced.has(item.tableId) || remoteFields.has(item.row))
+      && !(entry.changes || []).some((change) => replaced.has(change.tableId || change.sourceTableId) || touched(change)
+        || changesRemoteRows(change));
     parameterUndoStack = parameterUndoStack.filter(unaffected); parameterRedoStack = parameterRedoStack.filter(unaffected);
     const workspace = $('parameter-workspace');
     const scroll = workspace?.querySelector('.parameter-grid-scroll');
@@ -1786,6 +2024,11 @@
     restoreParameterFocus(nextScroll, focus);
     return true;
   }
+  function closeParameterModal(overlay) {
+    overlay.remove();
+    modal = null;
+    queueMicrotask(applyPendingCatalog);
+  }
   function applyPendingCatalog() {
     if (!pendingCatalog || modal || activeCellEdit || saving) return;
     if (catalogLoadError) { const incoming = pendingCatalog; pendingCatalog = null; setCatalog(incoming.catalog, incoming.libraryId); return; }
@@ -1793,12 +2036,43 @@
     try { rebasePendingCatalog(); }
     catch (error) { status(error.message, true); return; }
   }
-  async function flush(includeDraft = true) {
+  function acceptParameterSave(saved, at) {
+    catalog.revision = saved.revision; savedGeneration = at; failure = '';
+    syncedCatalog = clone(saved);
+    if (channel) channel.postMessage({ libraryId, catalog: saved });
+    // Some file:// tabs share IndexedDB and storage events, but not BroadcastChannel.
+    if (global.location.protocol === 'file:') {
+      try {
+        global.localStorage.setItem(revisionKey(), String(saved.revision));
+      } catch (_) { /* A blocked notification must not undo a successful save. */ }
+    }
+  }
+  function revisionKey() { return 'vwd-parameter-revision:' + global.location.pathname + ':' + libraryId; }
+
+  async function syncParameterCatalog(identity, revision) {
+    if (!identity || identity !== libraryId || bridge.identity() !== identity) return;
+    if (revision && (revision <= catalog.revision || revision <= pendingCatalog?.catalog.revision)) return;
+    try {
+      const value = await bridge.load();
+      if (queueParameterUpdate(identity, value)) applyPendingCatalog();
+    } catch (error) {
+      if (identity === libraryId) status(error?.message || '参数目录同步失败', true);
+    }
+  }
+  function queueParameterUpdate(identity, value) {
+    if (identity !== libraryId || !value || !(Number(value.revision) > catalog.revision)) return false;
+    if (!pendingCatalog || Number(value.revision) > Number(pendingCatalog.catalog.revision)) pendingCatalog = { libraryId, catalog: value };
+    return true;
+  }
+  async function flush(includeDraft = true, retry = true) {
     if (catalogLoadError) return;
     if (includeDraft) commitParameterCell();
     clearTimeout(timer);
     if (saving) { await saving; if (dirty !== savedGeneration) return flush(false); return; }
-    if (pendingCatalog && !modal && !activeCellEdit) rebasePendingCatalog();
+    if (pendingCatalog && !modal && !activeCellEdit) {
+      try { rebasePendingCatalog(); }
+      catch (error) { failure = error.message; status(failure, true); throw error; }
+    }
     else if (pendingCatalog && activeCellEdit) return;
     if (dirty === savedGeneration) return;
     const at = dirty, identity = libraryId;
@@ -1807,14 +2081,16 @@
       validate(value);
       const saved = await bridge.save(value, value.revision);
       if (identity !== libraryId) throw new Error('保存期间波形库已切换');
-      catalog.revision = saved.revision; savedGeneration = at; failure = '';
-      syncedCatalog = clone(saved);
-      if (channel) channel.postMessage({ libraryId, catalog: saved });
+      acceptParameterSave(saved, at);
       status('已保存到工作库');
     })().catch((error) => {
       failure = error.message; status(failure, true); throw error;
     }).finally(() => { saving = null; });
-    await saving;
+    try { await saving; }
+    catch (error) {
+      if (queueParameterUpdate(identity, error.parameters) && retry && !modal && !activeCellEdit) return flush(false, false);
+      throw error;
+    }
     if (dirty !== savedGeneration) return flush(false);
     applyPendingCatalog();
   }
@@ -1829,7 +2105,7 @@
       next.revision = Number(value && value.revision) || 0;
     }
     const sameContent = identity === libraryId && (parameterUndoStack.length || parameterRedoStack.length)
-      && ['directories', 'tables', 'presets'].every((key) => JSON.stringify(catalog[key]) === JSON.stringify(next[key]));
+      && ['directories', 'tables', 'presets'].every((key) => sameParameterValue(catalog[key], next[key]));
     if (sameContent) catalog.revision = next.revision;
     else { catalog = next; parameterUndoStack = []; parameterRedoStack = []; }
     libraryId = identity || '';
@@ -2000,7 +2276,7 @@
     const workspace = $('parameter-workspace'); if (!workspace) return;
     referenceScan++; referenceRefresh = null;
     commitParameterCell();
-    if (matrixDispose) { matrixDispose(); matrixDispose = null; }
+    if (matrixDispose) { matrixDispose(); matrixDispose = null; activeMatrixView = null; }
     if (standaloneTableId) selectedTable = (matrix.owner(catalog.tables, standaloneTableId) || {}).id || standaloneTableId;
     const table = catalog.tables.find((item) => item.id === selectedTable);
     if (standaloneTableId) document.title = (effectiveTable(standaloneTableId) || table || { name: '参数表' }).name + ' - VisualWaveDrom';
@@ -2060,7 +2336,7 @@
       open.insertAdjacentHTML('afterbegin', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="lucide" aria-hidden="true">' + paths.external + '</svg>');
       toolbar.append(open);
     }
-    if (table) {
+    if (table || !standaloneTableId) {
       const undo = button('撤销', () => applyParameterHistory(false), 'undo'); undo.id = 'parameter-single-undo';
       const redo = button('重做', () => applyParameterHistory(true), 'redo'); redo.id = 'parameter-single-redo';
       toolbar.append(undo, redo);
@@ -2113,6 +2389,11 @@
     head.append(tr); grid.append(head);
     const body = element('tbody');
     const rowViews = [];
+    const rowWindow = table.rows.length > 256 ? global.VWDParameterMatrixView.rowWindow(body,
+      mountRow, (view) => {
+        view.jump = view.rowHandle = view.rowError = view.rowNumber = view.nameInput = null;
+        view.inputs = view.valueError = view.renderValue = null;
+      }) : null;
     const rowDropViews = new WeakMap();
     let appendRow = emptyParameterRow();
     const dragLibraryId = libraryId;
@@ -2218,7 +2499,7 @@
         const target = findRowDrop(event);
         clearRowDrag();
         if (target && moveParameterRow(table, view.source || table, view.row, target.view.row, target.after) && view.source) {
-          refreshCommittedCell(); applyFilters(); matrixView.focusReferenceRow(view);
+          refreshCommittedCell(); matrixView.focusReferenceRow(view);
         }
       });
       handle.addEventListener('pointercancel', rowPointerReleased);
@@ -2227,19 +2508,24 @@
     function refreshValues() {
       const context = { stack: [], values: new Map() };
       const names = parameterNameCounts(table.rows);
-      rowViews.forEach((view) => view.updateValue(context, names));
+      rowViews.forEach((view) => {
+        view.valueResult = resolveParameterRow(table, view.row, valueSource, context);
+        view.nameError = parameterRowNameError(view.row, names);
+        if (view.renderValue) view.renderValue();
+      });
       if (matrixView) matrixView.refresh();
     }
     function refreshCommittedCell() {
       const rowsChanged = syncAppendRow();
       refreshValues();
-      if (rowsChanged) applyFilters();
+      if (rowsChanged || rowFilters.name || rowFilters.val) applyFilters();
       if (referenceRefresh) referenceRefresh();
       const treeRow = Array.from($('parameter-tree').querySelectorAll('[data-table-id]')).find((item) => item.dataset.tableId === table.id);
       if (treeRow) treeRow.querySelector('.parameter-count').textContent = table.rows.filter((item) => item.name).length;
     }
     function updateRowSelection() {
       rowViews.forEach(({ row, line, rowHandle }) => {
+        if (!rowHandle) return;
         const selected = selectedRows.has(row);
         if (rowHandle.getAttribute('aria-pressed') === String(selected)) return;
         line.classList.toggle('selected', selected);
@@ -2261,6 +2547,7 @@
     function updateRowPosition(view, index) {
       const draft = view.row === appendRow;
       view.index = index;
+      if (!view.rowHandle) return;
       view.line.classList.toggle('parameter-append-row', draft);
       view.rowHandle.disabled = draft;
       view.rowHandle.setAttribute('aria-label', draft ? '空白录入行' : '选中第 ' + (index + 1) + ' 行');
@@ -2274,12 +2561,20 @@
     }
     function appendRowView(row, index) {
       const line = element('tr');
-      const view = { row, line, resize: [], inputs: {} }; rowViews.push(view);
+      const view = { row, line, table, index }; rowViews.push(view);
       line.addEventListener('click', () => selectRow(row));
       line.addEventListener('focusin', (event) => {
         if (!event.target.closest('.parameter-row-select')) selectRow(row);
       });
-      line.setAttribute('aria-selected', 'false');
+      if (rowWindow) rowWindow.add(view, row === selectedRow || row === appendRow);
+      else { mountRow(view); body.append(line); }
+    }
+    function mountRow(view) {
+      const { row, line, index } = view;
+      view.inputs = {};
+      const selected = selectedRows.has(row);
+      line.setAttribute('aria-selected', String(selected));
+      line.classList.toggle('selected', selected);
       parameterFields.forEach((field) => {
         const td = element('td'); const fieldBox = element('div', 'parameter-cell');
         const input = element(field === 'name' ? 'input' : 'textarea');
@@ -2303,15 +2598,12 @@
         input.dataset.parameterRowId = row.id;
         input.spellcheck = false; if (field !== 'name') input.rows = 1;
         const resize = () => { if (field !== 'name' && !line.hidden) global.VWDParameterMatrixView.resizeTextareas([input]); };
-        view.resize.push(resize);
         if (field === 'val') {
           fieldBox.classList.add('parameter-value-cell');
           const error = element('span', 'parameter-value-error'); error.hidden = true;
           view.valueError = error;
-          view.updateValue = (context, names) => {
-            const result = resolveParameterRow(table, row, valueSource, context);
-            view.valueResult = result;
-            const nameError = parameterRowNameError(row, names);
+          view.renderValue = () => {
+            const { valueResult: result, nameError } = view;
             const rowError = [nameError, result.error].filter(Boolean).join('\n');
             view.rowError.hidden = !rowError;
             view.rowHandle.title = row === appendRow ? '空白录入行'
@@ -2329,7 +2621,6 @@
             input.title = result.formula ? '公式：' + result.rawVal : '';
             input.placeholder = '';
             error.hidden = !result.error; error.textContent = result.error;
-            if (input.isConnected && valueChanged) resize();
           };
           input.addEventListener('focus', () => {
             const raw = String(row.val ?? '');
@@ -2348,8 +2639,9 @@
         });
         input.addEventListener('blur', () => {
           const committed = activeCellEdit && activeCellEdit.input === input && commitParameterCell();
-          if (!committed) refreshValues();
-          void flush(false).catch(() => {});
+          // Rebuilding the grid after a remote change also blurs the focused control.
+          if (committed) void flush(false).catch(() => {});
+          else if (input.isConnected) refreshValues();
         });
         input.addEventListener('keydown', (event) => {
           if (event.isComposing || field === 'description') return;
@@ -2364,10 +2656,10 @@
           (raw) => formulaReferenceTokens(raw, table.id, row)));
         else fieldBox.append(input);
         td.append(fieldBox); line.append(td);
-        requestAnimationFrame(resize);
       });
       updateRowPosition(view, index);
-      body.append(line);
+      view.rowHandle.setAttribute('aria-pressed', String(selected));
+      if (view.valueResult) view.renderValue();
     }
     const emptyRow = element('tr'), emptyCell = element('td', 'parameter-empty'); emptyCell.colSpan = 3;
     emptyCell.id = 'parameter-filter-message';
@@ -2380,7 +2672,7 @@
       const nextRows = rows.concat(appendRow), wanted = new Set(nextRows);
       const previous = new Map(rowViews.map((view) => [view.row, view]));
       rowViews.forEach((view) => {
-        if (!wanted.has(view.row)) { rowDropViews.delete(view.line); view.line.remove(); }
+        if (!wanted.has(view.row)) { rowWindow?.remove(view); rowDropViews.delete(view.line); view.line.remove(); }
       });
       rowViews.length = 0;
       nextRows.forEach((row, index) => {
@@ -2410,11 +2702,12 @@
             matchesValue = !filterError && !(result && (result.error || result.symbolic))
               && numericPattern.test(displayedValue) && Number.isFinite(value);
             if (matchesValue) {
+              const order = value === limit ? compareDecimalTie(displayedValue, comparison[2]) : value - limit;
               switch (comparison[1]) {
-                case '>': matchesValue = value > limit; break;
-                case '<': matchesValue = value < limit; break;
-                case '>=': matchesValue = value >= limit; break;
-                case '<=': matchesValue = value <= limit; break;
+                case '>': matchesValue = order > 0; break;
+                case '<': matchesValue = order < 0; break;
+                case '>=': matchesValue = order >= 0; break;
+                case '<=': matchesValue = order <= 0; break;
               }
             }
           } else {
@@ -2434,9 +2727,10 @@
           count++;
           if (selectedRows.has(view.row)) visibleSelection.push(view.row);
         }
-        if (visible && wasHidden) requestAnimationFrame(() => view.resize.forEach((resize) => resize()));
+        if (visible && wasHidden) matrixView.queueResize();
       });
       emptyRow.hidden = count > 0;
+      matrixView.filterWindows();
       emptyCell.textContent = filterError || (name || val ? '没有匹配的变量' : '暂无变量');
       emptyCell.classList.toggle('parameter-value-error', !!filterError);
       filterCount.textContent = count + ' / ' + table.rows.length;
@@ -2486,13 +2780,13 @@
           if (draft) patches.push(...referenceRowPatches(table, path, [row]));
           else if (field === 'name' && !input.value.trim()) patches.push(...referenceRowPatches(table, path, [], [row]));
           patchMatrix(table, patches);
-          renderTree(); refreshCommittedCell(); applyFilters();
+          renderTree(); refreshCommittedCell();
         } };
         notifyParameterHistory();
       },
       history: applyParameterHistory,
       tables: effectiveTables, resolve: (column, row, context) => resolveParameterRow(column, row, { parameterTables: [column.id] }, context),
-      refresh: () => { refreshCommittedCell(); applyFilters(); }, filter: applyFilters,
+      refresh: refreshCommittedCell, filter: applyFilters,
       references: (event) => openTableReferences(table, event.currentTarget),
       orderReferences: (event) => openTableReferences(table, event.currentTarget, true),
       rawTables: () => catalog.tables,
@@ -2509,6 +2803,8 @@
       sourceTable: (key) => catalog.tables.find((item) => item.id === key),
       export: exportParameterTableToml, compare: openComparison
     });
+    if (rowWindow) matrixView.addWindow(rowWindow);
+    activeMatrixView = matrixView;
     matrixDispose = () => { clearRowDrag(); matrixView.dispose(); };
     syncAppendRow(); refreshValues(); applyFilters();
     grid.append(body); scroller.prepend(grid); workspace.append(scroller);
@@ -2520,9 +2816,20 @@
   }
   async function switchPage(page) {
     if (standaloneTableId) return;
+    pendingParameterView = null;
     if (page === activePage) return;
     if (page === 'parameters') {
-      try { await refresh(); } catch (error) { if (bridge) bridge.status(error.message); if (!catalogLoadError) return; }
+      const request = { page };
+      pendingParameterView = request;
+      try {
+        await refresh();
+      } catch (error) {
+        if (pendingParameterView !== request) return;
+        if (bridge) bridge.status(error.message);
+        if (!catalogLoadError) { pendingParameterView = null; return; }
+      }
+      if (pendingParameterView !== request) return;
+      pendingParameterView = null;
     }
     activePage = page;
     $('parameter-workspace').hidden = page !== 'parameters';
@@ -2577,6 +2884,7 @@
     if (modal) return;
     const identity = libraryId, drafts = new Map(), editedRows = new Map();
     const fields = ['name', 'val', 'description'], draftUndo = [], draftRedo = [];
+    const previewReferences = new WeakSet();
     let editor = null, busy = false;
     function draftTable(id) {
       if (!drafts.has(id)) {
@@ -2618,11 +2926,13 @@
       if (discard !== true && hasChanges()) { message.textContent = '本次修改尚未保存，请选择“保存修改”或“不保存”。'; return; }
       global.removeEventListener('keydown', onKey, true);
       global.removeEventListener('beforeunload', onUnload);
-      overlay.remove(); modal = null;
+      closeParameterModal(overlay);
       const target = anchor && anchor.isConnected ? anchor : document.querySelector('.parameter-compare-open');
       if (target) target.focus({ preventScroll: true });
     }
     const closeButton = button('关闭比较', () => close(), 'close'); header.append(heading, closeButton); dialog.append(header);
+    const content = element('div', 'parameter-compare-body');
+    dialog.append(content);
     const controls = element('div', 'parameter-compare-controls');
     function tableSelect(caption) {
       const label = element('label', 'parameter-compare-select'), select = element('select');
@@ -2635,19 +2945,33 @@
     const swap = button('交换左右参数表', () => {
       const previous = left.select.value; left.select.value = right.select.value; right.select.value = previous; rebuild();
     }, 'swap');
-    controls.append(left.label, swap, right.label); dialog.append(controls);
+    controls.append(left.label, swap, right.label); content.append(controls);
     const filters = element('div', 'parameter-compare-filters');
     const search = element('input'); search.type = 'search'; search.placeholder = '筛选变量名'; search.setAttribute('aria-label', '比较中筛选变量名');
     const onlyDifferent = element('input'); onlyDifferent.type = 'checkbox'; onlyDifferent.checked = true;
     const onlyLabel = element('label', 'parameter-compare-toggle'); onlyLabel.append(onlyDifferent, element('span', '', '只看差异'));
-    filters.append(search, onlyLabel); dialog.append(filters);
-    const summary = element('div', 'parameter-compare-summary'); summary.setAttribute('role', 'status'); dialog.append(summary);
+    filters.append(search, onlyLabel); content.append(filters);
+    const summary = element('div', 'parameter-compare-summary'); summary.setAttribute('role', 'status'); content.append(summary);
     const scroll = element('div', 'parameter-compare-scroll'); scroll.tabIndex = 0; scroll.setAttribute('aria-label', '参数表比较结果');
     const grid = element('table', 'parameter-compare-grid'), head = element('thead'), headers = element('tr');
     const leftHeading = element('th'), rightHeading = element('th');
     headers.append(element('th', '', '变量名 / 比较结果'), leftHeading, rightHeading);
     Array.from(headers.children).forEach((th) => { th.scope = 'col'; }); head.append(headers);
-    const body = element('tbody'); grid.append(head, body); scroll.append(grid); dialog.append(scroll);
+    const body = element('tbody'); grid.append(head, body); scroll.append(grid); content.append(scroll);
+    scroll.addEventListener('focusin', (event) => {
+      const field = event.target;
+      if (!field.matches('[data-compare-field]')) return;
+      // On short screens the filters and grid share one scroll area. Keep
+      // the first line of the focused field below the sticky column titles.
+      const viewport = getComputedStyle(scroll).overflowY === 'visible' ? content : scroll;
+      const area = viewport.getBoundingClientRect();
+      const bounds = field.getBoundingClientRect();
+      const top = area.top + head.offsetHeight + 4;
+      const bottom = area.bottom - 4;
+      if (bounds.top < top || bounds.bottom > bottom) {
+        viewport.scrollTop += bounds.top - top - Math.max(0, (bottom - top - bounds.height) / 2);
+      }
+    });
     const footer = element('div', 'modal-footer parameter-compare-footer');
     const pageInfo = element('span');
     const previous = button('上一页', () => { page--; render(); }, 'left');
@@ -2657,15 +2981,16 @@
     const save = button('保存修改', () => { void saveChanges(); });
     const refreshCompare = button('更新比较', () => {
       applyEditor();
-      [left.select.value, right.select.value].forEach((id) => {
-        const state = drafts.get(id);
-        if (state) {
-          state.compared = { table: clone(state.draft), rows: state.draft.rows.slice() };
-          state.missingRows.clear();
-        }
-      });
-      message.textContent = editedRows.size ? '比较结果已更新，修改尚未保存。' : '比较结果已更新。';
-      rebuild(true);
+      try {
+        if (identity !== libraryId) throw new Error('波形库已切换，请重新打开比较。');
+        if (pendingCatalog && saving) throw new Error('参数表正在同步，请稍后重试。');
+        if (pendingCatalog) rebasePendingCatalog();
+        refreshComparisonDrafts();
+        message.textContent = editedRows.size ? '比较结果已更新，修改尚未保存。' : '比较结果已更新。';
+        rebuild(true);
+      } catch (error) {
+        message.textContent = '更新比较失败：' + error.message;
+      }
     });
     const discard = button('不保存', () => close(true));
     const message = element('div', 'parameter-compare-message'); message.setAttribute('role', 'status');
@@ -2775,16 +3100,98 @@
       const focused = forms.find((form) => form.side === side && form.item.row === selectedItem.row) || forms[0];
       focused.inputs.val.focus({ preventScroll: true });
     }
+    function refreshComparisonDrafts() {
+      const selected = new Set([left.select.value, right.select.value]);
+      const live = new Map(effectiveTables().map((table) => [table.id, table]));
+      const updates = [];
+      for (const [key, state] of drafts) {
+        const current = live.get(key);
+        if (!current) throw new Error('参数表“' + state.base.name + '”已被删除，请重新打开比较。');
+        if (sameParameterValue(state.base, current)) continue;
+        if (!matchingRowStructure(state.base.rows, current.rows)) {
+          if (editedRows.size) throw new Error('参数表“' + current.name + '”的行或引用已变化，请保留所需内容后重新打开比较。');
+          drafts.delete(key);
+          draftUndo.length = draftRedo.length = 0;
+          continue;
+        }
+        current.rows.forEach((row, index) => {
+          const base = state.base.rows[index], local = state.draft.rows[index];
+          if (sameParameterValue(base, row)) return;
+          const merged = mergeParameterFields(base, local, row, current.name);
+          updates.push({ base, local, row, merged });
+        });
+      }
+      // Check every conflict before changing any draft. Undo must never
+      // restore a peer's old value when a different field was edited here.
+      const historyByRow = new Map();
+      if (updates.length) {
+        for (const group of [...draftUndo, ...draftRedo]) {
+          for (const { item, before, after } of group) {
+            if (!historyByRow.has(item.row)) historyByRow.set(item.row, []);
+            historyByRow.get(item.row).push(before, after);
+          }
+        }
+      }
+      for (const { base, local, row, merged } of updates) {
+        for (const field of fields) {
+          if (base[field] === row[field]) continue;
+          for (const snapshot of historyByRow.get(local) || []) {
+            if (matrix.own(row, field)) snapshot[field] = row[field];
+            else delete snapshot[field];
+          }
+          if (matrix.own(row, field)) {
+            base[field] = row[field]; local[field] = merged[field];
+          } else {
+            delete base[field]; delete local[field];
+          }
+        }
+        if (editedRows.has(local)) trackRow(editedRows.get(local));
+      }
+      for (const key of selected) draftTable(key);
+      // Resolve the entire reference chain using local rows and explicit
+      // overrides only. Flattened inherited copies must not shadow the draft.
+      const bindings = new Map();
+      const tables = catalog.tables.map((table) => {
+        const state = drafts.get(table.id);
+        if (!state) return table;
+        const rows = [];
+        for (const row of state.draft.rows) {
+          if (!row.referenceSource) rows.push(row);
+          else if (editedRows.has(row)) {
+            const override = { id: id(), name: row.name, val: row.val, description: row.description };
+            rows.push(override); bindings.set(override, row);
+          }
+        }
+        return { ...table, rows };
+      });
+      for (const table of matrix.all(tables)) {
+        if (!selected.has(table.id)) continue;
+        const state = drafts.get(table.id);
+        const inherited = new Map(state.draft.rows.filter(row => row.referenceSource).map(row => [row.name, row]));
+        const rows = table.rows.map(row => {
+          if (!row.referenceSource) return bindings.get(row) || row;
+          const previous = inherited.get(row.name);
+          if (sameParameterValue(previous, row)) return previous;
+          // This value only exists through the unsaved source draft. Editing
+          // it creates a local override, never an edit to the source table.
+          const preview = { id: id(), name: row.name, val: row.val, description: row.description };
+          previewReferences.add(preview);
+          return preview;
+        });
+        state.compared = { table: clone(table), rows };
+        state.missingRows.clear();
+      }
+    }
     function acceptSavedDrafts() {
       const liveTables = new Map(effectiveTables().map((table) => [table.id, table]));
       drafts.forEach((state, key) => {
         const live = liveTables.get(key);
         if (!live) { drafts.delete(key); return; }
-        const draft = clone(live), byId = new Map(draft.rows.map((row) => [row.id, row]));
+        const draft = clone(live), byId = new Map(draft.rows.filter((row) => !row.referenceSource).map((row) => [row.id, row]));
         const byName = new Map(draft.rows.map((row) => [row.name, row]));
         // Keep the last comparison results until the user explicitly refreshes them.
         const remap = (row) => {
-          const match = editedRows.has(row) && row.referenceSource ? byName.get(row.name) : byId.get(row.id);
+          const match = row.referenceSource ? byName.get(row.name) : byId.get(row.id);
           return match || byName.get(row.name) || { ...emptyParameterRow(), name: row.name };
         };
         state.compared.rows = state.compared.rows.map(remap);
@@ -2806,18 +3213,30 @@
       try {
         if (saving) { try { await saving; } catch (_) { /* Validate the repaired draft below before retrying. */ } }
         if (identity !== libraryId) throw new Error('波形库已切换，请重新打开比较。');
+        if (pendingCatalog) rebasePendingCatalog();
         const current = catalog, at = dirty, candidate = clone(current), changes = [], additions = [];
+        const checked = new Map();
+        function comparisonEdit(item) {
+          const key = item.table.id, base = drafts.get(key).base;
+          if (!checked.has(key)) {
+            const live = effectiveTable(key);
+            if (!live || !matchingRowStructure(base.rows, live.rows)) {
+              throw new Error('参数表“' + item.table.name + '”的行或引用已变化，请保留所需内容后重新打开比较。');
+            }
+            checked.set(key, live);
+          }
+          const index = item.table.rows.indexOf(item.row), before = checked.get(key).rows[index];
+          const after = before ? mergeParameterFields(base.rows[index], item.row, before, item.table.name) : clone(item.row);
+          return { index, before, after };
+        }
         if ([...editedRows.values()].some((item) => {
           const owner = matrix.owner(current.tables, item.table.id);
           return item.table.referenceOwnerId || owner && owner.references && owner.references.length;
         })) {
           const grouped = new Map();
           editedRows.forEach((item) => {
-            const live = effectiveTable(item.table.id), baseline = drafts.get(item.table.id).base;
-            if (!live || JSON.stringify(live.rows) !== JSON.stringify(baseline.rows)) throw new Error('参数表“' + item.table.name + '”已变化，请重新打开比较');
             if (!grouped.has(item.table.id)) grouped.set(item.table.id, []);
-            const index = item.table.rows.indexOf(item.row);
-            grouped.get(item.table.id).push({ before: baseline.rows[index], after: item.row });
+            grouped.get(item.table.id).push(comparisonEdit(item));
           });
           grouped.forEach((edits, key) => matrix.editEffective(candidate.tables, key, edits, id));
           validate(candidate);
@@ -2829,42 +3248,35 @@
           candidate.tables.forEach((next) => {
             const original = current.tables.find((item) => item.id === next.id);
             if (JSON.stringify(original) === JSON.stringify(next)) return;
+            const existingRows = new Map(original.rows.map((row) => [row.id, row]));
             const rows = next.rows.map((row) => {
-              const existing = original.rows.find((item) => item.id === row.id);
+              const existing = existingRows.get(row.id);
               if (!existing) return row;
               ['name', 'val', 'description'].forEach((field) => {
-                if (existing[field] !== row[field] || matrix.own(existing, field) !== matrix.own(row, field)) patches.push({ target: existing, field, value: row[field], present: matrix.own(row, field) });
+                if (existing[field] !== row[field] || matrix.own(existing, field) !== matrix.own(row, field)) patches.push({ sourceTableId: original.id, target: existing, field, value: row[field], present: matrix.own(row, field) });
               });
               return existing;
             });
-            if (rows.length !== original.rows.length) patches.push({ target: original, field: 'rows', value: rows });
+            if (rows.length !== original.rows.length) patches.push({ sourceTableId: original.id, target: original, field: 'rows', value: rows });
           });
           const operations = patches.map((patch) => ({ ...patch, before: patch.target[patch.field], beforePresent: matrix.own(patch.target, patch.field), present: patch.present !== false }));
           if (operations.length) recordParameterHistory({ kind: 'matrix-patch', tableId: matrix.owner(current.tables, grouped.keys().next().value).id, changes: operations });
           operations.forEach((patch) => { if (patch.present) patch.target[patch.field] = patch.value; else delete patch.target[patch.field]; });
-          catalog.revision = saved.revision; dirty++; savedGeneration = dirty; failure = '';
+          acceptParameterSave(saved, ++dirty);
           invalidate(); renderTree(); renderTable(); notifyParameterHistory();
-          if (channel) channel.postMessage({ libraryId, catalog: saved });
           status('比较修改已保存到工作库'); acceptSavedDrafts(); return;
         }
-        const checked = new Set();
         editedRows.forEach((item) => {
           const table = current.tables.find((entry) => entry.id === item.table.id);
-          if (!checked.has(item.table.id)) {
-            if (!table || JSON.stringify(table.rows) !== JSON.stringify(drafts.get(item.table.id).base.rows)) {
-              throw new Error('参数表“' + item.table.name + '”已被其他窗口修改或删除。请保留所需内容后重新打开比较，避免覆盖。');
-            }
-            checked.add(item.table.id);
-          }
-          const index = item.table.rows.indexOf(item.row);
-          if (index >= drafts.get(table.id).base.rows.length) {
-            additions.push({ tableId: table.id, row: clone(item.row), index }); return;
+          const { index, before, after } = comparisonEdit(item);
+          if (!before) {
+            additions.push({ tableId: table.id, row: after, index }); return;
           }
           const target = candidate.tables.find((entry) => entry.id === table.id).rows[index], row = table.rows[index];
           fields.forEach((field) => {
-            if (row[field] === item.row[field]) return;
-            changes.push({ tableId: table.id, row, field, before: row[field], beforePresent: Object.prototype.hasOwnProperty.call(row, field), after: item.row[field] });
-            target[field] = item.row[field];
+            if (row[field] === after[field]) return;
+            changes.push({ tableId: table.id, row, field, before: row[field], beforePresent: Object.prototype.hasOwnProperty.call(row, field), after: after[field] });
+            target[field] = after[field];
           });
         });
         additions.sort((a, b) => a.index - b.index);
@@ -2882,15 +3294,15 @@
             table.rows.splice(Math.min(item.index, table.rows.length), 0, item.row);
           });
           changes.forEach((change) => { change.row[change.field] = change.after; });
-          recordParameterHistory({ kind: 'cell-batch', changes, additions });
-          catalog.revision = saved.revision; dirty++; savedGeneration = dirty; failure = '';
+          if (changes.length || additions.length) recordParameterHistory({ kind: 'cell-batch', changes, additions });
+          acceptParameterSave(saved, ++dirty);
           invalidate(); renderTree(); renderTable(); notifyParameterHistory();
-          if (channel) channel.postMessage({ libraryId, catalog: saved });
           status('比较修改已保存到工作库');
         })().finally(() => { saving = null; });
         await saving;
         acceptSavedDrafts();
       } catch (error) {
+        queueParameterUpdate(identity, error.parameters);
         message.textContent = '保存失败：' + error.message;
       } finally {
         busy = false; comparisonCommit = false; updateActions();
@@ -2902,7 +3314,7 @@
       const td = element('td');
       items.forEach((item) => {
         const content = element('div', 'parameter-compare-entry');
-        const missing = !item.table.rows.includes(item.row);
+        const missing = !previewReferences.has(item.row) && !item.table.rows.includes(item.row);
         const edit = button((missing ? '添加 ' : '编辑 ') + item.table.name + ' 的 ' + (item.row.name || '参数'), () => openEditor(entry, tr, side, item), missing ? 'plus' : 'edit');
         edit.classList.add('parameter-compare-edit'); content.append(edit);
         if (missing) { content.append(element('span', 'parameter-compare-missing', '无此变量')); td.append(content); return; }
@@ -2957,7 +3369,8 @@
     function rebuild(preserveScroll) {
       applyEditor();
       const l = draftTable(left.select.value), r = draftTable(right.select.value);
-      leftHeading.textContent = l ? l.name : '左侧参数表'; rightHeading.textContent = r ? r.name : '右侧参数表';
+      leftHeading.textContent = leftHeading.title = l ? l.name : '左侧参数表';
+      rightHeading.textContent = rightHeading.title = r ? r.name : '右侧参数表';
       problem = !l || !r ? (effectiveTables().length < 2 ? '当前波形库不足两张参数表' : '请选择两张参数表') : l.id === r.id ? '请选择两张不同的参数表' : '';
       records = [];
       if (!problem) {
@@ -3017,11 +3430,27 @@
     global.addEventListener('keydown', onKey, true); rebuild(); right.select.focus();
   }
   async function openLinks(documentName, anchor) {
-    if (modal) return;
-    try { await refresh(); } catch (error) { bridge.status(error.message); return; }
+    if (modal || pendingParameterView?.documentName === documentName) return;
+    // A later directory switch or a different card supersedes this async load.
+    const request = { documentName };
+    pendingParameterView = request;
+    const identity = bridge.identity();
+    const current = () => pendingParameterView === request && !modal && activePage === 'wave' && bridge.identity() === identity;
     let source;
-    try { source = await bridge.source(documentName); } catch (error) { bridge.status(error.message); return; }
+    try {
+      await refresh();
+      if (!current()) return;
+      source = await bridge.source(documentName);
+      if (!current()) return;
+    } catch (error) {
+      if (current()) bridge.status(error.message);
+      return;
+    } finally {
+      if (pendingParameterView === request) pendingParameterView = null;
+    }
     let order = linked(source).slice(), presetId = typeof source.parameterPreset === 'string' ? source.parameterPreset : '', dragging = '';
+    const initialOrder = order.slice(), initialPreset = presetId;
+    const knownTables = new Set(catalog.tables.map(table => table.id));
     // Older documents saved only the table order, so recover only an unambiguous preset.
     if (!Object.prototype.hasOwnProperty.call(source, 'parameterPreset')) {
       const matches = catalog.presets.filter((item) => Array.isArray(item.tableIds)
@@ -3033,32 +3462,109 @@
     const dialog = element('div', 'modal-dialog parameter-link-dialog'); dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'parameter-link-title');
     modal = overlay;
     const header = element('div', 'modal-header'); const heading = element('h2', '', '链接参数表'); heading.id = 'parameter-link-title';
-    function close() { overlay.remove(); modal = null; if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true }); }
+    let busy = false;
+    function close() {
+      if (busy || modal !== overlay) return;
+      closeParameterModal(overlay);
+      if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+    }
     header.append(heading, button('关闭', close, 'close')); dialog.append(header);
     const body = element('div', 'modal-body parameter-link-body');
     const presetBar = element('div', 'parameter-preset-bar'); const presets = element('select'); presets.setAttribute('aria-label', '加载预设');
     function presetOptions() { presets.replaceChildren(new Option('自定义参数表组合', '')); catalog.presets.forEach((item) => presets.add(new Option(item.name, item.id))); presets.value = presetId; }
     presetOptions(); presets.addEventListener('change', () => { presetId = presets.value; const item = catalog.presets.find((entry) => entry.id === presetId); if (item) order = (item.tableIds || []).slice(); renderLists(); });
-    presetBar.append(element('label', '', '加载预设'), presets);
+    const presetSelect = element('span', 'parameter-preset-select');
+    presetSelect.append(presets);
+    presetBar.append(element('label', '', '加载预设'), presetSelect);
     const message = element('p', 'parameter-status'); message.setAttribute('role', 'status');
-    async function presetAction(action) { try { action(); await flush(); presetOptions(); message.textContent = '预设已保存'; } catch (error) { message.textContent = error.message; } }
-    presetBar.append(button('添加预设', () => presetAction(() => {
-      const name = namePrompt('预设名称'); if (!name) return;
-      const item = { id: id(), name, tableIds: order.slice() }; catalog.presets.push(item); presetId = item.id; changed(false);
-    }), 'plus'));
-    presetBar.append(button('修改预设名称', () => presetAction(() => {
-      const item = catalog.presets.find((entry) => entry.id === presetId); if (!item) throw new Error('请先选择一个预设');
-      const name = namePrompt('预设名称', item.name); if (!name) return; item.name = name; changed(false);
-    }), 'edit'));
-    presetBar.append(button('保存当前顺序到预设', () => presetAction(() => {
-      const item = catalog.presets.find((entry) => entry.id === presetId); if (!item) throw new Error('请先选择一个预设');
-      item.tableIds = order.slice(); changed(false);
-    })));
-    presetBar.append(button('删除预设', () => presetAction(() => {
-      const item = catalog.presets.find((entry) => entry.id === presetId); if (!item) throw new Error('请先选择一个预设');
-      if (!global.confirm('删除预设“' + item.name + '”？不会取消波形已加载的参数表。')) return;
-      catalog.presets = catalog.presets.filter((entry) => entry !== item); presetId = ''; changed(false);
-    }), 'trash'));
+    function checkCatalog(action, selected) {
+      if (modal !== overlay || identity !== libraryId || bridge.identity() !== identity) throw new Error('波形库已切换，请重新打开链接参数表');
+      const latest = pendingCatalog?.catalog || catalog;
+      if (selected && action !== 'add') {
+        const live = (latest.presets || []).find(item => item.id === selected.id);
+        if (!live) throw new Error('此预设已在其他窗口删除，请取消后重新打开');
+        if (action === 'apply' ? !sameParameterValue(selected.tableIds, live.tableIds) : !sameParameterValue(selected, live)) {
+          throw new Error('此预设已在其他窗口修改，请取消后重新打开');
+        }
+      }
+      if (action === 'rename' || action === 'delete') return;
+      const tables = new Set((latest.tables || []).map(table => table.id));
+      const removed = order.find(key => knownTables.has(key) && !tables.has(key));
+      if (removed) throw new Error('参数表“' + (effectiveTable(removed)?.name || removed) + '”已删除，请移除该项或重新打开');
+    }
+    async function savePreset(action, name) {
+      if (pendingCatalog) rebasePendingCatalog();
+      const current = catalog, at = dirty, candidate = clone(current);
+      const item = candidate.presets.find(entry => entry.id === presetId);
+      let nextId = presetId;
+      if (action === 'add') {
+        nextId = id();
+        candidate.presets.push({ id: nextId, name, tableIds: order.slice() });
+      } else if (action === 'delete') {
+        candidate.presets = candidate.presets.filter(entry => entry !== item);
+        nextId = '';
+      } else if (action === 'rename') item.name = name;
+      else item.tableIds = order.slice();
+      validate(candidate);
+      // Keep failed writes out of the live catalog and the autosave queue.
+      saving = (async () => {
+        const saved = await bridge.save(candidate, current.revision);
+        if (identity !== libraryId || current !== catalog || at !== dirty) throw new Error('保存期间参数目录已变更，请重新打开');
+        catalog.presets = candidate.presets;
+        presetId = nextId;
+        parameterRedoStack = [];
+        acceptParameterSave(saved, ++dirty);
+        invalidate(); notifyParameterHistory();
+      })().finally(() => { saving = null; });
+      await saving;
+      catalog.tables.forEach(table => knownTables.add(table.id));
+      presetOptions(); renderLists();
+      message.textContent = '预设已保存';
+    }
+    async function linkAction(action) {
+      if (busy) return;
+      message.textContent = '';
+      const selected = catalog.presets.find(entry => entry.id === presetId);
+      if (!selected && action !== 'add' && action !== 'apply') { message.textContent = '请先选择一个预设'; return; }
+      let name;
+      if (action === 'add' || action === 'rename') {
+        name = namePrompt('预设名称', action === 'rename' ? selected.name : '');
+        if (!name) return;
+      }
+      if (action === 'delete' && !global.confirm('删除预设“' + selected.name + '”？不会取消波形已加载的参数表。')) return;
+      const focus = document.activeElement;
+      busy = body.inert = apply.disabled = true;
+      try {
+        await flush();
+        if (action !== 'apply') {
+          queueParameterUpdate(identity, await bridge.load());
+          checkCatalog(action, selected);
+          return await savePreset(action, name);
+        }
+        await bridge.bind(documentName, order, presetId, (parsed, parameters) => {
+          queueParameterUpdate(identity, parameters);
+          checkCatalog(action, selected);
+          const currentId = typeof parsed.parameterPreset === 'string' ? parsed.parameterPreset : '';
+          const matches = (ids, key) => currentId === key && sameParameterValue(linked(parsed), ids);
+          if (!matches(initialOrder, initialPreset) && !matches(order, presetId)) {
+            throw new Error('此图的参数表链接已在其他窗口修改，未覆盖，请取消后重新打开');
+          }
+        });
+      } catch (error) {
+        message.textContent = queueParameterUpdate(identity, error.parameters)
+          ? '参数目录已在其他窗口修改，请取消后重新打开' : error.message;
+        message.scrollIntoView({ block: 'nearest' });
+        return;
+      } finally {
+        busy = body.inert = apply.disabled = false;
+        if (dialog.contains(focus)) focus.focus({ preventScroll: true });
+      }
+      close();
+    }
+    presetBar.append(button('添加预设', () => linkAction('add'), 'plus'));
+    presetBar.append(button('修改预设名称', () => linkAction('rename'), 'edit'));
+    presetBar.append(button('保存当前顺序到预设', () => linkAction('order')));
+    presetBar.append(button('删除预设', () => linkAction('delete'), 'trash'));
     body.append(presetBar);
     const columns = element('div', 'parameter-link-columns'); const available = element('section'); const selected = element('section');
     available.append(element('h3', '', '参数表')); selected.append(element('h3', '', '加载顺序 · 上方优先'));
@@ -3117,17 +3623,14 @@
       }
     }
     search.addEventListener('input', renderLists); renderLists(); dialog.append(body);
-    const footer = element('div', 'modal-footer'); const apply = button('应用', async () => {
-      apply.disabled = true;
-      try { await flush(); await bridge.bind(documentName, order, presetId); close(); }
-      catch (error) { message.textContent = error.message; }
-      finally { apply.disabled = false; }
-    }); apply.classList.add('modal-btn-primary'); footer.append(button('取消', close), apply); dialog.append(footer); overlay.append(dialog); document.body.append(overlay);
+    const footer = element('div', 'modal-footer'); const apply = button('应用', () => linkAction('apply'));
+    apply.classList.add('modal-btn-primary'); footer.append(button('取消', close), apply); dialog.append(footer); overlay.append(dialog); document.body.append(overlay);
     let startedOutside = false;
     overlay.addEventListener('pointerdown', (event) => { startedOutside = event.target === overlay; });
     overlay.addEventListener('click', (event) => { if (startedOutside && event.target === overlay) close(); });
     overlay.addEventListener('keydown', (event) => {
       event.stopPropagation();
+      if (event.isComposing) return;
       if (event.key === 'Escape') { event.preventDefault(); close(); }
       if (event.key === 'Tab') {
         const controls = Array.from(dialog.querySelectorAll('button:not(:disabled),select,input')).filter((node) => node.tabIndex !== -1);
@@ -3155,6 +3658,8 @@
     global.addEventListener('keydown', (event) => {
       if (activePage !== 'parameters' || modal || event.target.closest('.modal-overlay')) return;
       event.stopPropagation();
+      if (event.key === 'Tab' && !event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey)
+        activeMatrixView?.prepareTab(event.target, event.shiftKey);
       if (!event.isComposing && event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey
           && event.target.matches('[data-parameter-field]:not([data-parameter-field="description"])')) {
         event.preventDefault(); event.target.blur(); return;
@@ -3181,6 +3686,11 @@
       const action = bridge.historyShortcut ? bridge.historyShortcut(event) : '';
       if (action === 'undo' || action === 'redo') { event.preventDefault(); applyParameterHistory(action === 'redo'); return; }
       if (isTextInput(event.target)) return;
+      if (!event.altKey && !event.shiftKey && (event.ctrlKey || event.metaKey)
+          && /^[cv]$/i.test(event.key) && clipboardContext(event.target)) {
+        bridge.prepareClipboardTarget?.(event);
+        return;
+      }
       if (event.key === 'Delete' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
           && event.target.closest('#parameter-workspace')) { event.preventDefault(); deleteSelectedRow(); }
     }, true);
@@ -3223,6 +3733,46 @@
           && !event.target.closest('[data-parameter-references], button, input, textarea, path, use, text, .wave-cell-hit-target')) clearReferenceHighlight();
     }, true);
     global.addEventListener('focus', () => { if (referenceRefresh) referenceRefresh(); });
+    global.addEventListener('beforeunload', (event) => { if (pendingParameterChanges()) { event.preventDefault(); event.returnValue = ''; } });
+    document.addEventListener('focusout', () => { queueMicrotask(applyPendingCatalog); });
+    if (global.location.protocol === 'file:') {
+      let lastNotice = '';
+      const checkRevision = () => {
+        if (document.hidden || !libraryId) return;
+        let revision;
+        try { revision = Number(global.localStorage.getItem(revisionKey())); }
+        catch (_) { return; }
+        const notice = libraryId + ':' + revision;
+        if (notice === lastNotice || !Number.isSafeInteger(revision)) return;
+        lastNotice = notice;
+        if (revision > catalog.revision) void syncParameterCatalog(libraryId, revision);
+      };
+      // A file tab can share storage but miss both the broadcast and storage
+      // event. Check only the revision, never poll the SQLite contents.
+      global.addEventListener('focus', checkRevision);
+      document.addEventListener('visibilitychange', checkRevision);
+      let revisionTimer = global.setInterval(checkRevision, 1000);
+      global.addEventListener('pagehide', () => { clearInterval(revisionTimer); revisionTimer = null; });
+      global.addEventListener('pageshow', () => {
+        if (!revisionTimer) revisionTimer = global.setInterval(checkRevision, 1000);
+      });
+    }
+    global.addEventListener('pagehide', () => {
+      referenceChannel?.close(); referenceChannel = null;
+      channel?.close(); channel = null;
+    });
+    global.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      connectParameterChannels();
+      // Changes sent while this document was frozen are not replayed. Use
+      // the normal merge queue so a draft or comparison is never overwritten.
+      void syncParameterCatalog(libraryId);
+    });
+    connectParameterChannels();
+    renderTree(); renderTable();
+  }
+
+  function connectParameterChannels() {
     try {
       referenceChannel = new BroadcastChannel('vwd-parameter-navigation:' + global.location.pathname);
       referenceChannel.onmessage = (event) => {
@@ -3255,21 +3805,14 @@
         const data = event.data;
         if (data && data.libraryId === libraryId && data.type === 'failed' && data.recipient === referenceClientId) status('跳转失败：' + data.message, true);
       });
-      global.addEventListener('pagehide', () => referenceChannel.close(), { once: true });
     } catch (_) { /* Without cross-tab messaging, navigation stays in the current tab. */ }
-    global.addEventListener('beforeunload', (event) => { if (pendingParameterChanges()) { event.preventDefault(); event.returnValue = ''; } });
     try {
       channel = new BroadcastChannel('vwd-parameters:' + global.location.pathname);
       channel.onmessage = (event) => {
         const data = event.data;
-        if (!data || data.libraryId !== libraryId || !data.catalog || Number(data.catalog.revision) <= catalog.revision) return;
-        if (!pendingCatalog || Number(data.catalog.revision) > Number(pendingCatalog.catalog.revision)) pendingCatalog = data;
-        applyPendingCatalog();
+        if (data && queueParameterUpdate(data.libraryId, data.catalog)) applyPendingCatalog();
       };
-      document.addEventListener('focusout', () => { queueMicrotask(applyPendingCatalog); });
-      global.addEventListener('pagehide', () => channel.close(), { once: true });
     } catch (_) { /* Explicit refresh on opening either parameter surface remains available. */ }
-    renderTree(); renderTable();
   }
   function finishSingleLoad(error) {
     standaloneLoading = false; standaloneError = error || '';

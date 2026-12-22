@@ -8,17 +8,19 @@
       this.scope = scope; this.items = []; this.selectedId = ''; this.sequence = 0;
       this.active = false; this.gesture = null; this.pending = null; this.busy = false;
       this.epoch = 0; this.frame = 0; this.disposed = false; this.nodes = new Map(); this.signature = '';
+      this.valueRevision = 0;
     }
     attach() {
       const s = this.scope;
       this.button = s.root.querySelector('#scope-point-labels');
       this.button.addEventListener('click', () => this.setMode(!this.active));
       this.layer = document.createElement('div'); this.layer.className = 'scope-point-label-layer';
+      this.layer.hidden = true;
       this.svg = document.createElementNS(NS, 'svg'); this.svg.setAttribute('aria-hidden', 'true'); this.layer.appendChild(this.svg);
       s.plotViewport.appendChild(this.layer);
       this.layer.addEventListener('pointerdown', event => {
         const card = event.target.closest('[data-scope-point-label]');
-        if (event.button !== 0 || !card) return;
+        if (event.button !== 0 || event.isPrimary === false || !card) return;
         event.preventDefault(); event.stopPropagation(); s.plotCanvas.focus({ preventScroll: true });
         this.stop(false); this.selectedId = card.dataset.scopePointLabel;
         s.closeDisplayPopover(); s.closeStylePopover(); s.selectedConnectionId = ''; s.selectedPoint = null; s.updatePointEditor();
@@ -32,6 +34,11 @@
       this.layer.addEventListener('pointermove', event => this.move(event));
       this.layer.addEventListener('pointerup', event => this.end(event));
       this.layer.addEventListener('pointercancel', event => this.cancel(event));
+      const lostCapture = event => {
+        if (this.gesture?.target === event.target && !this.gesture.ended) this.cancel(event);
+      };
+      this.layer.addEventListener('lostpointercapture', lostCapture);
+      s.plotCanvas.addEventListener('lostpointercapture', lostCapture);
       this.layer.addEventListener('click', event => event.stopPropagation());
       this.layer.addEventListener('keydown', event => {
         const card = event.target.closest('[data-scope-point-label]');
@@ -64,15 +71,22 @@
         .some(source => String(source.rowId) === String(item.sourceRowId));
     }
     position() {
-      if (this.layer) this.layer.style.transform = 'translateY(' + this.scope.plotViewport.scrollTop + 'px)';
+      if (!this.layer || this.layer.hidden) return;
+      const transform = 'translateY(' + this.scope.plotViewport.scrollTop + 'px)';
+      if (this.layer.style.transform !== transform) this.layer.style.transform = transform;
     }
     redraw() {
       if (!this.frame && !this.disposed) this.frame = global.requestAnimationFrame(() => { this.frame = 0; this.draw(); });
     }
-    invalidate() { this.signature = ''; this.items.forEach(item => { item.valueKey = ''; }); this.redraw(); }
+    invalidate() {
+      // An older query can finish after a point edit even within the same worker session.
+      this.valueRevision++;
+      this.signature = '';
+      if (this.items.length || this.nodes.size) this.redraw();
+    }
     valueSignature() {
       const s = this.scope;
-      return JSON.stringify([s.windowSessionRevision, s.analogFormats, s.simplifiedDisplayActive]);
+      return s.windowSessionRevision + ':' + this.valueRevision + ':' + Number(s.simplifiedDisplayActive);
     }
     async query(queries) {
       const s = this.scope, raw = [], local = [];
@@ -84,9 +98,11 @@
         let lo = 0, hi = columns.length;
         while (lo < hi) { const middle = (lo + hi) >> 1; if (columns[middle] <= query.column) lo = middle + 1; else hi = middle; }
         const index = lo - 1, left = values[index], right = values[index + 1];
-        if (index < 0 || query.column > columns[columns.length - 1] || left == null || !Number.isFinite(Number(left))) return;
+        if (index < 0 || query.column >= model.rangeEnd || left == null || !Number.isFinite(Number(left))) return;
+        if (!simplified.stepInterpolation && query.column > columns[columns.length - 1]) return;
         const fraction = index + 1 < columns.length ? (query.column - columns[index]) / (columns[index + 1] - columns[index]) : 0;
-        const value = right == null || !Number.isFinite(Number(right)) ? Number(left) : Number(left) * (1 - fraction) + Number(right) * fraction;
+        const value = simplified.stepInterpolation || right == null || !Number.isFinite(Number(right))
+          ? Number(left) : Number(left) * (1 - fraction) + Number(right) * fraction;
         local.push({ id: query.id, rowIndex: row.index, rowId: row.rowId, sourceRowId: '', name: row.name,
           column: query.column, value, range: s.analogDisplayRange(row.index, null, values) });
       });
@@ -111,9 +127,11 @@
         const points = await this.query(queries);
         if (this.disposed || epoch !== this.epoch || valueKey !== this.valueSignature()) return;
         const byId = new Map(points.map(point => [point.id, point]));
+        const requested = new Map(queries.map(query => [query.id, query]));
         pending.forEach(item => {
-          const query = queries.find(query => query.id === item.id);
-          if (query && query.column !== item.column) return;
+          const query = requested.get(item.id);
+          if (!query || query.column !== item.column || query.rowIndex !== item.rowIndex
+              || (query.sources?.[0] || '') !== (item.sourceRowId || '')) return;
           const point = byId.get(item.id); item.valid = !!point;
           if (point) Object.assign(item, { value: point.value, range: point.range, name: point.name });
           item.valueKey = valueKey;
@@ -125,18 +143,27 @@
       if (!row || !item.valid || !this.visible(item) || item.column < s.viewStart || item.column > s.viewEnd) return null;
       const top = s.rowTop(row.index) - s.plotViewport.scrollTop + 3, bottom = top + s.rowHeight(row.index) - 6;
       if (bottom < 0 || top > height || item.value < item.range.min || item.value > item.range.max) return null;
-      const x = s.xForColumn(item.column, width), y = bottom - 4 - (item.value - item.range.min)
-        / Math.max(1e-12, item.range.max - item.range.min) * Math.max(1, bottom - top - 8);
+      const x = s.xForColumn(item.column, width);
+      const y = bottom - 4 - s.analogRangeFraction(item.value, item.range) * Math.max(1, bottom - top - 8);
       if (y < 0 || y > height) return null;
       return { x, y };
     }
     draw() {
       if (this.disposed || !this.layer || !this.scope.meta) return;
-      const s = this.scope, width = s.plotViewport.clientWidth, height = s.plotViewport.clientHeight;
-      this.position(); this.layer.style.width = width + 'px'; this.layer.style.height = height + 'px';
-      this.svg.setAttribute('width', width); this.svg.setAttribute('height', height);
+      if (!this.items.length && !this.nodes.size) return;
       const existing = new Set(this.items.map(item => item.id));
       this.nodes.forEach((nodes, id) => { if (!existing.has(id)) { nodes.card.remove(); nodes.line.remove(); nodes.mark.remove(); this.nodes.delete(id); } });
+      if (!this.items.length) { this.layer.hidden = true; return; }
+      if (this.layer.hidden) this.layer.hidden = false;
+      const s = this.scope, width = s.plotViewport.clientWidth, height = s.plotViewport.clientHeight;
+      this.position();
+      // Even a redundant SVG size write can repaint the whole plot in WebKit.
+      if (this.layerWidth !== width || this.layerHeight !== height) {
+        this.layerWidth = width; this.layerHeight = height;
+        this.layer.style.width = width + 'px'; this.layer.style.height = height + 'px';
+        this.svg.setAttribute('width', width); this.svg.setAttribute('height', height);
+      }
+      const visible = [];
       this.items.forEach(item => {
         let nodes = this.nodes.get(item.id);
         if (!nodes) {
@@ -150,19 +177,40 @@
           nodes = { card, line, mark, xText, yText }; this.nodes.set(item.id, nodes);
         }
         const point = this.geometry(item, width, height);
-        nodes.card.hidden = !point; nodes.line.style.display = nodes.mark.style.display = point ? '' : 'none';
+        if (nodes.visible !== !!point) {
+          nodes.visible = !!point;
+          nodes.card.hidden = !point; nodes.line.style.display = nodes.mark.style.display = point ? '' : 'none';
+        }
         if (!point) return;
-        nodes.xText.textContent = 'X: ' + item.column; nodes.yText.textContent = 'Y: ' + numberText(item.value);
-        nodes.card.title = item.name + ' · 拖动卡片调整位置，按 Del 删除';
-        const selected = item.id === this.selectedId; nodes.card.classList.toggle('selected', selected);
-        nodes.card.setAttribute('aria-pressed', String(selected)); nodes.card.style.zIndex = selected ? '2' : '1';
-        const left = clamp(point.x + item.dx, 4, Math.max(4, width - nodes.card.offsetWidth - 4));
-        const top = clamp(point.y + item.dy, 4, Math.max(4, height - nodes.card.offsetHeight - 4));
+        if (nodes.column !== item.column || nodes.value !== item.value || nodes.name !== item.name) {
+          nodes.column = item.column; nodes.value = item.value; nodes.name = item.name;
+          nodes.xText.textContent = 'X: ' + item.column; nodes.yText.textContent = 'Y: ' + numberText(item.value);
+          nodes.card.title = item.name + ' · 拖动卡片调整位置，按 Del 删除';
+        }
+        const selected = item.id === this.selectedId;
+        if (nodes.selected !== selected) {
+          nodes.selected = selected; nodes.card.classList.toggle('selected', selected);
+          nodes.card.setAttribute('aria-pressed', String(selected)); nodes.card.style.zIndex = selected ? '2' : '1';
+        }
+        visible.push({ nodes, item, point });
+      });
+      // Measure all cards together before positioning any of them.
+      for (const entry of visible) {
+        entry.w = entry.nodes.card.offsetWidth;
+        entry.h = entry.nodes.card.offsetHeight;
+      }
+      visible.forEach(({ nodes, item, point, w, h }) => {
+        const left = clamp(point.x + item.dx, 4, Math.max(4, width - w - 4));
+        const top = clamp(point.y + item.dy, 4, Math.max(4, height - h - 4));
+        const x2 = clamp(point.x, left, left + w), y2 = clamp(point.y, top, top + h);
+        const prev = nodes.position;
+        if (prev && prev.x === point.x && prev.y === point.y && prev.left === left
+          && prev.top === top && prev.x2 === x2 && prev.y2 === y2) return;
+        nodes.position = { x: point.x, y: point.y, left, top, x2, y2 };
         nodes.card.style.left = left + 'px'; nodes.card.style.top = top + 'px';
         nodes.mark.setAttribute('x', point.x - 3); nodes.mark.setAttribute('y', point.y - 3);
         nodes.line.setAttribute('x1', point.x); nodes.line.setAttribute('y1', point.y);
-        nodes.line.setAttribute('x2', clamp(point.x, left, left + nodes.card.offsetWidth));
-        nodes.line.setAttribute('y2', clamp(point.y, top, top + nodes.card.offsetHeight));
+        nodes.line.setAttribute('x2', x2); nodes.line.setAttribute('y2', y2);
       });
       void this.refresh();
     }
@@ -170,7 +218,8 @@
       if (event.button !== 0) return false;
       if (!this.active) { if (this.selectedId) { this.selectedId = ''; this.redraw(); } return false; }
       const rect = this.scope.plotCanvas.getBoundingClientRect();
-      if (event.clientY - rect.top <= 22) return false;
+      const x = event.clientX - rect.left, y = event.clientY - rect.top;
+      if (this.scope.cursorAtPoint(x, y, rect.width)?.hitPart === 'marker') return false;
       this.stop(false);
       this.gesture = { kind: 'point', pointerId: event.pointerId, target: this.scope.plotCanvas,
         id: !event.shiftKey && this.items.some(item => item.id === this.selectedId && this.visible(item)) ? this.selectedId : '',
@@ -200,13 +249,14 @@
         queries.push({ rowIndex: index, column: request.column, sources });
       }
       try {
+        const valueKey = this.valueSignature();
         const points = await this.query(queries);
-        if (this.disposed || epoch !== this.epoch || request.gesture !== this.gesture) return;
+        if (this.disposed || epoch !== this.epoch || request.gesture !== this.gesture || valueKey !== this.valueSignature()) return;
         let nearest = null, distance = Infinity;
         points.forEach(point => {
           if (point.value < point.range.min || point.value > point.range.max) return;
           const top = s.rowTop(point.rowIndex) - s.plotViewport.scrollTop + 3, bottom = top + s.rowHeight(point.rowIndex) - 6;
-          const y = bottom - 4 - (point.value - point.range.min) / Math.max(1e-12, point.range.max - point.range.min) * Math.max(1, bottom - top - 8);
+          const y = bottom - 4 - s.analogRangeFraction(point.value, point.range) * Math.max(1, bottom - top - 8);
           if (y < 0 || y > s.plotViewport.clientHeight) return;
           if (Math.abs(y - request.y) < distance) { distance = Math.abs(y - request.y); nearest = point; }
         });
@@ -214,7 +264,7 @@
           const gesture = request.gesture; this.pushGestureHistory(gesture);
           let item = this.items.find(item => item.id === gesture.id);
           if (!item) { item = { id: 'scope-point-label-' + (++this.sequence), dx: 14, dy: -50 }; this.items.push(item); gesture.id = item.id; }
-          Object.assign(item, nearest, { id: gesture.id, valid: true, valueKey: this.valueSignature() }); this.selectedId = item.id;
+          Object.assign(item, nearest, { id: gesture.id, valid: true, valueKey }); this.selectedId = item.id;
           s.selectedConnectionId = ''; s.selectedPoint = null; s.updatePointEditor();
           this.signature = ''; this.redraw();
         } else if (request.gesture.ended) s.setStatus('该位置没有可标注的有效模拟波形', true);
@@ -226,7 +276,12 @@
       }
     }
     pushGestureHistory(gesture) {
-      if (!gesture.pushed) { this.scope.pushHistorySnapshot(gesture.before); gesture.pushed = true; }
+      if (gesture.pushed) return;
+      // A canceled drag must also restore redo and any undo entry evicted at the limit.
+      gesture.undoBefore = this.scope.undoStack.slice();
+      gesture.redoBefore = this.scope.redoStack;
+      this.scope.pushHistorySnapshot(gesture.before);
+      gesture.pushed = true;
     }
     move(event) {
       const gesture = this.gesture;
@@ -257,7 +312,10 @@
       if (gesture) {
         try { gesture.target.releasePointerCapture(gesture.pointerId); } catch (_) {}
         if (rollback && gesture.pushed) {
-          if (this.scope.undoStack[this.scope.undoStack.length - 1] === gesture.before) this.scope.undoStack.pop();
+          if (this.scope.undoStack[this.scope.undoStack.length - 1] === gesture.before) {
+            this.scope.undoStack = gesture.undoBefore;
+            this.scope.redoStack = gesture.redoBefore;
+          }
           this.restore(gesture.before.pointLabels); this.scope.updateHistoryButtons();
         }
       }
@@ -274,15 +332,26 @@
       this.stop(false); this.items = (snapshot?.items || []).map(item => ({ ...item }));
       this.selectedId = snapshot?.selectedId || ''; this.sequence = Math.max(Number(snapshot?.sequence) || 0, this.items.length); this.invalidate();
     }
-    remapRows(previousRows, mapping) {
+    remapRows(rowsByOldId) {
       this.stop(false);
-      const byId = new Map(previousRows.map(row => [String(row.rowId), row.index]));
-      this.items = this.items.filter(item => byId.has(String(item.rowId)) && mapping.has(byId.get(String(item.rowId)))
-        && (!item.sourceRowId || byId.has(String(item.sourceRowId)) && mapping.has(byId.get(String(item.sourceRowId)))));
-      this.items.forEach(item => {
-        item.rowId = this.scope.rowId(mapping.get(byId.get(String(item.rowId))));
-        if (item.sourceRowId && byId.has(String(item.sourceRowId))) item.sourceRowId = this.scope.rowId(mapping.get(byId.get(String(item.sourceRowId))));
-      }); this.invalidate();
+      this.metaRows = null;
+      this.rowsById?.clear();
+      this.items = this.items.filter(item => {
+        if (item.column >= this.scope.meta.totalColumns) return false;
+        const row = rowsByOldId ? rowsByOldId.get(item.rowId) : this.row(item);
+        if (!row) return false;
+        if (item.sourceRowId) {
+          const source = rowsByOldId ? rowsByOldId.get(item.sourceRowId) : this.row({ rowId: item.sourceRowId });
+          if (!source) return false;
+          item.sourceRowId = source.rowId;
+        }
+        item.rowId = row.rowId;
+        item.rowIndex = row.index;
+        item.valid = false;
+        return true;
+      });
+      if (!this.items.some(item => item.id === this.selectedId)) this.selectedId = '';
+      this.invalidate();
     }
     dispose() {
       this.disposed = true; this.stop(false); if (this.frame) global.cancelAnimationFrame(this.frame);

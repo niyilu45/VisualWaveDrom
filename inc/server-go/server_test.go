@@ -15,6 +15,38 @@ import (
 	"time"
 )
 
+func TestRowTableHeaderAndSelection(t *testing.T) {
+	for _, test := range []struct {
+		requested, actual int
+		delimiter         string
+	}{
+		{0, 2, ","}, {0, 9, "\t"}, {49, 49, ","},
+	} {
+		text := "\uFEFF" + strings.Repeat("# Capture\r\n", test.actual-1) +
+			strings.ReplaceAll("ignore,cycle,IQ,v,备注\r\n0,2,1+2j,7,NA\r\n0,5,3-4j,7,NA\r\n", ",", test.delimiter)
+		sample, row, names, err := readImportTableHeader(strings.NewReader(text), "input.txt", test.requested)
+		if err != nil || row != test.actual || strings.Join(names, ",") != "ignore,cycle,IQ,v,备注" ||
+			len(sample) > 5 || len(sample) == 0 || sample[0] != "# Capture" {
+			t.Fatalf("row=%d names=%q sample=%q err=%v", row, names, sample, err)
+		}
+	}
+	for _, invalid := range [][]any{{}, {"a", "a"}, {"cycle"}, {" "}, {123}} {
+		if _, err := rowTableOptions(2, "cycle", invalid); err == nil {
+			t.Errorf("accepted invalid column selection %v", invalid)
+		}
+	}
+	for _, invalid := range []any{"0", 0, "x", 1000001, 1.5} {
+		if _, err := rowTableOptions(invalid, "", nil); err == nil {
+			t.Errorf("accepted invalid header %v", invalid)
+		}
+	}
+	options, err := rowTableOptions("49", "cycle", []any{"IQ", "v"})
+	if err != nil || options.HeaderRow != 49 || len(options.Columns) != 2 || options.Columns[0].Source != "IQ" ||
+		!options.Columns[1].Enabled || options.IndexColumn != "cycle" {
+		t.Fatalf("options=%+v err=%v", options, err)
+	}
+}
+
 func TestServiceResponsesDoNotUseBrowserCache(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"VisualWaveDrom.html", "scope.js", "wave.sqlite"} {

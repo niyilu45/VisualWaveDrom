@@ -8,7 +8,12 @@
   'use strict';
 
   const DATA_TOKEN_RE = /[2-9=]/;
+  // A space inside a parameter expression is not a separator between data cells.
+  const parameterToken = /\{((?=[^{}]*(?:\$|:\s*(?:noTrans|noCalc)\b))\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/;
+  const labelPattern = new RegExp('(?:' + parameterToken.source + '|\\S)+', 'g');
   const dataLineCounts = new WeakMap();
+  const dataPrefixes = new WeakMap();
+  const DATA_BLOCK_SIZE = 256;
 
   function clampInteger(value, minimum, maximum) {
     const number = Number.isFinite(Number(value)) ? Math.floor(Number(value)) : minimum;
@@ -46,7 +51,7 @@
     signals.forEach(function (signal) {
       if (Array.isArray(signal)) {
         metrics.groupCount += 1;
-        measureSignals(signal.slice(1), metrics);
+        measureSignals(signal, metrics);
         return;
       }
       if (!isSignalObject(signal)) return;
@@ -87,54 +92,69 @@
   function normalizeDataValues(data) {
     if (Array.isArray(data)) return data.slice();
     if (typeof data !== 'string' || !data.trim()) return [];
-    return data.match(/(?:\{(?=[^{}]*\$)\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*\}|\S)+/g) || [];
+    return data.match(labelPattern) || [];
   }
 
   function isSampleSequence(value) {
     return Array.isArray(value) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value));
   }
 
-  function sequenceValueAt(values, index) {
+  function sequenceValueAt(values, index, cursor) {
     if (!isSampleSequence(values) || index < 0 || index >= values.length) return undefined;
-    let value = values[index];
-    if (typeof value !== 'string' || value.trim() !== '.') return value;
-    for (let previous = index - 1; previous >= 0; previous -= 1) {
-      value = values[previous];
-      if (typeof value !== 'string' || value.trim() !== '.') return value;
+    // Resolve a run of dots only once per sequential read, even when data heads skip samples.
+    let value;
+    for (let previous = index; previous >= 0; previous -= 1) {
+      if (cursor && previous === cursor.index) {
+        value = cursor.value;
+        break;
+      }
+      const sample = values[previous];
+      if (typeof sample !== 'string' || sample.trim() !== '.') {
+        value = sample;
+        break;
+      }
     }
-    return undefined;
+    if (cursor) {
+      cursor.index = index;
+      cursor.value = value;
+    }
+    return value;
   }
 
-  function changePointValueAt(changePoints, index) {
+  function changePointValueAt(changePoints, index, numberText) {
     if (!changePoints || !Array.isArray(changePoints.indices)
         || !Array.isArray(changePoints.values)) return undefined;
-    if (index >= changePoints.totalSamples) return 'x';
+    if (index >= (numberText?.(changePoints.totalSamples) ?? changePoints.totalSamples)) return 'x';
     let low = 0;
     let high = Math.min(changePoints.indices.length, changePoints.values.length);
     while (low < high) {
       const middle = (low + high) >> 1;
-      if (Number(changePoints.indices[middle]) <= index) low = middle + 1;
+      const position = changePoints.indices[middle];
+      if (Number(numberText?.(position) ?? position) <= index) low = middle + 1;
       else high = middle;
     }
     return low > 0 ? changePoints.values[low - 1] : 'x';
   }
 
-  function scopeValueAtColumn(signal, column) {
+  function scopeValueAtColumn(signal, column, cursor) {
     const scope = signal && signal.scope && typeof signal.scope === 'object'
       && !Array.isArray(signal.scope) ? signal.scope : null;
     if (!scope) return undefined;
-    const step = Number(scope.sampleStep) > 0 ? Number(scope.sampleStep) : 1;
+    const values = isSampleSequence(scope.values) ? scope.values : scope.samples;
+    const rawStep = scope.sampleStep ?? (isSampleSequence(values) ? 1 : scope.changePoints?.sampleStep);
+    const sampleStep = Number(cursor?.numberText?.(rawStep) ?? rawStep);
+    const step = sampleStep > 0 ? sampleStep : 1;
     const sampleIndex = Math.max(0, Math.floor(Number(column) / step + 1e-9));
-    if (isSampleSequence(scope.values)) return sequenceValueAt(scope.values, sampleIndex);
-    if (isSampleSequence(scope.samples)) return sequenceValueAt(scope.samples, sampleIndex);
+    if (isSampleSequence(values)) return sequenceValueAt(values, sampleIndex, cursor);
     if (scope.changePoints && typeof scope.changePoints === 'object') {
-      return changePointValueAt(scope.changePoints, sampleIndex);
+      return changePointValueAt(scope.changePoints, sampleIndex, cursor?.numberText);
     }
     return undefined;
   }
 
-  function scopeDataLabel(signal, column) {
-    const value = scopeValueAtColumn(signal, column);
+  function scopeDataLabel(signal, column, cursor) {
+    const raw = scopeValueAtColumn(signal, column, cursor);
+    const value = cursor?.numberText?.(raw) ?? raw;
     if (value === undefined) return null;
     let text = value == null || value === '' || (typeof value === 'number' && !Number.isFinite(value))
       ? 'x'
@@ -142,18 +162,24 @@
     const scope = signal && signal.scope && typeof signal.scope === 'object' ? signal.scope : null;
     const table = scope && scope.tbl && typeof scope.tbl === 'object' && !Array.isArray(scope.tbl)
       ? scope.tbl : null;
-    if (table && Object.prototype.hasOwnProperty.call(table, text)) {
-      text += ':' + String(table[text]);
+    if (table) {
+      const key = Object.prototype.hasOwnProperty.call(table, text) ? text
+        : globalThis.VisualWaveDromScopeCompareCore?.valueTableKey?.(table, text.trim());
+      if (key != null) text += ':' + String(cursor?.numberText?.(table[key]) ?? table[key]);
     }
     return text;
   }
 
-  function dataLabelsFromScope(signal, renderedWave, start) {
+  function dataLabelsFromScope(signal, renderedWave, start, continuation, numberText) {
+    if (!signal.scope) return null;
     const labels = [];
+    const cursor = { numberText };
     let found = false;
     for (let localColumn = 0; localColumn < renderedWave.length; localColumn += 1) {
       if (!DATA_TOKEN_RE.test(renderedWave[localColumn])) continue;
-      const label = scopeDataLabel(signal, start + localColumn);
+      const column = continuation && localColumn === continuation.offset
+        ? continuation.column : start + localColumn;
+      const label = scopeDataLabel(signal, column, cursor);
       labels.push(label == null ? '' : label);
       if (label != null) found = true;
     }
@@ -189,39 +215,62 @@
     return null;
   }
 
-  function getDataIndexAtColumn(slots, column) {
-    for (let index = 0; index < slots.length; index += 1) {
-      if (slots[index].column === column) return slots[index].dataIndex;
+  // Cache counts at block boundaries only. Scrolling doesn't need an object
+  // for every data cell, and replacing a wave invalidates its old offsets.
+  function countDataBefore(signal, wave, end) {
+    let column = 0;
+    let count = 0;
+    if (end >= DATA_BLOCK_SIZE) {
+      let index = dataPrefixes.get(signal);
+      if (!index || index.wave !== wave) {
+        index = { wave, counts: [0] };
+        dataPrefixes.set(signal, index);
+      }
+      const block = Math.min(Math.floor(end / DATA_BLOCK_SIZE), index.counts.length - 1);
+      column = block * DATA_BLOCK_SIZE;
+      count = index.counts[block];
+      while (column + DATA_BLOCK_SIZE <= end) {
+        const limit = column + DATA_BLOCK_SIZE;
+        for (; column < limit; column++) if (DATA_TOKEN_RE.test(wave[column])) count++;
+        index.counts.push(count);
+      }
     }
-    return -1;
+    for (; column < end; column++) if (DATA_TOKEN_RE.test(wave[column])) count++;
+    return count;
+  }
+
+  function dataSlotAtColumn(signal, column) {
+    const wave = signal.wave || '';
+    if (column < 0 || column >= wave.length) return null;
+    const head = findContinuationSource(wave, column);
+    if (!head || !DATA_TOKEN_RE.test(head.token)) return null;
+    return { col: head.column, dataIdx: countDataBefore(signal, wave, head.column) };
   }
 
   function sliceWave(signal, start, end) {
     const fullWave = typeof signal.wave === 'string' ? signal.wave : '';
-    const slots = collectDataSlots(fullWave);
     let renderedWave = fullWave.slice(start, end);
     const dataIndices = [];
-
-    if (renderedWave[0] === '.') {
-      const continuation = findContinuationSource(fullWave, start);
-      if (continuation && continuation.token) {
-        renderedWave = continuation.token + renderedWave.slice(1);
-        if (DATA_TOKEN_RE.test(continuation.token)) {
-          const continuationDataIndex = getDataIndexAtColumn(slots, continuation.column);
-          if (continuationDataIndex >= 0) dataIndices.push(continuationDataIndex);
-        }
-      }
+    // A leading gap is a marker, not the source of the dots after it.
+    const first = renderedWave.search(/[^|]/);
+    const continuation = first >= 0 && renderedWave[first] === '.' ? findContinuationSource(fullWave, start) : null;
+    if (continuation) {
+      continuation.offset = first;
+      renderedWave = renderedWave.slice(0, first) + continuation.token + renderedWave.slice(first + 1);
     }
 
-    slots.forEach(function (slot) {
-      if (slot.column >= start && slot.column < end && !dataIndices.includes(slot.dataIndex)) {
-        dataIndices.push(slot.dataIndex);
+    if (DATA_TOKEN_RE.test(renderedWave)) {
+      const continuesData = continuation && DATA_TOKEN_RE.test(continuation.token);
+      let index = countDataBefore(signal, fullWave, start) - (continuesData ? 1 : 0);
+      for (let i = 0; i < renderedWave.length; i++) {
+        if (DATA_TOKEN_RE.test(renderedWave[i])) dataIndices.push(index++);
       }
-    });
+    }
 
     return {
       fullWave: fullWave,
       wave: renderedWave,
+      continuation: continuation,
       dataIndices: dataIndices
     };
   }
@@ -254,13 +303,15 @@
         }
         if (count > 1) copy._vwdDataLineCount = count;
       }
-      const dataValues = normalizeDataValues(signal.data);
+      const dataValues = Array.isArray(signal.data) ? signal.data : normalizeDataValues(signal.data);
       copy.data = waveSlice.dataIndices.map(function (dataIndex) {
         return dataValues[dataIndex] === undefined ? '' : dataValues[dataIndex];
       });
     } else {
-      const generatedData = dataLabelsFromScope(signal, waveSlice.wave, start);
+      const generatedData = dataLabelsFromScope(signal, waveSlice.wave, start, waveSlice.continuation);
       if (generatedData) copy.data = generatedData;
+      // A slice beyond the sampled range must not re-read samples from column zero at render time.
+      else if (start > 0 && signal.scope && DATA_TOKEN_RE.test(waveSlice.wave)) copy.data = [];
     }
 
     if (sparse) {
@@ -294,8 +345,7 @@
     if (!Array.isArray(signals)) return signals;
     return signals.map(function (signal) {
       if (Array.isArray(signal)) {
-        const label = signal.length ? signal[0] : '';
-        return [label].concat(sliceSignalList(signal.slice(1), start, end, rows));
+        return sliceSignalList(signal, start, end, rows);
       }
       if (!isSignalObject(signal)) return signal;
       return sliceSignalObject(signal, start, end, rows);
@@ -398,11 +448,13 @@
   }
 
   function adjustColumnNumbers(source, renderedSource, start) {
-    if (!source.head || typeof source.head !== 'object' || Array.isArray(source.head)) return;
-    const head = Object.assign({}, source.head);
-    if (typeof head.tick === 'number' && Number.isFinite(head.tick)) head.tick += start;
-    if (typeof head.tock === 'number' && Number.isFinite(head.tock)) head.tock += start;
-    renderedSource.head = head;
+    for (const key of ['head', 'foot']) {
+      if (!isSignalObject(source[key])) continue;
+      const section = Object.assign({}, source[key]);
+      if (Number.isFinite(section.tick)) section.tick += start;
+      if (Number.isFinite(section.tock)) section.tock += start;
+      renderedSource[key] = section;
+    }
   }
 
   function createRenderWindow(source, options) {
@@ -440,8 +492,13 @@
     measureSource: measureSource,
     sparsePointData: sparsePointData,
     sparseWaveSlice: sparseWaveSlice,
+    scopeDataLabel: scopeDataLabel,
+    dataLabelsFromScope: dataLabelsFromScope,
+    dataSlotAtColumn: dataSlotAtColumn,
     scopeValueAtColumn: scopeValueAtColumn,
     collectDataSlots: collectDataSlots,
+    parameterToken: parameterToken,
+    normalizeDataValues: normalizeDataValues,
     createRenderWindow: createRenderWindow
   };
 }));

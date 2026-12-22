@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -409,29 +410,27 @@ func countDelimitedColumns(line string, delimiter rune) int {
 }
 
 func splitSampleColumns(line, delimiter string) []string {
-	text := strings.TrimSpace(line)
 	switch delimiter {
-	case "tab":
-		parts := strings.Split(text, "\t")
-		for index := range parts {
-			parts[index] = strings.TrimSpace(parts[index])
+	case "tab", "comma":
+		// Parse quotes and empty boundary fields before trimming, just as fileProc does.
+		reader := csv.NewReader(strings.NewReader(line))
+		if delimiter == "tab" {
+			reader.Comma = '\t'
 		}
-		return parts
-	case "comma":
-		reader := csv.NewReader(strings.NewReader(text))
+		reader.LazyQuotes = true
 		reader.FieldsPerRecord = -1
 		parts, err := reader.Read()
 		if err != nil {
-			return []string{text}
+			return []string{strings.TrimSpace(line)}
 		}
 		for index := range parts {
 			parts[index] = strings.TrimSpace(parts[index])
 		}
 		return parts
 	case "whitespace":
-		return strings.Fields(text)
+		return strings.Fields(line)
 	default:
-		return []string{text}
+		return []string{strings.TrimSpace(line)}
 	}
 }
 
@@ -448,21 +447,24 @@ func boolValue(value any, fallback bool) bool {
 	return fallback
 }
 
+const importDecimal = `(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`
+
+var importNumber = regexp.MustCompile(`^[+-]?` + importDecimal + `$`)
+var importComplex = regexp.MustCompile(`^[+-]?(?:` + importDecimal + `[+-])?(?:` + importDecimal + `)?[iIjJ]$`)
+var importComplexPair = regexp.MustCompile(`^[(\[]\s*[+-]?` + importDecimal + `\s*[,;]\s*[+-]?` + importDecimal + `\s*[)\]]$`)
+
 func looksComplexLiteral(value string) bool {
 	text := strings.TrimSpace(value)
-	lower := strings.ToLower(text)
-	if strings.Contains(lower, "j") {
-		return true
+	if text == "" {
+		return false
 	}
-	if strings.Contains(lower, "i") &&
-		(strings.ContainsAny(lower, "+-") ||
-			regexp.MustCompile(`^[+-]?(?:\d|\.)+i$`).MatchString(lower)) {
-		return true
+	switch text[len(text)-1] {
+	case 'i', 'I', 'j', 'J':
+		return importComplex.MatchString(strings.Join(strings.Fields(text), ""))
+	case ')', ']':
+		return importComplexPair.MatchString(text)
 	}
-	return (strings.HasPrefix(text, "(") && strings.HasSuffix(text, ")") &&
-		strings.Contains(text, ",")) ||
-		(strings.HasPrefix(text, "[") && strings.HasSuffix(text, "]") &&
-			strings.Contains(text, ","))
+	return false
 }
 
 func likelyImportHeader(row []string) bool {
@@ -1192,6 +1194,80 @@ func importSampleLinesFromBytes(data []byte) []string {
 	return lines
 }
 
+func importTableHeaderRow(value any, minimum int) (int, error) {
+	if value == nil || value == "" {
+		return minimum, nil
+	}
+	if text, ok := value.(string); ok {
+		value = json.Number(text) // Multipart-free file uploads pass the row in the URL.
+	}
+	row, ok := integerValue(value)
+	if !ok || row < minimum || row > 1000000 {
+		return 0, errors.New("标题栏行号必须是 1 到 1000000 之间的整数")
+	}
+	return row, nil
+}
+
+// Match the CR, LF and CRLF records used by Python's splitlines().
+func splitImportLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexAny(data, "\r\n"); i >= 0 {
+		end := i + 1
+		if data[i] == '\r' {
+			if end == len(data) && !atEOF {
+				return 0, nil, nil
+			}
+			if end < len(data) && data[end] == '\n' {
+				end++
+			}
+		}
+		return end, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+// Keep physical line numbers (including blank lines and comments). A manually
+// chosen header may be far past the preview; retain only that line and the sample.
+func readImportTableHeader(reader io.Reader, fileName string, row int) ([]string, int, []string, error) {
+	limit := 35 // Same 32 header candidates and three look-ahead rows as preset import.
+	if row > 0 {
+		limit = max(row, importSampleLineLimit)
+	}
+	scanner := bufio.NewScanner(reader)
+	scanner.Split(splitImportLines)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	lines := make([]string, 0, 35)
+	var header string
+	for n := 1; n <= limit && scanner.Scan(); n++ {
+		if n == row {
+			header = strings.TrimPrefix(scanner.Text(), "\uFEFF")
+		}
+		if row == 0 || n <= importSampleLineLimit {
+			lines = append(lines, strings.TrimPrefix(scanner.Text(), "\uFEFF"))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	sample := lines[:min(len(lines), importSampleLineLimit)]
+	if row == 0 {
+		if candidate, ok := detectCollectionHeader(lines, fileName, 0, "auto"); ok {
+			return sample, candidate.HeaderRow, candidate.Headers, nil
+		}
+		row = 1
+		if len(lines) > 0 {
+			header = lines[0]
+		}
+	}
+	text := strings.TrimSpace(header)
+	if text == "" || strings.HasPrefix(text, "#") || strings.HasPrefix(text, "//") {
+		return sample, row, nil, nil
+	}
+	return sample, row, collectionSplitColumns(header, collectionDelimiterForLine(header, fileName)), nil
+}
+
 func readImportSampleLines(sourcePath string) ([]string, error) {
 	file, err := os.Open(sourcePath)
 	if err != nil {
@@ -1332,6 +1408,32 @@ type tableImportOptions struct {
 	SparseIndexedData  bool
 }
 
+func rowTableOptions(rawRow any, indexColumn string, selection any) (tableImportOptions, error) {
+	headerRow, err := importTableHeaderRow(rawRow, 1)
+	if err != nil {
+		return tableImportOptions{}, err
+	}
+	options := tableImportOptions{HeaderRow: headerRow, IndexColumn: strings.TrimSpace(indexColumn)}
+	if selection == nil {
+		return options, nil // Older clients imported every column.
+	}
+	columns, ok := selection.([]any)
+	if !ok || len(columns) == 0 || len(columns) > 4096 {
+		return options, errors.New("请选择 1 到 4096 个信号列")
+	}
+	seen := make(map[string]bool)
+	for _, column := range columns {
+		raw, _ := column.(string)
+		name := strings.TrimSpace(raw)
+		if name == "" || name == options.IndexColumn || seen[name] {
+			return options, fmt.Errorf("信号列不能为空、重复或与序号列相同：%s", name)
+		}
+		seen[name] = true
+		options.Columns = append(options.Columns, collectionColumnConfig{Source: name, Enabled: true})
+	}
+	return options, nil
+}
+
 func (m *importManager) runTableSourceFileWithOptions(
 	sourcePath string,
 	displayName string,
@@ -1469,7 +1571,7 @@ func (m *importManager) runUploaded(
 func (m *importManager) runTableUploaded(
 	fileName string,
 	data []byte,
-	headerRow int,
+	options tableImportOptions,
 ) (map[string]any, error) {
 	if len(data) == 0 {
 		return nil, errors.New("uploaded waveform table file is empty")
@@ -1487,7 +1589,7 @@ func (m *importManager) runTableUploaded(
 	if err = os.WriteFile(tempPath, data, 0o600); err != nil {
 		return nil, err
 	}
-	return m.runTableSourceFile(tempPath, uploadedName, headerRow)
+	return m.runTableSourceFileWithOptions(tempPath, uploadedName, options)
 }
 
 func (m *importManager) runLocalFile(

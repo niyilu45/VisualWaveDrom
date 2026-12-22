@@ -21,9 +21,10 @@
   }
 
   function signalHeader(header) {
-    const match = header.match(/^(.*)\[(-?\d+)(?::(-?\d+))?\]$/);
+    // A bit selector such as data[0] identifies the signal, not a width.
+    const match = header.match(/^(.*)\[(-?\d+):(-?\d+)\]$/);
     const name = (match ? match[1] : header).trim();
-    const width = match?.[3] == null ? 1 : Math.abs(Number(match[2]) - Number(match[3])) + 1;
+    const width = match ? Math.abs(Number(BigInt(match[2]) - BigInt(match[3]))) + 1 : 1;
     if (!name || !Number.isInteger(width) || width > 65536) fail('信号名或位宽无效：' + header);
     return { name, header, width, limit: 1n << BigInt(width), indices: [0], values: ['x'], radix: 0 };
   }
@@ -78,7 +79,14 @@
         const scale = factor.scale * rate.scale * timeUnits.s;
         rows = match[3].trim().split(/\s+/).map(signalHeader);
         if (rows.length > 4096) fail('信号超过 4096 条，请缩小导出范围');
-        if (new Set(rows.map(row => row.name)).size !== rows.length) fail('表头存在重复的信号名');
+        const headers = new Set(rows.map(row => row.header));
+        if (headers.size !== rows.length) fail('表头存在重复的信号名');
+        // Disjoint slices of the same bus must not overwrite one another.
+        const counts = new Map();
+        for (const { name } of rows) counts.set(name, (counts.get(name) || 0) + 1);
+        for (const row of rows) {
+          if (counts.get(row.name) > 1 || headers.has(row.name)) row.name = row.header;
+        }
         timeScale = { numerator: tickSize * rate.value * rateUnits[rateUnit], denominator: scale * timePrecision };
         continue;
       }
@@ -203,7 +211,7 @@
     const search = find('[data-search]');
     const fields = [pathField, rate, unit];
     const savingConfigurations = new Map();
-    let task, payload, context, searchPath = '', summary = '', committing = false, serviceApi = 0;
+    let task, payload, context, previewTarget, searchPath = '', summary = '', committing = false, serviceApi = 0;
     const server = /^https?:$/.test(location.protocol);
     function setControls(busy = false) {
       const disabled = serviceApi < txtServiceApi || busy;
@@ -236,7 +244,7 @@
     }
     function reset() {
       task?.abort();
-      task = payload = null;
+      task = payload = previewTarget = null;
       preview.hidden = true;
       rows.replaceChildren();
       all.checked = true;
@@ -305,6 +313,7 @@
     dialog.addEventListener('close', () => { if (!dialog.open) reset(); });
     analyze.addEventListener('click', async () => {
       reset();
+      const target = options.captureImportTarget?.();
       const controller = task = new AbortController();
       const { signal } = controller;
       setControls(true);
@@ -319,6 +328,7 @@
         const source = await (await request({ path: sourcePath }, signal)).blob();
         const result = await parseFile(source, rate.value, unit.value, signal);
         if (signal.aborted) return;
+        previewTarget = target;
         payload = result;
         const fragment = document.createDocumentFragment();
         result.updates.forEach((update, index) => {
@@ -354,7 +364,7 @@
       let problem;
       try {
         const version = await checkService(AbortSignal.timeout(10000));
-        await options.apply({ updates }, context);
+        await options.apply({ updates }, context, previewTarget);
         const [libraryId, waveId] = context;
         const state = {
           sourcePath: pathField.value.trim(), folder: folder.value.trim(), mapping: mapping.value,
@@ -369,7 +379,10 @@
           savingConfigurations.set(key, saving);
         }
       }
-      catch (error) { problem = error.message; }
+      catch (error) {
+        if (error.code === 'STALE_WAVE_IMPORT') reset();
+        problem = error.message;
+      }
       finally {
         committing = cancel.disabled = analyze.disabled = false;
         setControls();

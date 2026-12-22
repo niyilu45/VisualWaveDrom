@@ -123,8 +123,8 @@
     const table = owner(tables, tableId);
     if (!table) throw new Error('参数表已不存在');
     edits.forEach(({ before, after }) => {
-      let row = before && table.rows.find((item) => item.id === before.id);
-      if (!row) row = table.rows.find((item) => item.name === after.name);
+      // Only a local row ID identifies an edit. Overrides are new rows; let validation reject duplicate names.
+      let row = before && !before.referenceSource && table.rows.find((item) => item.id === before.id);
       if (!row) { row = { id: makeId(), name: after.name, val: raw(after.val), description: raw(after.description) }; table.rows.push(row); }
       ['name', 'val', 'description'].forEach((field) => { if (!before || raw(before[field]) !== raw(after[field])) row[field] = raw(after[field]); });
     });

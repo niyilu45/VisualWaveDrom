@@ -30,8 +30,7 @@ func libraryLocation(reference string) (file, prefix string) {
 // bound separately; the namespace is a SHA-256 identifier, never user SQL.
 type libraryDB struct {
 	*sql.DB
-	prefix         string
-	documentChunks *bool
+	prefix string
 }
 
 func librarySQL(query, prefix string) string {
@@ -70,6 +69,10 @@ func (tx *libraryTx) Exec(query string, args ...any) (sql.Result, error) {
 	return tx.Tx.Exec(librarySQL(query, tx.prefix), args...)
 }
 
+func (tx *libraryTx) Query(query string, args ...any) (*sql.Rows, error) {
+	return tx.Tx.Query(librarySQL(query, tx.prefix), args...)
+}
+
 func (tx *libraryTx) QueryRow(query string, args ...any) *sql.Row {
 	return tx.Tx.QueryRow(librarySQL(query, tx.prefix), args...)
 }
@@ -105,11 +108,26 @@ func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) e
 	if err = db.DB.QueryRow("SELECT COUNT(*) FROM incoming.sqlite_master WHERE type='table' AND name=?", sourcePrefix+"vwd_document_chunks").Scan(&hasChunks); err != nil {
 		return err
 	}
+	var hasClock int
+	if err = db.DB.QueryRow("SELECT COUNT(*) FROM incoming.sqlite_master WHERE type='table' AND name=?", sourcePrefix+"vwd_document_clock").Scan(&hasClock); err != nil {
+		return err
+	}
 	tx, err := db.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = tx.Exec(librarySQL(documentClockSQL, db.prefix)); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM main." + db.prefix + "vwd_document_clock"); err != nil {
+		return err
+	}
+	if hasClock != 0 {
+		if _, err = tx.Exec("INSERT INTO main." + db.prefix + "vwd_document_clock SELECT singleton,min_revision FROM incoming." + sourcePrefix + "vwd_document_clock"); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.Exec("DELETE FROM main." + db.prefix + "vwd_parameters"); err != nil {
 		return err
 	}
@@ -134,12 +152,42 @@ func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) e
 			return err
 		}
 	}
+	// Validate inside the copy transaction, so a missing table, gap or truncated
+	// tail cannot overwrite a healthy library. Do not assemble large bodies here.
+	if err = validateCopiedDocuments(&libraryTx{Tx: tx, prefix: db.prefix}); err != nil {
+		return err
+	}
 	if identity != "" {
 		if _, err = tx.Exec("UPDATE main."+db.prefix+"vwd_library SET library_id=? WHERE singleton=1", identity); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func validateCopiedDocuments(tx *libraryTx) error {
+	rows, err := tx.Query("SELECT name, content_length FROM vwd_documents WHERE content=''")
+	if err != nil {
+		return err
+	}
+	var documents []documentRow
+	for rows.Next() {
+		var row documentRow
+		if err := rows.Scan(&row.Name, &row.ContentLength); err != nil {
+			rows.Close()
+			return err
+		}
+		documents = append(documents, row)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, row := range documents {
+		if err := scanDocumentChunks(tx, row.Name, row.ContentLength, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func missingDocumentReferences(library waveLibrary) []string {
@@ -197,7 +245,11 @@ func (s *service) readDisplayLibrary(source, working string, summaryOnly bool) (
 		}
 	}
 	if len(documents) != 0 {
-		if _, err = s.store.patchLibraryState(working, map[string]any{"documents": documents}); err != nil {
+		if _, err = s.store.patchLibraryState(working, map[string]any{
+			"documents":     documents,
+			"directories":   current.Directories,
+			"rootDocuments": current.RootDocuments,
+		}); err != nil {
 			return waveLibrary{}, err
 		}
 	}

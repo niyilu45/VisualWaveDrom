@@ -58,7 +58,7 @@
     function edgeParts(value) {
       const match = String(value || '').trim().match(/^(\S+)(?:\s+([\s\S]*))?$/);
       const token = match ? match[1] : '', ids = token.match(/[a-zA-Z0-9]/g) || [];
-      return { from: ids[0], to: ids[ids.length - 1], arrow: token, label: match ? (match[2] || '').replace(/^:\s*/, '') : '' };
+      return { from: ids[0], to: ids.length >= 2 ? ids[ids.length - 1] : undefined, arrow: token, label: match ? (match[2] || '').replace(/^:\s*/, '') : '' };
     }
     function flatten(items, result) {
       (items || []).forEach((item) => {
@@ -67,13 +67,63 @@
       });
       return result;
     }
-    function format(value) { return Number(Number(value).toPrecision(10)).toString(); }
-    function seriesLabel(value, style) {
-      const number = Number.isInteger(value) ? value : Number(value.toPrecision(15));
-      let text = style.radix === 10 ? String(number) : Math.abs(number).toString(style.radix);
+    function format(value) {
+      const n = Number(value);
+      return Number.isSafeInteger(n * 2) ? String(n) : String(Number(n.toPrecision(15)));
+    }
+    // Labels are decimal text, not cycle measurements. Keep exact ratios until
+    // the result can be round-tripped as a number or serialized as a string.
+    function seriesFraction(value) {
+      if (Number.isSafeInteger(value)) return [BigInt(value), 1n];
+      const text = String(value);
+      if (text.includes('/')) return text.split('/').map(BigInt);
+      const [mantissa, exponent = '0'] = text.toLowerCase().split('e');
+      const [whole, fraction = ''] = mantissa.split('.');
+      const digits = BigInt(whole + fraction), power = Number(exponent) - fraction.length;
+      return power >= 0 ? [digits * 10n ** BigInt(power), 1n] : [digits, 10n ** BigInt(-power)];
+    }
+    function seriesValue(n, d) {
+      if (d < 0n) { n = -n; d = -d; }
+      if (n % d === 0n) {
+        const whole = n / d;
+        return Number.isSafeInteger(Number(whole)) ? Number(whole) : String(whole);
+      }
+      // A gap spanning blank data cells can give a non-terminating step.
+      let gcd = n < 0n ? -n : n, rest = d;
+      while (rest) [gcd, rest] = [rest, gcd % rest];
+      n /= gcd; d /= gcd;
+      let scale = 10n, places = 1;
+      while (scale % d && places < d.toString().length * 4) { scale *= scale; places *= 2; }
+      if (scale % d) return n + '/' + d;
+      const digits = String((n < 0n ? -n : n) * scale / d).padStart(places + 1, '0');
+      const text = (n < 0n ? '-' : '') + digits.slice(0, -places) + '.' + digits.slice(-places).replace(/0+$/, '');
+      const number = Number(text);
+      if (Number.isFinite(number)) {
+        const [a, b] = seriesFraction(number);
+        if (a * d === b * n) return number;
+      }
+      return text;
+    }
+    function seriesOffset(base, step, index) {
+      if (!index) return base;
+      if (Number.isSafeInteger(base) && Number.isSafeInteger(step)
+          && Number.isSafeInteger(step * index) && Number.isSafeInteger(base + step * index)) return base + step * index;
+      const [a, b] = seriesFraction(base), [c, d] = seriesFraction(step);
+      return seriesValue(a * d + c * b * BigInt(index), b * d);
+    }
+    function seriesDelta(after, before, distance = 1) {
+      const [a, b] = seriesFraction(after), [c, d] = seriesFraction(before);
+      return seriesValue(a * d - c * b, b * d * BigInt(distance));
+    }
+    function seriesLabel(number, style) {
+      let text = String(number).replace(/^-/, '');
+      if (style.radix !== 10) text = BigInt(text).toString(style.radix);
       if (style.upper) text = text.toUpperCase();
-      if (Number.isInteger(number)) text = text.replace(/^-/, '').padStart(style.width, '0');
-      return style.prefix + (number < 0 ? '-' : style.plus ? '+' : '') + style.marker + text.replace(/^-/, '') + style.suffix;
+      if (!/[./eE]/.test(text) || style.radix !== 10) text = text.padStart(style.width, '0');
+      return style.prefix + (String(number).startsWith('-') ? '-' : style.plus ? '+' : '') + style.marker + text + style.suffix;
+    }
+    function seriesSample(series, index) {
+      return seriesLabel(seriesOffset(series.first, series.step, index), series.style);
     }
     function analyze(source, edgeTimings, parameterConversions, options) {
       if (!source || !Array.isArray(source.signal)) throw new Error('signal 必须是波形数组');
@@ -82,10 +132,15 @@
       const rows = [], gaps = [], nodes = new Map(), duplicates = new Set(), graph = [[]], constraints = [], issues = [], edges = [];
       const signals = flatten(source.signal, []);
       const existingNodes = new Set(signals.flatMap((signal) => String(signal.node || '').match(/[a-zA-Z0-9]/g) || []));
+      const skippedEdges = [];
       const edgeEntries = (Array.isArray(source.edge) ? source.edge : []).map((raw, index) => ({ raw, index }))
-        .filter(({ raw }) => {
-          const { from, to } = edgeParts(raw);
-          return !from || !to || (existingNodes.has(from) && existingNodes.has(to));
+        .filter(({ raw, index }) => {
+          const { from, to, arrow } = edgeParts(raw);
+          if (from && to && existingNodes.has(from) && existingNodes.has(to)) return true;
+          const missing = [from, to].filter(id => id && !existingNodes.has(id));
+          const reason = from && to ? '缺失端点 ' + missing.join('、') : '端点不完整';
+          skippedEdges.push('连接 ' + (index + 1) + '（' + arrow + '）' + reason + '，无法判断，已忽略');
+          return false;
         });
       const sourceEdges = edgeEntries.map(({ raw }) => raw);
       if (Array.isArray(source.edge) && edgeEntries.length !== source.edge.length) {
@@ -453,13 +508,14 @@
       sourceEdges.forEach((raw, index) => {
         const parsed = edgeParts(raw), from = nodes.get(parsed.from), to = nodes.get(parsed.to);
         const timing = edgeTiming(raw, index);
-        const edge = Object.assign({ index, fromNode: from, toNode: to, timing, option: (source.edgeOptions || [])[index] || {} }, parsed);
+        const number = edgeEntries[index].index + 1;
+        const edge = Object.assign({ index, number, fromNode: from, toNode: to, timing, option: (source.edgeOptions || [])[index] || {} }, parsed);
         edges.push(edge);
         const rowIds = [from && from.row, to && to.row].filter((id) => id !== undefined);
         if (!from || !to || duplicates.has(parsed.from) || duplicates.has(parsed.to) || !rows[from.row].supported || !rows[to.row].supported) {
-          edge.invalid = true; issue('unknown', '连接 ' + (index + 1) + ' 的端点缺失、重复或所在行时间格式不支持', rowIds, [index]); return;
+          edge.invalid = true; issue('unknown', '连接 ' + number + ' 的端点缺失、重复或所在行时间格式不支持', rowIds, [index]); return;
         }
-        if (timing.kind === 'unknown') issue('unknown', '连接 ' + (index + 1) + '：' + timing.reason, rowIds, [index]);
+        if (timing.kind === 'unknown') issue('unknown', '连接 ' + number + '：' + timing.reason, rowIds, [index]);
         if (timing.kind === 'delay') constraint(from.block, to.block, timing.value + from.offset - to.offset,
           { rows: rowIds, edge: index, label: parsed.from + '→' + parsed.to + '=' + timing.value + ' cycle' });
       });
@@ -1100,8 +1156,9 @@
         const match = matches[0], raw = match[0], unsigned = raw.replace(/^[+-]/, '');
         const marker = unsigned.match(/^0[xXbBoO]/)?.[0] || '';
         const radix = marker ? { x: 16, b: 2, o: 8 }[marker[1].toLowerCase()] : 10;
-        const value = Number(unsigned) * (raw[0] === '-' ? -1 : 1);
-        if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) return null;
+        // Bound powers before expanding exponent notation, even on invalid input.
+        if (unsigned.length > 1024 || (!marker && Math.abs(Number(unsigned.split(/[eE]/)[1] || 0)) > 1024)) return null;
+        const value = (raw[0] === '-' ? '-' : '') + (marker ? String(BigInt(unsigned)) : unsigned);
         const digits = unsigned.slice(marker.length);
         const style = { prefix: text.slice(0, match.index), suffix: text.slice(match.index + raw.length), radix, marker,
           upper: /[A-FXBO]/.test(unsigned), plus: raw[0] === '+', width: /^0\d+$/.test(digits) || marker ? digits.length : 0 };
@@ -1117,12 +1174,17 @@
             || blanks.some((item) => item.run.end - item.run.col !== columns))
           return { reason: '相邻数据或已有空白数据格的宽度不一致，无法确定每项时长' };
         if (left.run.slot === right.run.slot) return { reason: '两端为同一个延续数据，无法确定新的数列项' };
-        const ratio = (right.label.value - left.label.value) / step, steps = Math.round(ratio), count = steps - 1 - blanks.length;
+        const difference = seriesDelta(right.label.value, left.label.value);
+        const [a, b] = seriesFraction(difference), [c, d] = seriesFraction(step);
+        if (left.label.style.radix !== 10 && d !== 1n)
+          return { reason: '进制数据的公差不是整数，无法补全' };
+        const numerator = a * d, denominator = b * c;
+        const steps = Number(numerator / denominator), count = steps - 1 - blanks.length;
         if (!Number.isSafeInteger(steps)) return { reason: '等差补全项数超出可计算范围' };
-        if (count < 1 || Math.abs(ratio - steps) > Math.min(1e-7, 32 * Number.EPSILON * Math.max(1, Math.abs(ratio))))
-          return { conflict: true, reason: '两端数值差 ' + format(right.label.value - left.label.value) + ' ÷ 公差 '
-            + format(step) + ' = ' + format(ratio) + ' 项间距，扣除 1 个间距和 ' + blanks.length + ' 个已有空白数据格后 | 需补 '
-            + format(ratio - 1 - blanks.length) + ' 项，不是正整数' };
+        if (count < 1 || numerator % denominator !== 0n)
+          return { conflict: true, reason: '两端数值差 ' + difference + ' ÷ 公差 '
+            + step + ' = ' + seriesValue(numerator, denominator) + ' 项间距，扣除 1 个间距和 ' + blanks.length + ' 个已有空白数据格后 | 需补 '
+            + seriesValue(numerator - BigInt(1 + blanks.length) * denominator, denominator) + ' 项，不是正整数' };
         const cellDuration = columns * period, duration = count * cellDuration;
         if (!Number.isFinite(duration) || !(duration > 0) || !Number.isSafeInteger(count * columns))
           return { reason: '等差补全项数或时长超出可计算范围' };
@@ -1155,20 +1217,21 @@
           const other = section[i];
           if (other.run.gap || !other.label) continue;
           const before = direction < 0 ? other : current, after = direction < 0 ? current : other;
-          const step = (after.label.value - before.label.value) / distance;
+          if (!Number.isSafeInteger(distance)) return null;
+          const step = seriesDelta(after.label.value, before.label.value, distance);
           const evidence = { step, columns, before: before.run.value, after: after.run.value, distance, side: direction < 0 ? 'left' : 'right' };
           const preceding = section[i + direction];
           if (distance === 1 && preceding?.label && !preceding.run.gap && preceding.run.end - preceding.run.col === columns
-              && nearNumber(direction < 0 ? other.label.value - preceding.label.value : preceding.label.value - other.label.value, step)) {
+              && seriesDelta(preceding.label.value, other.label.value, direction) === step) {
             evidence.confirmation = direction < 0 ? { before: preceding.run.value, after: other.run.value, distance: 1 }
               : { before: other.run.value, after: preceding.run.value, distance: 1 };
           }
           if (distance > 1) {
             const beyond = section[i + direction];
             const earlier = beyond && beyond.label && !beyond.run.gap
-              ? direction < 0 ? other.label.value - beyond.label.value : beyond.label.value - other.label.value : undefined;
+              ? seriesDelta(beyond.label.value, other.label.value, direction) : undefined;
             const confirmed = crossed.map((series) => series.step).concat(earlier === undefined ? [] : [earlier]);
-            if (confirmed.some((value) => !nearNumber(value, step))) {
+            if (confirmed.some((value) => value !== step)) {
               evidence.reason = '更远处已知等差公差与本段端点不一致，不能跨过该变化沿推断';
               evidence.conflict = true;
             }
@@ -1178,7 +1241,7 @@
         return null;
       }
       rows.forEach((row) => {
-        if (!row.supported || invalidRows.has(row.index)) return;
+        if (!row.supported || !row.gaps.length || invalidRows.has(row.index)) return;
         const labels = new Map(); let section = [], sectionKey = null;
         function flushSection() {
           if (!section.length) return;
@@ -1220,27 +1283,27 @@
         gap.seriesReason = '数据文本不足以确定等差公差和每项宽度';
         const evidence = [neighbouringStep(entry, previousIndex, -1), neighbouringStep(entry, rightIndex, 1)].filter(Boolean);
         gap.seriesAlternatives = evidence.map((item) => Object.assign({ kind: 'series', side: item.side,
-          label: '等差序列（' + item.before + ' → ' + item.after + '，公差 ' + format(item.step)
+          label: '等差序列（' + item.before + ' → ' + item.after + '，公差 ' + item.step
             + (item.distance > 1 ? '，跨度 ' + item.distance + ' 项' : '') + '）' },
         seriesSize(left, right, blanks, item, row.period)));
         if (!evidence.length) continue;
         const makeCandidate = (index) => {
           const { step, columns } = evidence[index], { duration, count, cellDuration } = gap.seriesAlternatives[index];
           const beforeCount = blanks.filter((item) => item.run.col < gap.col).length;
-          const fills = blanks.map((item, index) => ({ run: item.run, value: seriesLabel(left.label.value
-            + step * (index + 1 + (item.run.col > gap.col ? count : 0)), left.label.style) }));
-          return { gap, duration, fills, series: { first: left.label.value + step * (beforeCount + 1), step, count, cellDuration,
+          const fills = blanks.map((item, index) => ({ run: item.run, value: seriesLabel(seriesOffset(left.label.value,
+            step, index + 1 + (item.run.col > gap.col ? count : 0)), left.label.style) }));
+          return { gap, duration, fills, series: { first: seriesOffset(left.label.value, step, beforeCount + 1), step, count, cellDuration,
             before: left.run.value, after: right.run.value, style: left.label.style, filledCount: fills.length,
-            evidence: evidence.filter((item, i) => !gap.seriesAlternatives[i].reason && nearNumber(item.step, step)
+            evidence: evidence.filter((item, i) => !gap.seriesAlternatives[i].reason && item.step === step
               && item.columns === columns).flatMap(({ before, after, distance, confirmation }) =>
                 (confirmation ? [confirmation] : []).concat({ before, after, distance })) } };
         };
         const { step, columns } = evidence[0];
-        const stepMismatch = evidence.some((item) => !nearNumber(item.step, step));
+        const stepMismatch = evidence.some((item) => item.step !== step);
         if (stepMismatch || evidence.some((item) => item.columns !== columns)) {
           gap.seriesSummary = stepMismatch ? '两侧公差不一致' : '数据格宽度不一致';
           gap.seriesReason = stepMismatch ? '两侧相邻数据的公差不一致：' + evidence.map((item) => item.before + ' → ' + item.after
-            + ' 的公差为 ' + format(item.step)).join('；') : '相邻数据或已有空白数据格的宽度不一致，无法确定每项时长';
+            + ' 的公差为 ' + item.step).join('；') : '相邻数据或已有空白数据格的宽度不一致，无法确定每项时长';
           const viable = gap.seriesAlternatives.map((item, index) => item.reason ? -1 : index).filter((index) => index >= 0);
           if (viable.length === 1) {
             const candidate = makeCandidate(viable[0]);
@@ -1716,11 +1779,14 @@
         edge.status = issues.some((item) => item.kind === 'conflict' && item.edges.includes(edge.index)) ? 'conflict'
           : edge.invalid || edge.timing.kind === 'unknown' || edge.start === null || edge.end === null ? 'unknown' : 'ok';
       });
+      // Report broken links without reintroducing deleted rows or using a
+      // remaining endpoint as a timing anchor.
+      for (const reason of skippedEdges) issue('unknown', reason, []);
       const result = { rows, gaps, edges, issues, minimum, maximum, viewMinimum, viewMaximum, tolerance, config, parameterConversions: globalConversions };
       if (originalRows) result.originalRows = originalRows;
       return result;
     }
-    return { analyze, parseDelay, edgeParts, format, seriesLabel };
+    return { analyze, parseDelay, edgeParts, format, seriesLabel, seriesSample };
   }
   global.createVisualWaveDromTimingEngine = createTimingEngine;
   global.VisualWaveDromTimingCore = createTimingEngine();

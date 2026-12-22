@@ -140,6 +140,141 @@
     });
     return wrapper;
   }
+  // One placeholder per off-screen block keeps the native scrollbar and
+  // table headers. The model, not the mounted inputs, owns the visible order.
+  function rowWindow(body, mount, release) {
+    const blocks = [], live = new Set();
+    let visible = [];
+    function detach(view) {
+      view.line.remove(); view.line.replaceChildren();
+      release(view);
+    }
+    function spacer(block) {
+      block.gap.hidden = !block.shown.length;
+      block.gap.style.height = block.shown.reduce((h, view) => h + (view.height || 48), 0) + 'px';
+    }
+    function pinned(block) {
+      return block.rows.some(({ line }) => line.contains(document.activeElement)
+        || line.classList.contains('parameter-row-dragging') || line.classList.contains('parameter-append-row'));
+    }
+    function show(block) {
+      if (!block || live.has(block)) return;
+      const fragment = document.createDocumentFragment();
+      for (const view of block.shown || block.rows) { mount(view); fragment.append(view.line); }
+      block.gap.hidden = true;
+      block.gap.before(fragment);
+      live.add(block);
+    }
+    function add(view, important) {
+      let block = blocks.at(-1);
+      if (!block || block.rows.length === 20) {
+        const gap = document.createElement('tr');
+        gap.setAttribute('aria-hidden', 'true');
+        body.append(gap);
+        block = { rows: [], gap };
+        blocks.push(block);
+      }
+      view.block = block;
+      if (important || blocks.length === 1) show(block);
+      block.rows.push(view);
+      if (live.has(block)) { mount(view); block.gap.before(view.line); }
+    }
+    function remove(view) {
+      const block = view.block;
+      block.rows.splice(block.rows.indexOf(view), 1);
+      if (!block.rows.length) {
+        live.delete(block);
+        blocks.splice(blocks.indexOf(block), 1);
+        block.gap.remove();
+      }
+    }
+    function filter() {
+      visible = [];
+      for (const block of blocks) {
+        const before = block.shown;
+        block.shown = block.rows.filter(view => !view.line.hidden);
+        if (block.shown.length) visible.push(block);
+        if (live.has(block) && before && !pinned(block)
+          && (before.length !== block.shown.length || before.some((view, i) => block.shown[i] !== view))) {
+          for (const view of block.rows) if (view.line.parentNode) detach(view);
+          live.delete(block);
+        }
+        if (!live.has(block)) spacer(block);
+        else {
+          let next = block.gap;
+          for (let i = block.shown.length - 1; i >= 0; i--) {
+            const view = block.shown[i];
+            if (!view.line.parentNode) { mount(view); next.before(view.line); }
+            next = view.line;
+          }
+        }
+      }
+    }
+    function update(bounds, added) {
+      if (!visible.length || !body.getClientRects().length) return;
+      const pad = Math.max(400, bounds.height * .75);
+      function firstBelow(y) {
+        let low = 0, high = visible.length;
+        while (low < high) {
+          const mid = (low + high) >>> 1, block = visible[mid];
+          const last = live.has(block) ? block.shown.at(-1).line : block.gap;
+          if (last.getBoundingClientRect().bottom <= y) low = mid + 1;
+          else high = mid;
+        }
+        return low;
+      }
+      const start = firstBelow(bounds.top - pad), end = firstBelow(bounds.bottom + pad);
+      const removing = [];
+      for (const block of live) {
+        const first = block.shown[0]?.line, last = block.shown.at(-1)?.line;
+        if (first && last.getBoundingClientRect().bottom >= bounds.top - pad * 2
+          && first.getBoundingClientRect().top <= bounds.bottom + pad * 2) continue;
+        // Focus and pointer capture must survive scroll, even across the whole table.
+        if (pinned(block)) continue;
+        for (const view of block.shown) view.height = view.line.getBoundingClientRect().height;
+        removing.push(block);
+      }
+      for (const block of removing) {
+        spacer(block);
+        for (const view of block.rows) if (view.line.parentNode) detach(view);
+        live.delete(block);
+      }
+      for (let i = start; i <= end && i < visible.length; i++) {
+        const block = visible[i];
+        if (!live.has(block)) {
+          show(block);
+          added.push(...block.shown);
+        }
+      }
+    }
+    return {
+      add, remove, update, filter,
+      prepareTab(target, back) {
+        if (!visible.length || body.closest('details:not([open])')) return;
+        // Let the browser choose the next focusable control, but ensure
+        // the logical neighbour is present even after scrolling focus away.
+        if (!body.contains(target)) {
+          const order = target.compareDocumentPosition(body);
+          if (order & (back ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING))
+            show(visible.at(back ? -1 : 0));
+          return;
+        }
+        const line = target.closest('tr');
+        for (const block of live) {
+          if (block.shown.at(back ? 0 : -1)?.line !== line) continue;
+          show(visible[visible.indexOf(block) + (back ? -1 : 1)]);
+          break;
+        }
+      },
+      show(view) { show(view.block); },
+      folded() { return !!body.closest('details:not([open])'); },
+      restore(saved) {
+        if (body.closest('.parameter-reference-section')?.dataset.referenceId !== saved.section) return;
+        const block = visible.find(b => b.shown.some(view => view.row.id === saved.row && view.source?.id === saved.source));
+        show(block);
+      }
+    };
+  }
   function attach(api) {
     const { table, toolbar, button, element } = api;
     toolbar.append(button('引用参数表', api.references));
@@ -155,27 +290,64 @@
     const references = element('div', 'parameter-reference-sections'); api.scroller.append(references);
     const expandedUnused = new Set();
     const drafts = new Map();
-    let signature = '', editors = [], rowViews = [], resizeFrame = 0;
+    let signature = '', rowViews = [], resizeFrame = 0;
+    const windows = new Set();
+    const referenceWindows = [];
+    function updateWindows(fullResize) {
+      const { scroller } = api;
+      if (!windows.size) {
+        if (fullResize) resizeTextareas(scroller.querySelectorAll('.parameter-cell textarea'));
+        return;
+      }
+      const bounds = scroller.getBoundingClientRect();
+      if (!bounds.height) return;
+      const bottom = scroller.scrollTop > 0 && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+      // Browsers differ in whether they compensate for a placeholder above
+      // the viewport growing into multiline rows. Correct only residual drift.
+      const middle = !bottom && scroller.scrollTop > 0 && document.elementFromPoint(
+        bounds.left + scroller.clientWidth / 2, bounds.top + scroller.clientHeight / 2
+      )?.closest('tbody tr');
+      const anchor = middle && scroller.contains(middle) && middle.cells.length ? middle : null;
+      const top = anchor?.getBoundingClientRect().top;
+      const added = [];
+      for (const rows of windows) rows.update(bounds, added);
+      if (fullResize) resizeTextareas(scroller.querySelectorAll('.parameter-cell textarea'));
+      else if (added.length) resizeTextareas(added.flatMap(view => Array.from(view.line.querySelectorAll('textarea'))));
+      if (bottom && (added.length || fullResize)) scroller.scrollTop = scroller.scrollHeight;
+      else if (added.length && anchor?.isConnected) {
+        const delta = anchor.getBoundingClientRect().top - top;
+        if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
+      }
+    }
+    const scroll = () => updateWindows(false);
+    function filterWindows() {
+      for (const rows of windows) rows.filter();
+      queueResize();
+    }
+    api.scroller.addEventListener('scroll', scroll, { passive: true });
     const matchesSelection = (view, selection) => selection?.source === view.source && selection.path[0] === view.path[0];
-    const isVisible = (view) => !view.line.hidden && !view.line.closest('details:not([open])');
+    const isVisible = (view) => !view.line.hidden && !(view.windowed ? view.windowed.folded() : view.line.closest('details:not([open])'));
     function select(view, event) {
       api.selectReference(view, event, () => rowViews.filter((item) =>
         !item.draft && item.source === view.source && item.path[0] === view.path[0] && isVisible(item)
       ).map((item) => item.row));
     }
+    function paintSelection(view, selection) {
+      if (!view.handle) return;
+      const selected = !view.draft && matchesSelection(view, selection) && selection.rows.has(view.row);
+      view.line.classList.toggle('selected', selected);
+      view.line.setAttribute('aria-selected', String(selected));
+      view.handle.setAttribute('aria-pressed', String(selected));
+    }
     function syncSelection() {
       const selection = api.referenceSelection();
-      rowViews.forEach((view) => {
-        const selected = !view.draft && matchesSelection(view, selection) && selection.rows.has(view.row);
-        view.line.classList.toggle('selected', selected);
-        view.line.setAttribute('aria-selected', String(selected));
-        view.handle.setAttribute('aria-pressed', String(selected));
-      });
+      rowViews.forEach(view => paintSelection(view, selection));
     }
     function resize(input) { resizeTextareas([input]); }
     function queueResize() {
       if (!resizeFrame) resizeFrame = requestAnimationFrame(() => {
-        resizeFrame = 0; resizeTextareas(api.scroller.querySelectorAll('.parameter-cell textarea'));
+        resizeFrame = 0;
+        updateWindows(true);
       });
     }
     let lastWidth = -1;
@@ -188,13 +360,32 @@
     global.addEventListener('vwd-ui-font-change', queueResize);
     function refresh() {
       const columns = api.tables(), sections = M.referenceSections(api.rawTables(), table.id, columns);
+      // Row IDs are unique only within the original table. Index each source
+      // once per refresh, including rows reached through nested references.
+      const sources = new Map(api.rawTables().map(source => [source.id, source]));
+      const indexes = new Map();
+      function rowIndex(target, origin, key) {
+        if (!target) return;
+        if (!indexes.has(target)) {
+          const byOwner = new Map();
+          target.rows.forEach((row, i) => {
+            const owner = row.referenceSource?.tableId || target.id;
+            if (!byOwner.has(owner)) byOwner.set(owner, new Map());
+            byOwner.get(owner).set(row.id, i);
+          });
+          indexes.set(target, byOwner);
+        }
+        return indexes.get(target).get(origin)?.get(key);
+      }
       const next = JSON.stringify(sections.map((section) => [section.reference, section.source?.name, section.missingRows,
         section.rows.map((entry) => [entry.row.id, entry.row.referenceSource?.tableId, entry.used, entry.winner?.referencePath]) ]));
       if (next !== signature) {
         const focused = document.activeElement;
         const focus = references.contains(focused) ? api.captureFocus(focused) : null;
         const top = api.scroller.scrollTop;
-        signature = next; references.replaceChildren(); editors = []; rowViews = [];
+        referenceWindows.forEach(rows => windows.delete(rows));
+        referenceWindows.length = 0;
+        signature = next; references.replaceChildren(); rowViews = [];
         sections.forEach((section, index) => {
           const { source, reference } = section;
           const band = element('section', 'parameter-reference-section'); band.dataset.referenceId = reference.tableId;
@@ -211,36 +402,50 @@
               const list = element('table', 'parameter-grid parameter-reference-grid'), head = element('thead'), labels = element('tr');
               if (appendOnly) {
                 const columns = element('colgroup');
-                ['28%', '27%', '45%'].forEach((width) => { const column = element('col'); column.style.width = width; columns.append(column); });
+                columns.append(element('col'), element('col'), element('col'));
                 list.append(columns);
               } else {
                 ['变量名 name', '变量值 val', '变量说明 description'].forEach((label) => { const th = element('th', '', label); th.scope = 'col'; labels.append(th); }); head.append(labels); list.append(head);
               }
               const body = element('tbody');
+              const windowed = entries.length > 256 && rowWindow(body, mount, view => {
+                view.editors = view.handle = view.jump = null;
+              });
+              if (windowed) { windows.add(windowed); referenceWindows.push(windowed); }
+              const selection = api.referenceSelection();
               entries.forEach((entry) => {
                 const origin = entry.row.referenceSource?.tableId || source.id;
-                const original = api.sourceTable(origin), draft = appendOnly;
-                const row = draft ? entry.row : original?.rows.find((row) => row.id === entry.row.id);
+                const original = sources.get(origin), draft = appendOnly;
+                const position = draft ? original.rows.length : rowIndex(original, origin, entry.row.id);
+                const row = draft ? entry.row : original?.rows[position];
                 if (!original || !row) return;
                 const line = element('tr', draft ? 'parameter-append-row parameter-reference-append-row' : muted ? 'parameter-reference-unused' : '');
                 if (!draft) line.dataset.referenceRowId = entry.row.id;
                 const path = [reference.tableId, ...(entry.row.referencePath || [])];
-                const view = { row, line, source: original, path, draft };
+                const view = { row, line, source: original, table: original, path, draft, position, origin, sourceId: source.id, muted, windowed };
                 rowViews.push(view);
                 line.addEventListener('click', () => select(view));
                 line.addEventListener('focusin', (event) => {
                   if (event.target.matches('[data-parameter-field]')) select(view);
                 });
                 if (muted) line.title = '未使用：' + (entry.winner?.referencePath ? '上方引用表' : '本表') + ' 已定义同名变量';
+                if (windowed) windowed.add(view, matchesSelection(view, selection) && selection.anchor === row);
+                else { mount(view); body.append(line); }
+              });
+              if (windowed) windowed.filter();
+              list.append(body); return list;
+              function mount(view) {
+                const { row, line, source: original, path, draft, position, origin } = view;
+                view.editors = [];
                 ['name', 'val', 'description'].forEach((field) => {
                   const td = element('td'), box = element('div', 'parameter-cell' + (field === 'val' ? ' parameter-value-cell' : ''));
                   const input = element(field === 'name' ? 'input' : 'textarea'); input.spellcheck = false; if (field !== 'name') input.rows = 1;
-                  input.dataset.parameterField = field; input.dataset.referenceSourceId = origin; input.dataset.referenceRowId = entry.row.id;
-                  input.setAttribute('aria-label', source.name + ' / ' + (draft ? '空白录入行' : entry.row.name) + ' / ' + field);
+                  input.dataset.parameterField = field; input.dataset.referenceSourceId = origin; input.dataset.referenceRowId = row.id;
+                  input.setAttribute('aria-label', source.name + ' / ' + (draft ? '空白录入行' : row.name) + ' / ' + field);
                   if (field === 'name') {
                     const jump = draft ? button('空白录入行', () => {}, 'external') : api.jumpButton(view, original);
                     if (draft) { jump.disabled = true; jump.classList.add('parameter-reference-jump'); }
-                    const index = draft ? original.rows.length + 1 : original.rows.indexOf(row) + 1;
+                    const index = position + 1;
                     const handle = button(draft ? '空白录入行' : '选中 ' + original.name + ' 第 ' + index + ' 行', (event) => {
                       event.stopPropagation(); select(view, event);
                     });
@@ -276,19 +481,30 @@
                   });
                   input.addEventListener('beforeinput', (event) => { if (['historyUndo', 'historyRedo'].includes(event.inputType)) { event.preventDefault(); api.history(event.inputType === 'historyRedo'); } });
                   if (field === 'val') box.append(formulaEditor(input, (value) =>
-                    api.formulaReferenceTokens(value, draft ? origin : muted ? source.id : table.id, row)), error);
+                    api.formulaReferenceTokens(value, draft ? origin : muted ? source.id : table.id, row, origin)), error);
                   else box.append(input);
                   td.append(box); line.append(td);
-                  if (!draft) editors.push({ input, error, field, rowId: entry.row.id, origin, sourceId: source.id, muted, line });
-                }); body.append(line);
-              }); list.append(body); return list;
+                  if (!draft) view.editors.push({ input, error, field });
+                });
+                paintSelection(view, api.referenceSelection());
+                if (view.result) renderReference(view);
+              }
             }
             const used = section.rows.filter((entry) => entry.used), unused = section.rows.filter((entry) => !entry.used);
             if (used.length) band.append(buildGrid(used, false));
             if (unused.length) {
               const details = element('details', 'parameter-reference-unused-group'); details.open = expandedUnused.has(source.id);
               details.append(element('summary', '', '未使用变量（' + unused.length + '）'), buildGrid(unused, true));
-              details.addEventListener('toggle', () => { if (details.open) expandedUnused.add(source.id); else expandedUnused.delete(source.id); queueResize(); }); band.append(details);
+              details.addEventListener('toggle', () => {
+                if (!details.isConnected) return;
+                if (details.open) expandedUnused.add(source.id);
+                else {
+                  expandedUnused.delete(source.id);
+                  retainSelection(isVisible);
+                }
+                queueResize();
+              });
+              band.append(details);
             }
             if (!section.rows.length) band.append(element('p', 'parameter-empty', '暂无可用的引用变量'));
             const original = api.sourceTable(source.id);
@@ -304,51 +520,67 @@
         if (focus && !focused.isConnected) api.restoreFocus(references, focus);
       }
       const byId = new Map(columns.map((column) => [column.id, column])), contexts = new Map();
-      editors.forEach((editor) => {
-        const { input, error, field, rowId, origin, muted, sourceId } = editor;
-        const target = byId.get(muted ? sourceId : table.id), row = target?.rows.find((row) => row.id === rowId && (muted || row.referencePath?.[0] === sourceId));
-        const original = api.sourceTable(origin)?.rows.find((row) => row.id === rowId);
-        if (!original || !row) return;
-        input.setAttribute('aria-label', (byId.get(sourceId)?.name || sourceId) + ' / ' + original.name + ' / ' + field);
+      rowViews.forEach((view) => {
+        if (view.draft) return;
+        const { origin, muted, sourceId } = view;
+        const target = byId.get(muted ? sourceId : table.id);
+        const row = target?.rows[rowIndex(target, origin, view.row.id)];
+        if (!row) return;
         if (!contexts.has(target.id)) contexts.set(target.id, { stack: [], values: new Map() });
-        const result = field === 'val' ? api.resolve(target, row, contexts.get(target.id)) : null;
-        if (document.activeElement !== input) input.value = result ? result.val : M.raw(original[field]);
-        input.classList.toggle('parameter-formula-value', !!result?.formula && !result.error);
-        input.classList.toggle('parameter-negative-value', !!result && !result.error && !result.symbolic && Number.isFinite(Number(result.val)) && Number(result.val) < 0);
-        input.setAttribute('aria-invalid', String(!!result?.error));
-        input.title = (result?.error || (result?.formula ? '公式：' + result.rawVal + '\n' : '')) + '编辑源表：' + (api.sourceTable(origin)?.name || origin);
-        error.textContent = result?.error || ''; error.hidden = !result?.error;
-        if (field === 'val') { editor.line.dataset.value = result.val; editor.line.dataset.rawValue = result.rawVal; editor.line.dataset.valueError = result.error; editor.line.dataset.valueSymbolic = result.symbolic ? 'true' : ''; }
+        view.result = api.resolve(target, row, contexts.get(target.id));
+        view.sourceName = byId.get(sourceId)?.name || sourceId;
+        if (view.editors) renderReference(view);
       });
       syncSelection();
       queueResize();
     }
+    function renderReference(view) {
+      const { row: original, source, origin } = view;
+      view.editors.forEach(({ input, error, field }) => {
+        input.setAttribute('aria-label', view.sourceName + ' / ' + original.name + ' / ' + field);
+        const result = field === 'val' ? view.result : null;
+        if (document.activeElement !== input) input.value = result ? result.val : M.raw(original[field]);
+        input.classList.toggle('parameter-formula-value', !!result?.formula && !result.error);
+        input.classList.toggle('parameter-negative-value', !!result && !result.error && !result.symbolic && Number.isFinite(Number(result.val)) && Number(result.val) < 0);
+        input.setAttribute('aria-invalid', String(!!result?.error));
+        input.title = (result?.error || (result?.formula ? '公式：' + result.rawVal + '\n' : '')) + '编辑源表：' + (source.name || origin);
+        error.textContent = result?.error || ''; error.hidden = !result?.error;
+      });
+    }
     function filterReferences(test) {
       let revealed = false;
-      references.querySelectorAll('tbody tr').forEach((line) => {
-        if (line.classList.contains('parameter-reference-append-row')) return;
-        const name = line.querySelector('[data-parameter-field="name"]')?.value || '';
+      const filter = api.filters.name.trim().toLowerCase();
+      rowViews.forEach(({ draft, row, line, result }) => {
+        if (draft) return;
         const wasHidden = line.hidden;
-        line.hidden = !name.toLowerCase().includes(api.filters.name.trim().toLowerCase()) || !test({ val: line.dataset.value || '', rawVal: line.dataset.rawValue || '', error: line.dataset.valueError || '', symbolic: !!line.dataset.valueSymbolic });
+        line.hidden = !M.raw(row.name).toLowerCase().includes(filter) || !test(result);
         if (wasHidden && !line.hidden) revealed = true;
       });
-      const selection = api.referenceSelection();
-      if (selection?.rows.size) {
-        const retained = rowViews.filter((view) => !view.line.hidden && matchesSelection(view, selection)
-          && selection.rows.has(view.row)).map((view) => view.row);
-        api.retainReferenceSelection(retained);
-      }
+      retainSelection((view) => !view.line.hidden);
       if (revealed) queueResize();
     }
-    return { refresh, filterReferences, syncSelection, referenceJumpViews: () => rowViews.filter((view) => view.jump),
+    function retainSelection(visible) {
+      const selection = api.referenceSelection();
+      if (!selection?.rows.size) return;
+      const retained = rowViews.filter((view) => matchesSelection(view, selection)
+        && selection.rows.has(view.row) && visible(view)).map((view) => view.row);
+      api.retainReferenceSelection(retained);
+    }
+    return { refresh, queueResize, filterReferences, syncSelection, referenceJumpViews: () => rowViews.filter((view) => !view.draft),
+      addWindow(rows) { windows.add(rows); },
+      filterWindows,
+      prepareTab(target, back) { for (const rows of windows) rows.prepareTab(target, back); },
+      restore(saved) { for (const rows of windows) rows.restore(saved); },
       focusReferenceRow(view) {
         const current = rowViews.find((item) => item.row === view.row && matchesSelection(item, view) && isVisible(item));
+        if (current?.windowed) current.windowed.show(current);
         current?.handle.focus({ preventScroll: true });
       },
       visible: (view, test) => test(view.valueResult), clearFilters() {}, dispose() {
       cancelAnimationFrame(resizeFrame); if (observer) observer.disconnect();
+      api.scroller.removeEventListener('scroll', scroll);
       global.removeEventListener('resize', queueResize); global.removeEventListener('vwd-ui-font-change', queueResize);
     } };
   }
-  global.VWDParameterMatrixView = Object.freeze({ attach, resizeTextareas, formulaEditor });
+  global.VWDParameterMatrixView = Object.freeze({ attach, resizeTextareas, formulaEditor, rowWindow });
 })(window);

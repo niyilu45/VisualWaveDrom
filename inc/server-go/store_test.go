@@ -23,6 +23,43 @@ func testLibrary(content string) waveLibrary {
 	}
 }
 
+func TestDirectoryPatchGuardsStaleWindowsAndReplay(t *testing.T) {
+	store := newSQLiteStore()
+	file := t.TempDir() + "/tree.sqlite"
+	lib := testLibrary(`{"signal":[]}`)
+	if err := store.writeLibrary(file, lib); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]any{"directories": lib.Directories, "rootDocuments": lib.RootDocuments}
+	first := map[string]any{
+		"expectedDirectoryState": base,
+		"directories": []any{map[string]any{
+			"id": "a", "label": "甲", "documents": []any{"wave-one"}, "children": []any{},
+		}},
+		"rootDocuments": []any{},
+	}
+	for i := 0; i < 2; i++ {
+		if result, err := store.patchLibraryState(file, first); err != nil || result.Status != 200 {
+			t.Fatalf("write or replay %d: %#v %v", i, result, err)
+		}
+	}
+	stale := map[string]any{
+		"expectedDirectoryState": base, "rootDocuments": []any{"wave-two"},
+		"documents":                []any{map[string]any{"name": "wave-two", "content": `{"signal":[]}`}},
+		"deletedDocuments":         []any{"wave-one"},
+		"deletedDocumentRevisions": map[string]any{"wave-one": 0},
+	}
+	if result, err := store.patchLibraryState(file, stale); err != nil || result.Status != 409 || result.Error != "Wave directory conflict" {
+		t.Fatalf("stale write: %#v %v", result, err)
+	}
+	saved, err := store.readLibrary(file, false)
+	if err != nil || !reflect.DeepEqual(saved.Directories, first["directories"]) ||
+		!reflect.DeepEqual(saved.RootDocuments, first["rootDocuments"]) || len(saved.Documents) != 1 ||
+		saved.Documents[0]["name"] != "wave-one" {
+		t.Fatalf("stale save changed library: %#v %v", saved, err)
+	}
+}
+
 func TestSQLiteStoreRoundTripAndRevision(t *testing.T) {
 	store := newSQLiteStore()
 	filePath := t.TempDir() + "/library.sqlite"
@@ -111,6 +148,101 @@ func TestPatchLibraryStateAddsAndDeletesDocuments(t *testing.T) {
 	}
 }
 
+func TestPatchLibraryStateRejectsStaleDeletion(t *testing.T) {
+	store := newSQLiteStore()
+	filePath := t.TempDir() + "/library.sqlite"
+	lib := testLibrary(`{"title":"Newer","signal":[]}`)
+	lib.Documents[0]["revision"] = 2
+	if err := store.writeLibrary(filePath, lib); err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]any{"wave-one": float64(1)}
+	payload := map[string]any{
+		"deletedDocuments":         []any{"wave-one"},
+		"deletedDocumentRevisions": expected,
+		"rootDocuments":            []any{"wave-two"},
+		"documents": []any{map[string]any{
+			"name": "wave-two", "content": `{"signal":[]}`, "revision": 0,
+		}},
+	}
+	result, err := store.patchLibraryState(filePath, payload)
+	if err != nil || result.Status != 409 || result.WaveID != "wave-one" {
+		t.Fatalf("expected deletion conflict, got %#v, %v", result, err)
+	}
+	current, err := store.readLibrary(filePath, false)
+	if err != nil || len(current.Documents) != 1 || current.Documents[0]["name"] != "wave-one" ||
+		!reflect.DeepEqual(current.RootDocuments, lib.RootDocuments) {
+		t.Fatalf("conflicting patch modified library: %#v, %v", current, err)
+	}
+	expected["wave-one"] = float64(2)
+	result, err = store.patchLibraryState(filePath, payload)
+	if err != nil || result.Status != 200 {
+		t.Fatalf("matching revision should delete: %#v, %v", result, err)
+	}
+	delete(payload, "documents")
+	result, err = store.patchLibraryState(filePath, payload)
+	if err != nil || result.Status != 200 {
+		t.Fatalf("replaying an acknowledged deletion must be safe: %#v, %v", result, err)
+	}
+}
+
+func TestRestoredDocumentRejectsOldRevisionsAcrossSaveAs(t *testing.T) {
+	s := newSQLiteStore()
+	dir := t.TempDir()
+	path := dir + "/original.sqlite"
+	lib := testLibrary(`{"title":"Restored","signal":[]}`)
+	lib.Documents[0]["revision"] = 7
+	if err := s.writeLibrary(path, lib); err != nil {
+		t.Fatal(err)
+	}
+	draft := draftLibraryPath(dir, "restore", path)
+	if err := s.copyLibrary(path, draft); err != nil {
+		t.Fatal(err)
+	}
+	remove := func(rev int) map[string]any {
+		return map[string]any{
+			"deletedDocuments":         []any{"wave-one"},
+			"deletedDocumentRevisions": map[string]any{"wave-one": rev},
+			"rootDocuments":            []any{},
+		}
+	}
+	for rev := 7; rev <= 8; rev++ {
+		result, err := s.patchLibraryState(draft, remove(rev))
+		if err != nil || result.Status != 200 {
+			t.Fatalf("delete at %d: %#v, %v", rev, result, err)
+		}
+		result, err = s.patchLibraryState(draft, map[string]any{
+			"documents": []any{lib.Documents[0]},
+		})
+		if err != nil || result.Status != 409 || result.WaveID != "wave-one" {
+			t.Fatalf("exit save recreated a deleted document: %#v, %v", result, err)
+		}
+		if rev == 7 {
+			saved := dir + "/copy.sqlite"
+			if err := s.copyLibraryWithIdentity(draft, saved, "new-identity"); err != nil {
+				t.Fatal(err)
+			}
+			draft = saved
+		}
+		result, err = s.patchLibraryState(draft, map[string]any{
+			"documents":     []any{lib.Documents[0]},
+			"rootDocuments": lib.RootDocuments,
+		})
+		if err != nil || result.Status != 200 || len(result.Revisions) != 1 || result.Revisions[0].Revision != rev+1 {
+			t.Fatalf("restore after %d: %#v, %v", rev, result, err)
+		}
+		zero := 0
+		update, err := s.updateDocument(draft, "wave-one", &zero, map[string]any{"content": `{"signal":[]}`})
+		if err != nil || update.Status != 409 {
+			t.Fatalf("stale write: %#v, %v", update, err)
+		}
+		result, err = s.patchLibraryState(draft, remove(rev))
+		if err != nil || result.Status != 409 {
+			t.Fatalf("stale deletion: %#v, %v", result, err)
+		}
+	}
+}
+
 func TestReadingCurrentSchemaDoesNotRewriteDatabase(t *testing.T) {
 	filePath := t.TempDir() + "/library.sqlite"
 	writer := newSQLiteStore()
@@ -137,6 +269,59 @@ func TestReadingCurrentSchemaDoesNotRewriteDatabase(t *testing.T) {
 func quotedJSON(value string) string {
 	data, _ := json.Marshal(value)
 	return string(data)
+}
+
+func TestIncompleteChunkedDocumentCannotReplaceLibrary(t *testing.T) {
+	content := `{"signal":[],"description":` + quotedJSON(strings.Repeat("时\U00020000", documentChunkThreshold/2)) + `}`
+	const original = `{"signal":[],"title":"original"}`
+	for name, statement := range map[string]string{
+		"missing-table": "DROP TABLE vwd_document_chunks",
+		"all":           "DELETE FROM vwd_document_chunks",
+		"middle":        "DELETE FROM vwd_document_chunks WHERE chunk_index=1",
+		"tail":          "DELETE FROM vwd_document_chunks WHERE chunk_index=(SELECT MAX(chunk_index) FROM vwd_document_chunks)",
+		"truncated":     "UPDATE vwd_document_chunks SET content_chunk=substr(content_chunk,1,5) WHERE chunk_index=1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newSQLiteStore()
+			dir := t.TempDir()
+			src, dst := dir+"/from.sqlite", dir+"/to.sqlite"
+			if err := store.writeLibrary(src, testLibrary(content)); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.writeLibrary(dst, testLibrary(original)); err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.open(src, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.Exec(statement)
+			db.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = store.readDocument(src, "wave-one"); err == nil {
+				t.Fatal("incomplete document returned as valid")
+			}
+			if _, err = store.readLibrary(src, false); err == nil {
+				t.Fatal("incomplete bundle returned as valid")
+			}
+			if err = store.copyLibrary(src, dst); err == nil {
+				t.Fatal("incomplete library committed")
+			}
+			doc, err := store.readDocument(dst, "wave-one")
+			if err != nil || doc["content"] != original {
+				t.Fatalf("original content lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestNullDocumentExtras(t *testing.T) {
+	doc := documentFromRow(documentRow{Name: "test", ExtraJSON: "null"}, false, "{}")
+	if doc["name"] != "test" || doc["content"] != "{}" {
+		t.Fatal("null metadata must not discard the document")
+	}
 }
 
 func TestLegacyLibraryReadsAndCopiesWithoutChunkTable(t *testing.T) {

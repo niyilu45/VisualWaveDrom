@@ -91,6 +91,21 @@
       }
     }
 
+    cancelSequence() {
+      if (!this.pending && !this.countBuffer) return;
+      this.clearSequence();
+      this.notify('cancel');
+    }
+
+    resetDocument() {
+      // Keep the explicit yank register, not a partial command from another chart.
+      this.clearSequence();
+      this.lastChange = null;
+      this.mode = 'normal';
+      this.visualKind = '';
+      this.notify('document');
+    }
+
     setPending(value) {
       this.pending = value;
       if (this.pendingTimer !== null) clearTimeout(this.pendingTimer);
@@ -127,7 +142,7 @@
       if (typeof this.options.execute === 'function') {
         result = this.options.execute(action, data);
       }
-      if (!cfg.noRepeat && REPEATABLE_ACTIONS.has(action)) {
+      if (result !== false && !cfg.noRepeat && REPEATABLE_ACTIONS.has(action)) {
         this.lastChange = { action, payload: Object.assign({}, data) };
       }
       this.pending = '';
@@ -155,7 +170,7 @@
       }
 
       if (pending === 'g') {
-        if (key === 'g') return this.execute('move-first', {}, { noRepeat: true });
+        if (key === 'g') return this.execute('move-first', { extend: this.mode === 'visual' }, { noRepeat: true });
         this.clearSequence();
         return false;
       }
@@ -241,6 +256,7 @@
       if (typeof this.options.shouldIgnore === 'function' && this.options.shouldIgnore(event)) return false;
 
       const key = normalizeKey(event);
+      if (['Shift', 'Control', 'Meta', 'Alt', 'AltGraph'].includes(key)) return false;
       const context = this.getContext();
 
       if (key === '<Esc>' || key === '<C-[>') {
@@ -339,7 +355,10 @@
       } else if (key === 'y') {
         this.setPending('y');
       } else if (key === 'x') {
-        this.execute('delete-wave');
+        if (this.mode === 'visual') {
+          this.execute('delete-selection');
+          this.setMode('normal');
+        } else this.execute('delete-wave');
       } else if (key === 'p' || key === 'P') {
         this.execute('paste', { before: key === 'P' });
       } else if (key === 'r') {
@@ -352,15 +371,13 @@
       } else if (key === 't') {
         this.execute('edit-text', {}, { noRepeat: true });
       } else if (key === 'i') {
-        this.execute('insert-start', {}, { noRepeat: true });
-        this.setMode('insert');
+        if (this.execute('insert-start', {}, { noRepeat: true })) this.setMode('insert');
       } else if (key === 'I' || key === 'A') {
-        this.execute(
+        if (this.execute(
           'insert-start',
           { position: key === 'I' ? 'line-start' : 'line-append' },
           { noRepeat: true }
-        );
-        this.setMode('insert');
+        )) this.setMode('insert');
       } else if (key === 'o' || key === 'O') {
         this.execute('new-row', { before: key === 'O' });
       } else if (key === 'J' || key === 'K') {

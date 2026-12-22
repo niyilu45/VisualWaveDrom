@@ -27,19 +27,20 @@
     const status = card.querySelector('output');
     let matches = [], invalid = false;
     let differences = null, loadingDifferences = false, differenceError = '';
+    let syncMessage = '', revision = 0;
 
     function updateSelection() {
       const checked = matches.reduce((count, signal) => count + Number(!draft.has(signal.id)), 0);
       all.disabled = !matches.length;
       all.checked = matches.length > 0 && checked === matches.length;
       all.indeterminate = checked > 0 && checked < matches.length;
-      status.textContent = invalid ? '正则表达式无效' : current?.checked && loadingDifferences ? '正在查询游标 C 处的差异…'
+      status.textContent = syncMessage ? syncMessage : invalid ? '正则表达式无效' : current?.checked && loadingDifferences ? '正在查询游标 C 处的差异…'
         : current?.checked && differenceError ? differenceError : matches.length
         ? '匹配 ' + matches.length + ' 项 · 共勾选 ' + (signals.length - draft.size) + ' 项'
         : '无匹配信号 · 共勾选 ' + (signals.length - draft.size) + ' 项';
     }
 
-    const canApply = () => !invalid && !(current?.checked && (loadingDifferences || differenceError));
+    const canApply = () => !syncMessage && !invalid && !(current?.checked && (loadingDifferences || differenceError));
 
     function render() {
       const pattern = search.value;
@@ -71,18 +72,24 @@
     }
 
     search.addEventListener('input', render);
-    current?.addEventListener('change', async () => {
-      if (!current.checked || differences || loadingDifferences) { render(); return; }
+    async function updateDifferences() {
+      if (syncMessage || !current?.checked || differences || loadingDifferences) { render(); return; }
+      const request = ++revision;
       differenceError = '';
       loadingDifferences = true;
       render();
-      try { differences = new Set(await options.currentDifferences()); }
-      catch (error) { differenceError = error.message || '无法查询当前差异'; }
-      finally {
-        loadingDifferences = false;
-        if (card.open) render();
+      try {
+        const names = await options.currentDifferences();
+        if (request !== revision || !card.open) return;
+        differences = new Set(names);
+      } catch (error) {
+        if (request !== revision || !card.open) return;
+        differenceError = error.message || '无法查询当前差异';
       }
-    });
+      loadingDifferences = false;
+      render();
+    }
+    current?.addEventListener('change', updateDifferences);
     all.addEventListener('change', () => {
       matches.forEach((signal, index) => {
         if (all.checked) draft.delete(signal.id);
@@ -105,6 +112,7 @@
       if (canApply()) { card.close(); apply(draft); }
     });
     card.addEventListener('close', () => {
+      options.onClose?.();
       card.remove();
       button.setAttribute('aria-expanded', 'false');
       button.focus({ preventScroll: true });
@@ -114,6 +122,29 @@
     render();
     card.showModal();
     search.focus();
+    // The source can be reimported from another window while this dialog is open.
+    return {
+      suspend(message = '正在同步比较数据…') {
+        if (!card.open) return;
+        syncMessage = message;
+        revision++;
+        card.querySelector('[type="submit"]').disabled = true;
+        updateSelection();
+      },
+      refresh(nextSignals, remap) {
+        if (!card.open) return;
+        revision++;
+        const next = remap(draft);
+        draft.clear();
+        next.forEach(id => draft.add(id));
+        signals = nextSignals;
+        syncMessage = '';
+        loadingDifferences = false;
+        differences = null;
+        differenceError = '';
+        void updateDifferences();
+      }
+    };
   }
 
   global.VisualWaveDromScopeSignalFilter = { open };

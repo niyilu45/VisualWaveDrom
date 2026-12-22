@@ -49,11 +49,22 @@
       try {
         return await attempt('resolved-blobs', blobs);
       } catch (error) {
-        if (!options.allowHtmlOnly || !blobs['text/html'] || !blobs['image/png']) throw error;
+        if (!blobs['text/html'] || !blobs['image/png']) throw error;
+        if (options.allowPngText && blobs['text/plain']) {
+          return attempt('png-text', {
+            'image/png': blobs['image/png'],
+            'text/plain': blobs['text/plain']
+          });
+        }
+        if (!options.allowHtmlOnly) throw error;
         // The PNG remains embedded in HTML; never downgrade a linked image to a plain PNG.
         const rich = { 'text/html': blobs['text/html'] };
-        if (blobs['text/plain']) rich['text/plain'] = blobs['text/plain'];
-        return attempt('html-image', rich);
+        if (blobs['text/plain']) {
+          try {
+            return await attempt('html-image', { ...rich, 'text/plain': blobs['text/plain'] });
+          } catch (_) { /* Some browsers allow only one clipboard format. */ }
+        }
+        return attempt('html-only', rich);
       }
     }
   }

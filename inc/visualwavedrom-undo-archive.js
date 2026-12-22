@@ -5,6 +5,7 @@
     const owner = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
     let server = /^https?:$/.test(location.protocol);
     let database;
+    let useBuffers = false;
     let nextId = 0;
 
     function openDatabase() {
@@ -23,7 +24,9 @@
         const transaction = db.transaction('snapshots', mode);
         const request = run(transaction.objectStore('snapshots'));
         transaction.oncomplete = () => resolve(request?.result);
-        transaction.onabort = transaction.onerror = () => reject(transaction.error);
+        // The request's error can be available before the transaction aborts.
+        transaction.onerror = event => reject(event.target.error || transaction.error || new Error('Undo archive request failed'));
+        transaction.onabort = () => reject(transaction.error || new Error('Undo archive transaction aborted'));
       });
     }
 
@@ -52,8 +55,20 @@
         if (response.status !== 404) throw new Error('SQLite undo archive: ' + response.status);
         server = false;
       }
-      await queryBrowser('readwrite', store => store.put(blob, key(id)));
-      return { id, gzip, text: typeof content === 'string', bytes: blob.size, server: false };
+      // Some file:// contexts allow IndexedDB but cannot store Blob objects.
+      const record = { id, gzip, text: typeof content === 'string', bytes: blob.size, server: false };
+      if (!useBuffers) {
+        try {
+          await queryBrowser('readwrite', store => store.put(blob, key(id)));
+          return record;
+        } catch (error) {
+          if (error?.name !== 'UnknownError' && error?.name !== 'DataCloneError') throw error;
+          useBuffers = true;
+        }
+      }
+      const bytes = await blob.arrayBuffer();
+      await queryBrowser('readwrite', store => store.put(bytes, key(id)));
+      return record;
     }
 
     async function read(record) {
@@ -64,6 +79,7 @@
         blob = await response.blob();
       } else blob = await queryBrowser('readonly', store => store.get(key(record.id)));
       if (!blob) throw new Error('undo snapshot missing');
+      if (blob instanceof ArrayBuffer) blob = new Blob([blob]);
       const text = record.gzip
         ? await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text()
         : await blob.text();
@@ -79,7 +95,8 @@
       if (database) void queryBrowser('readwrite', store => store.delete(IDBKeyRange.bound(owner + ':', owner + ';'))).catch(() => {});
     }
 
-    root.addEventListener('pagehide', clear);
+    // Back/forward cache retains the undo stack, including its archive handles.
+    root.addEventListener('pagehide', event => { if (!event.persisted) clear(); });
     return { write, read, remove };
   }
 

@@ -58,19 +58,25 @@ func npyCollectionEntryFromPreview(rule collectionPresetPath, match collectionFi
 	if entry.Name, err = normalizeSignalName(entry.Name); err != nil {
 		return rule, entry, err
 	}
-	width := intValue(entry.NPY["arrayLength"], 1)
-	for index := 0; index < width; index++ {
-		names := []string{entry.Name}
-		if entry.ComplexDetected {
-			names = []string{entry.Name + "_I", entry.Name + "_Q"}
-		}
-		for _, name := range names {
-			if width > 1 {
-				name += fmt.Sprintf("_%d", index)
-			}
-			entry.OutputNames = append(entry.OutputNames, name)
-		}
+	shape, _ := entry.NPY["shape"].([]any)
+	width := 1
+	for i := 1; i < len(shape); i++ {
+		width *= intValue(shape[i], 1)
 	}
+	if entry.HasSeq && width < 2 {
+		return rule, entry, errors.New("NPY first-column sequence requires at least two columns")
+	}
+	indexedWidth := (width - 1) * intValue(entry.NPY["firstIndexRows"], 1)
+	if err := entry.setSingleOutputs(collectionSingleLayouts{
+		Automatic: collectionSingleLayout{width, entry.ComplexDetected},
+		Indexed:   collectionSingleLayout{indexedWidth, entry.ComplexDetected},
+	}); err != nil {
+		return rule, entry, err
+	}
+	if entry.HasSeq {
+		width = indexedWidth
+	}
+	entry.NPY["arrayLength"] = width
 	generated := collectionRuleConfig{ImportMode: "single", Parser: "parse_npy_data", Delimiter: "tab", HasSeq: &entry.HasSeq,
 		SchemaHash: collectionSchemaHash("npy", stringValue(entry.NPY["dtype"]), []string{fmt.Sprint(width)})}
 	entry.SchemaHash = generated.SchemaHash

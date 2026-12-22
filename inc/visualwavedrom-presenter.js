@@ -196,7 +196,7 @@
     if (!Array.isArray(signals)) return keys;
     signals.forEach(function (signal) {
       if (Array.isArray(signal)) {
-        collectSignalKeys(signal.slice(1), keys, occurrences);
+        collectSignalKeys(signal, keys, occurrences);
         return;
       }
       if (!signal || typeof signal !== 'object') return;
@@ -361,12 +361,14 @@
       this.notesDirty = false;
       this.notesWindow = null;
       this.notesWindowOpening = false;
+      this.pendingNotesView = null;
       this.copying = false;
       this.copySequence = 0;
       this.gifController = null;
       this.gifResult = null;
       this.gifResultUrl = '';
       this.savedPresentation = '';
+      this.unconfirmedPresentation = null;
       this.savedSignature = null;
       this.saving = false;
       this.savePromise = null;
@@ -387,9 +389,13 @@
       this.drag = null;
       this.renderSequence = 0;
       this.toastTimer = 0;
+      this.fullscreenTimer = 0;
       this.liveTimer = 0;
       this.controlsTimer = 0;
       this.resizeObserver = null;
+      this.resizeFrame = 0;
+      this.titleResizePending = false;
+      this.viewportResizePending = false;
       this.destroyed = false;
       this.boundKeydown = this.handleKeydown.bind(this);
       this.boundFullscreen = this.handleFullscreenChange.bind(this);
@@ -646,7 +652,18 @@
       this.laser = app.querySelector('#presenter-laser');
       if (root.VisualWaveDromPresenterSplit) this.split = root.VisualWaveDromPresenterSplit.create(this);
       this.libraryEl.textContent = this.adapter.libraryName || 'SQLite 波形库';
-      if (document.documentElement.clientWidth < 760) this.workspace.classList.add('notes-collapsed');
+      this.notesMedia = root.matchMedia('(max-width: 760px)');
+      this.onNotesSizeChange = () => {
+        if (this.notesMedia.matches) {
+          this.restoreWideNotes = !this.workspace.classList.contains('notes-collapsed');
+          this.workspace.classList.add('notes-collapsed');
+        } else if (this.restoreWideNotes) {
+          this.workspace.classList.remove('notes-collapsed');
+        }
+        this.updateNotesControls();
+      };
+      this.notesMedia.addEventListener('change', this.onNotesSizeChange);
+      if (this.notesMedia.matches) this.onNotesSizeChange();
       this.updateNotesControls();
       this.updateToolState();
       this.updateSaveControls();
@@ -680,13 +697,19 @@
         this.updateSaveControls();
       });
       this.stepTitleInput.addEventListener('blur', () => this.finishStepTitleEdit(true));
+      this.notesText.addEventListener('pointerdown', () => { this.pendingNotesView = null; });
       this.notesText.addEventListener('input', () => {
+        this.pendingNotesView = null;
         this.notesDirty = true;
         this.saveStepNotes();
       });
       this.textInput.addEventListener('input', () => {
         this.resizeTextEditor();
         this.updateSaveControls();
+      });
+      // WebKit can focus the viewport on mousedown and commit before Cancel's click.
+      this.textActions.addEventListener('mousedown', (event) => {
+        if (event.button === 0 && event.target.closest('button')) event.preventDefault();
       });
       this.textEditor.addEventListener('focusout', (event) => {
         if (event.relatedTarget && !this.textEditor.contains(event.relatedTarget)) this.finishTextEdit(true, false);
@@ -779,17 +802,13 @@
           const titleEntry = entries.find((entry) => entry.target === this.stepTitleInput);
           if (titleEntry && titleEntry.contentRect.width !== this.stepTitleWidth) {
             this.stepTitleWidth = titleEntry.contentRect.width;
-            this.resizeStepTitle();
+            this.titleResizePending = true;
           }
-          if (this.fitMode && this.svg) this.fitToWindow(false);
-          else if (this.svg && entries.some(entry => entry.target.classList.contains('presenter-stage-viewport'))) {
-            this.setScale(this.scale, false);
-          } else this.updateFrozenLabels();
-          if (!this.focusOptions.hidden) this.positionFocusOptions();
-          if (!this.shapeOptions.hidden) this.positionShapeOptions();
-          if (!this.copyOptions.hidden) this.positionCopyOptions();
-          if (!this.settingsOptions.hidden) this.positionSettings();
-          if (this.textEdit) this.positionTextEditor();
+          if (entries.some(entry => entry.target.classList.contains('presenter-stage-viewport'))) {
+            this.viewportResizePending = true;
+          }
+          // Wrapping the title also resizes the observed viewport. Write outside the observer.
+          if (!this.resizeFrame) this.resizeFrame = requestAnimationFrame(() => this.applyPaneResize());
         });
         this.resizeObserver.observe(this.viewport);
         this.resizeObserver.observe(this.focusOptions);
@@ -798,6 +817,21 @@
         this.resizeObserver.observe(this.stepTitleInput);
         this.resizeObserver.observe(this.settingsOptions);
       }
+    }
+
+    applyPaneResize() {
+      this.resizeFrame = 0;
+      if (this.destroyed) return;
+      if (this.titleResizePending) this.resizeStepTitle();
+      if (this.fitMode && this.svg) this.fitToWindow(false);
+      else if (this.svg && this.viewportResizePending) this.setScale(this.scale, false);
+      else this.updateFrozenLabels();
+      this.titleResizePending = this.viewportResizePending = false;
+      if (!this.focusOptions.hidden) this.positionFocusOptions();
+      if (!this.shapeOptions.hidden) this.positionShapeOptions();
+      if (!this.copyOptions.hidden) this.positionCopyOptions();
+      if (!this.settingsOptions.hidden) this.positionSettings();
+      if (this.textEdit) this.positionTextEditor();
     }
 
     bindStageEvents(viewport, overlay) {
@@ -1120,12 +1154,13 @@
       } catch (error) {
         throw new Error('波形 JSON 无法解析：' + error.message);
       }
-      const previousTotal = this.metrics.maxWaveLength || 0;
       this.finishGesture(false);
       this.document = Object.assign({}, rawDocument);
       this.source = source;
       const parameters = root.VisualWaveDromParameters;
-      const resolved = parameters ? parameters.resolve(source) : source;
+      const resolved = this.adapter.resolveRenderSource
+        ? this.adapter.resolveRenderSource(source, rawDocument.content)
+        : (parameters ? parameters.resolve(source) : source);
       this.renderSource = prepareRenderSource(resolved);
       // Keep annotation anchors tied to raw names, not changing parameter values.
       this.rowKeys = collectSignalKeys(source.signal, [], new Map());
@@ -1145,16 +1180,13 @@
       }
 
       const total = Math.max(0, Number(this.metrics.maxWaveLength) || 0);
-      const signalCount = Number(this.metrics.signalCount) || 0;
-      this.keepAnnotationsInSourceBounds(total, signalCount);
-      this.steps.forEach((step) => this.keepAnnotationsInSourceBounds(total, signalCount, step.annotations));
-      this.savedSignature = this.signatureInSourceBounds(this.savedSignature);
-      this.savingSignature = this.signatureInSourceBounds(this.savingSignature);
+      // A live edit can temporarily shorten the source. Clip the rendered view
+      // without rewriting the original step coordinates or the saved baseline.
       this.windowSize = total > MAX_DIRECT_COLUMNS ? Math.min(LARGE_WINDOW_COLUMNS, total) : total;
       if (!this.windowSize) this.windowSize = 1;
-      const maxStart = Math.max(0, total - this.windowSize);
-      this.windowStart = clamp(this.windowStart, 0, maxStart);
-      if (opts.initial || !previousTotal) this.windowStart = 0;
+      // windowStart is the requested step position. createRenderWindow clamps
+      // the visible range independently while a shorter source is being shown.
+      if (opts.initial) this.windowStart = 0;
 
       if (!opts.initial) this.showLiveStatus('正在同步主界面的最新波形...');
       await this.renderWave({ preserveView: !opts.initial });
@@ -1168,7 +1200,6 @@
         try {
           const stored = parsePresentation(rawDocument.presentation);
           this.steps = stored.steps;
-          this.steps.forEach((step) => this.keepAnnotationsInSourceBounds(total, signalCount, step.annotations));
           this.stepIndex = -1;
           this.steps.forEach((step) => step.annotations.marks.forEach((mark) => {
             const match = /^mark-(\d+)$/.exec(mark.id);
@@ -1193,46 +1224,30 @@
       return true;
     }
 
-    keepAnnotationsInSourceBounds(totalColumns, signalCount, annotations) {
-      const state = annotations || this.annotations;
-      if (totalColumns > 0) {
-        ['cursorA', 'cursorB'].forEach((key) => {
-          if (Number.isFinite(state[key])) {
-            state[key] = clamp(state[key], 0, totalColumns);
-          }
-        });
-      }
-      const focus = state.focus;
-      if (focus) {
-        [focus.start, focus.end].forEach((anchor) => {
-          if (!anchor) return;
-          if (totalColumns > 0) anchor.cycle = clamp(anchor.cycle, 0, totalColumns);
-          if (signalCount > 0) anchor.rowIndex = this.resolveAnchorRow(anchor);
-        });
-      }
-    }
-
     createWindowSource() {
       const total = Math.max(0, Number(this.metrics.maxWaveLength) || 0);
       const bigApi = root.VisualWaveDromBigData;
-      if (total > MAX_DIRECT_COLUMNS && bigApi && typeof bigApi.createRenderWindow === 'function') {
+      if ((total > MAX_DIRECT_COLUMNS || this.metrics.sparseCount) && bigApi && typeof bigApi.createRenderWindow === 'function') {
         this.renderWindow = bigApi.createRenderWindow(this.renderSource, {
           start: this.windowStart,
           size: this.windowSize,
           metrics: this.metrics
         });
-        return this.renderWindow.source;
+      } else {
+        this.renderWindow = {
+          source: this.renderSource,
+          start: 0,
+          end: total,
+          size: total,
+          totalColumns: total,
+          maxStart: 0
+        };
       }
-      this.renderWindow = {
-        source: this.renderSource,
-        start: 0,
-        end: total,
-        size: total,
-        totalColumns: total,
-        maxStart: 0
-      };
-      this.windowStart = 0;
-      return this.renderSource;
+      return this.prepareWindowSource(this.renderWindow.source);
+    }
+
+    prepareWindowSource(source) {
+      return this.adapter.prepareWindowSource ? this.adapter.prepareWindowSource(source) : source;
     }
 
     async renderWave(options) {
@@ -1521,8 +1536,9 @@
       const total = Math.max(0, Number(this.metrics.maxWaveLength) || 0);
       if (total <= MAX_DIRECT_COLUMNS) return;
       const maxStart = Math.max(0, total - this.windowSize);
-      const next = clamp(this.windowStart + direction * this.windowSize, 0, maxStart);
-      if (next === this.windowStart) return;
+      const current = clamp(this.windowStart, 0, maxStart);
+      const next = clamp(current + direction * this.windowSize, 0, maxStart);
+      if (next === current) return;
       this.windowStart = next;
       await this.renderWave({ preserveView: false });
       this.showToast('已显示列 ' + (this.renderWindow.start + 1) + '-' + this.renderWindow.end);
@@ -1623,7 +1639,6 @@
       this.annotations = from.pop();
       const selectedShape = this.selectedShape();
       if (selectedShape) this.shapeStyles[selectedShape.kind] = this.shapeStyle(selectedShape);
-      this.keepAnnotationsInSourceBounds(this.metrics.maxWaveLength, this.metrics.signalCount);
       this.focusEnabled = !!this.annotations.focus;
       if (this.annotations.focus) this.focusMode = this.annotations.focus.mode;
       else if (this.tool === 'focus') this.tool = '';
@@ -1949,7 +1964,7 @@
           const bigApi = root.VisualWaveDromBigData;
           if (!bigApi || typeof bigApi.createRenderWindow !== 'function') throw new Error('missing-waveform');
           window = bigApi.createRenderWindow(source, { start, size: context.windowSize, metrics: context.metrics });
-          source = window.source;
+          source = this.prepareWindowSource(window.source);
           svg = null;
         }
       }
@@ -2319,6 +2334,10 @@
       return Number.isFinite(byKey) ? byKey : clamp(anchor.rowIndex, 0, Math.max(0, this.rowKeys.length - 1));
     }
 
+    anchorBelowRows(anchor) {
+      return anchor.rowIndex >= this.rowKeys.length && !this.rowKeyIndices.has(anchor.rowKey);
+    }
+
     anchorFromPoint(point) {
       const rowIndex = this.laneIndexFromY(point.y);
       const lane = this.laneBounds[rowIndex];
@@ -2332,11 +2351,11 @@
     }
 
     pointFromAnchor(anchor) {
-      const lane = this.laneBounds[this.resolveAnchorRow(anchor)];
+      const lane = !this.anchorBelowRows(anchor) && this.laneBounds[this.resolveAnchorRow(anchor)];
       return {
         x: this.plotBounds.x + (anchor.cycle - this.renderWindow.start)
           / Math.max(1, this.renderWindow.size) * this.plotBounds.width,
-        y: (lane ? lane.y + lane.height / 2 : this.svgMetrics.y) + anchor.offsetY
+        y: lane ? lane.y + lane.height / 2 + anchor.offsetY : this.svgMetrics.y + this.svgMetrics.height + 1
       };
     }
 
@@ -2893,6 +2912,7 @@
     getFocusBounds() {
       const focus = this.annotations.focus;
       if (!focus) return null;
+      if (focus.mode !== 'columns' && this.anchorBelowRows(focus.start) && this.anchorBelowRows(focus.end)) return null;
       const view = this.svgMetrics;
       const start = this.pointFromAnchor(focus.start);
       const end = this.pointFromAnchor(focus.end);
@@ -2908,9 +2928,13 @@
         right = view.x + view.width;
         top = bounds.y - 3;
         bottom = bounds.y + bounds.height + 3;
-      } else if (focus.mode === 'columns') {
-        top = view.y;
-        bottom = view.y + view.height;
+      } else {
+        if (focus.mode === 'columns') {
+          top = view.y;
+          bottom = view.y + view.height;
+        }
+        left = Math.max(left, this.plotBounds.x);
+        right = Math.min(right, this.plotBounds.x + this.plotBounds.width);
       }
       left = Math.max(view.x, left);
       right = Math.min(view.x + view.width, right);
@@ -2962,6 +2986,7 @@
       this.annotations.marks.forEach((mark) => {
         if (this.textEdit && mark.id === this.textEdit.id) return;
         if (mark.kind === 'pen') {
+          if (mark.points.every(anchor => this.anchorBelowRows(anchor))) return;
           const points = mark.points.map((anchor) => this.pointFromAnchor(anchor));
           const path = pointsPath(points);
           layer.appendChild(createSvgElement('path', {
@@ -2969,8 +2994,10 @@
           }));
           this.markGeometry.set(mark.id, { points: points, strokeWidth: 2.5 / this.scale });
         } else if (isShapeKind(mark.kind)) {
+          if (this.anchorBelowRows(mark.start) && this.anchorBelowRows(mark.end)) return;
           this.drawShape(layer, mark);
         } else if (mark.kind === 'text') {
+          if (this.anchorBelowRows(mark.anchor)) return;
           const point = this.pointFromAnchor(mark.anchor);
           const metrics = this.getAnnotationTextMetrics();
           const group = createSvgElement('g', { 'data-mark-id': mark.id });
@@ -3043,16 +3070,17 @@
       layer.replaceChildren();
       const view = this.svgMetrics;
       const bounds = this.getFocusBounds();
-      const shadeRects = bounds ? [
+      if (!bounds) return;
+      const shadeRects = [
         { x: view.x, y: view.y, width: view.width, height: bounds.y - view.y },
         { x: view.x, y: bounds.y + bounds.height, width: view.width, height: view.y + view.height - bounds.y - bounds.height },
         { x: view.x, y: bounds.y, width: bounds.x - view.x, height: bounds.height },
         { x: bounds.x + bounds.width, y: bounds.y, width: view.x + view.width - bounds.x - bounds.width, height: bounds.height }
-      ] : [view];
+      ];
       shadeRects.filter(function (rect) { return rect.width > 0 && rect.height > 0; }).forEach((rect) => {
         layer.appendChild(createSvgElement('rect', Object.assign({ class: 'presenter-focus-shade' }, rect)));
       });
-      if (bounds) layer.appendChild(createSvgElement('rect', Object.assign({ class: 'presenter-focus-outline' }, bounds)));
+      layer.appendChild(createSvgElement('rect', Object.assign({ class: 'presenter-focus-outline' }, bounds)));
     }
 
     drawAnnotations(skipSync) {
@@ -3137,7 +3165,7 @@
       const step = this.steps[this.stepIndex];
       if (!step) return;
       step.notes = this.notesText.value;
-      step.notesView = {
+      if (!this.pendingNotesView) step.notesView = {
         start: this.notesText.selectionStart,
         end: this.notesText.selectionEnd,
         direction: this.notesText.selectionDirection,
@@ -3149,10 +3177,24 @@
 
     showStepNotes(step) {
       this.notesText.value = typeof step.notes === 'string' ? step.notes : '';
-      const view = step.notesView || {};
-      this.notesText.setSelectionRange(view.start || 0, view.end || 0, view.direction || 'none');
-      this.notesText.scrollTop = view.top || 0;
-      this.notesText.scrollLeft = view.left || 0;
+      // Chromium can discard a selection applied to a hidden textarea. Keep
+      // the step's view until it is visible, including across more step changes.
+      this.pendingNotesView = step.notesView || {};
+      this.restoreNotesView();
+    }
+
+    restoreNotesView() {
+      const view = this.pendingNotesView;
+      if (!view) return;
+      // Let the step button's native click finish before restoring the selection.
+      requestAnimationFrame(() => {
+        if (this.destroyed || this.pendingNotesView !== view
+            || (this.workspace.classList.contains('notes-collapsed') && !this.notesWindow?.detached)) return;
+        this.pendingNotesView = null;
+        this.notesText.setSelectionRange(view.start || 0, view.end || 0, view.direction || 'none');
+        this.notesText.scrollTop = view.top || 0;
+        this.notesText.scrollLeft = view.left || 0;
+      });
     }
 
     captureStep() {
@@ -3193,19 +3235,11 @@
       }));
     }
 
-    signatureInSourceBounds(signature) {
-      if (signature === null) return null;
-      const steps = JSON.parse(signature);
-      // Source synchronization moves saved and working anchors alike; it is not an edit.
-      steps.forEach((step) => this.keepAnnotationsInSourceBounds(
-        Math.max(0, Number(this.metrics.maxWaveLength) || 0),
-        Number(this.metrics.signalCount) || 0, step.annotations
-      ));
-      return JSON.stringify(steps);
-    }
-
     hasUnsavedChanges() {
       if (!this.steps.length) return false;
+      // A failed reply may still have changed the file, even after the user
+      // edits the notes back to the original text.
+      if (this.unconfirmedPresentation && this.unconfirmedPresentation !== this.savedPresentation) return true;
       if (this.savedSignature !== this.presentationSignature()) return true;
       if (this.textEdit) {
         const mark = this.annotations.marks.find((item) => item.id === this.textEdit.id);
@@ -3246,13 +3280,24 @@
       this.saving = true;
       this.updateSaveControls();
       this.log('presenter-save', { phase: 'start', stepCount: this.steps.length });
-      this.savePromise = Promise.resolve().then(() => {
+      this.savePromise = Promise.resolve().then(async () => {
         if (typeof this.adapter.savePresentation !== 'function') throw new Error('保存模块未加载，请刷新页面后重试');
+        if (this.unconfirmedPresentation && this.unconfirmedPresentation !== serialized) {
+          // Only accept our own exact pending write as a new baseline. The
+          // writer still checks it atomically in case a second window saves.
+          const stored = await this.adapter.readSavedPresentation();
+          if (stored === this.unconfirmedPresentation) this.savedPresentation = stored;
+          else if (stored !== this.savedPresentation && stored !== serialized) {
+            throw new Error('演讲步骤已被其他窗口修改，请重新打开演讲者模式后再保存');
+          }
+        }
+        this.unconfirmedPresentation = serialized;
         return this.adapter.savePresentation(serialized, this.savedPresentation);
       }).then((result) => {
         if (!result || result.presentation !== serialized) throw new Error('未收到保存成功确认，请重试');
+        this.unconfirmedPresentation = null;
         this.savedPresentation = serialized;
-        this.savedSignature = this.signatureInSourceBounds(this.savingSignature);
+        this.savedSignature = this.savingSignature;
         if (this.document) this.document.presentation = serialized;
         if (!this.destroyed) this.showToast(result.downloaded ? '演讲步骤已保存，已导出 SQLite 波形库。' : '演讲步骤已保存。');
         this.log('presenter-save', { phase: 'saved', changedDuringSave: this.hasUnsavedChanges() });
@@ -3327,16 +3372,30 @@
       this.closeTimer = setTimeout(() => { this.allowClose = false; }, 500);
     }
 
+    resetStepEditing() {
+      this.selectedMarkId = null;
+      this.markPick = null;
+      this.lastHistoryEdit = null;
+      this.undoStack.length = 0;
+      this.redoStack.length = 0;
+      this.closeFocusOptions();
+      this.closeShapeOptions();
+      this.hideLaser();
+    }
+
     recordStep() {
+      if (!this.steps[this.stepIndex]) return;
       this.finishStepTitleEdit(true);
       this.finishGesture(false);
       this.clearPointerStroke();
-      this.saveStepNotes();
+      this.storeCurrentStep();
       const step = this.captureStep();
-      this.steps = this.steps.slice(0, this.stepIndex + 1);
-      this.steps.push(step);
-      this.stepIndex = this.steps.length - 1;
+      this.stepIndex += 1;
+      this.steps.splice(this.stepIndex, 0, step);
+      this.resetStepEditing();
       this.showStepNotes(step);
+      this.drawAnnotations();
+      this.updateToolState();
       this.updateStepControls();
       this.updateSaveControls();
       this.showToast('已记录第 ' + (this.stepIndex + 1) + ' 个演讲步骤');
@@ -3348,31 +3407,20 @@
       this.finishGesture(false);
       this.clearPointerStroke();
       this.storeCurrentStep();
-      this.closeFocusOptions();
-      this.selectedMarkId = null;
-      this.markPick = null;
-      this.lastHistoryEdit = null;
-      this.closeShapeOptions();
-      this.hideLaser();
+      this.resetStepEditing();
       const step = cloneValue(this.steps[index]);
       this.stepIndex = index;
       this.showStepNotes(step);
       this.annotations = step.annotations || this.annotations;
-      this.keepAnnotationsInSourceBounds(
-        Math.max(0, Number(this.metrics.maxWaveLength) || 0),
-        Number(this.metrics.signalCount) || 0
-      );
       this.tool = step.tool || '';
       this.focusEnabled = !!step.focusEnabled || !!this.annotations.focus;
       this.focusMode = step.focusMode || 'rows';
       this.activeCursor = step.activeCursor || 'A';
-      this.undoStack.length = 0;
-      this.redoStack.length = 0;
       const total = Math.max(0, Number(this.metrics.maxWaveLength) || 0);
       const maxStart = Math.max(0, total - this.windowSize);
-      const nextStart = clamp(step.windowStart, 0, maxStart);
-      if (nextStart !== this.windowStart) {
-        this.windowStart = nextStart;
+      const previousStart = clamp(this.windowStart, 0, maxStart);
+      this.windowStart = Math.trunc(clamp(step.windowStart, 0, Number.MAX_SAFE_INTEGER));
+      if (clamp(this.windowStart, 0, maxStart) !== previousStart) {
         await this.renderWave({ preserveView: false });
       }
       if (this.destroyed || this.stepIndex !== index) return;
@@ -3407,6 +3455,7 @@
         this.stepTitleInput.title = title;
         this.stepTitleInput.disabled = !step;
         this.resizeStepTitle();
+        this.stepTitleInput.scrollTop = 0;
       }
       const previous = this.app.querySelector('[data-action="step-prev"]');
       const next = this.app.querySelector('[data-action="step-next"]');
@@ -3443,15 +3492,22 @@
         return;
       }
       const collapsed = this.workspace.classList.toggle('notes-collapsed');
+      if (this.notesMedia.matches) this.restoreWideNotes = !collapsed;
       this.updateNotesControls();
-      if (!collapsed) requestAnimationFrame(() => this.notesText.focus({ preventScroll: true }));
+      if (!collapsed) requestAnimationFrame(() => {
+        if (!this.destroyed && !this.workspace.classList.contains('notes-collapsed')
+            && this.notesPanel.ownerDocument === document) this.notesText.focus({ preventScroll: true });
+      });
       if (this.fitMode) requestAnimationFrame(() => this.fitToWindow(false));
     }
 
     updateNotesControls() {
       const detached = !!(this.notesWindow && this.notesWindow.detached);
       const topButton = this.app.querySelector('.presenter-top-actions [data-action="notes"]');
-      topButton.setAttribute('aria-pressed', detached || !this.workspace.classList.contains('notes-collapsed') ? 'true' : 'false');
+      const visible = detached || !this.workspace.classList.contains('notes-collapsed');
+      if (visible) this.restoreNotesView();
+      if (!visible && this.notesPanel.contains(document.activeElement)) topButton.focus({ preventScroll: true });
+      topButton.setAttribute('aria-pressed', visible ? 'true' : 'false');
       topButton.dataset.shortcutTitle = detached ? '唤起独立备注窗口' : '显示或隐藏讲解备注';
       topButton.title = topButton.dataset.shortcutTitle;
       this.app.querySelector('.presenter-top-actions [data-action="notes-restore"]').hidden = !detached && !this.notesWindowOpening;
@@ -3463,16 +3519,32 @@
     }
 
     async toggleFullscreen() {
+      if (this.fullscreenTimer) return;
+      const exiting = !!document.fullscreenElement;
+      // Some older browsers leave the native fullscreen request unsettled.
+      const timer = this.fullscreenTimer = setTimeout(() => {
+        this.fullscreenTimer = 0;
+        if (!this.destroyed && !!document.fullscreenElement === exiting) {
+          this.showToast('浏览器未确认全屏切换，请重试或使用浏览器全屏功能。', true);
+        }
+      }, 2500);
       try {
-        if (document.fullscreenElement) await document.exitFullscreen();
+        if (exiting) await document.exitFullscreen();
         else if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
         else this.showToast('当前浏览器不支持网页全屏', true);
       } catch (error) {
-        this.showToast('无法切换全屏：' + error.message, true);
+        if (!this.destroyed && this.fullscreenTimer === timer) {
+          this.showToast('无法切换全屏，请使用浏览器全屏功能：' + error.message, true);
+        }
+      } finally {
+        clearTimeout(timer);
+        if (this.fullscreenTimer === timer) this.fullscreenTimer = 0;
       }
     }
 
     handleFullscreenChange() {
+      clearTimeout(this.fullscreenTimer);
+      this.fullscreenTimer = 0;
       this.app.classList.toggle('fullscreen', !!document.fullscreenElement);
       const button = this.app.querySelector('[data-action="fullscreen"] span');
       if (button) button.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
@@ -3486,7 +3558,8 @@
       clearTimeout(this.controlsTimer);
       if (!document.fullscreenElement) return;
       this.controlsTimer = setTimeout(() => {
-        if (document.activeElement === this.notesText || this.stepTitleEdit || this.textEdit || !this.focusOptions.hidden
+        if (this.app.querySelector('.presenter-topbar :focus-visible, .presenter-tooltray :focus-visible')
+            || document.activeElement === this.notesText || this.stepTitleEdit || this.textEdit || !this.focusOptions.hidden
             || (this.shapeOptions && !this.shapeOptions.hidden) || (this.copyOptions && !this.copyOptions.hidden)
             || (this.settingsOptions && !this.settingsOptions.hidden)
             || (this.exitDialog && !this.exitDialog.hidden) || this.drag) return;
@@ -3498,6 +3571,7 @@
       const target = event.target;
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const key = String(event.key || '').toLowerCase();
+      if (key === 'tab' && document.fullscreenElement) this.noteActivity();
       if (this.exitDialog && !this.exitDialog.hidden) {
         if (key === 'escape') {
           event.preventDefault();
@@ -3524,6 +3598,14 @@
       }
       if (key === 'escape') {
         event.preventDefault();
+        if (this.textEdit) {
+          this.finishTextEdit(false);
+          return;
+        }
+        if (target === this.notesText) {
+          target.blur();
+          return;
+        }
         if (this.copyOptions && !this.copyOptions.hidden) {
           if (!this.copying) this.closeCopyOptions();
           return;
@@ -3537,11 +3619,9 @@
         }
         this.finishGesture(true);
         this.clearPointerStroke();
-        const editingText = !!this.textEdit;
-        this.finishTextEdit(false);
         if (this.focusEnabled || this.annotations.focus) this.clearFocus();
         else if (this.tool) this.setTool('');
-        else if (!editingText && document.fullscreenElement) void document.exitFullscreen();
+        else if (document.fullscreenElement) void document.exitFullscreen();
         if (target && typeof target.blur === 'function') target.blur();
         this.viewport.focus({ preventScroll: true });
         return;
@@ -3561,17 +3641,20 @@
 
     destroy() {
       this.destroyed = true;
+      if (this.notesMedia) this.notesMedia.removeEventListener('change', this.onNotesSizeChange);
       if (this.split) this.split.destroy();
       if (this.gifController) this.gifController.abort();
       this.clearGifResult();
       this.syncBeforeUnload(false);
       if (this.notesWindow) this.notesWindow.destroy();
       clearTimeout(this.toastTimer);
+      clearTimeout(this.fullscreenTimer);
       clearTimeout(this.liveTimer);
       clearTimeout(this.controlsTimer);
       clearTimeout(this.closeTimer);
       cancelAnimationFrame(this.annotationFrame);
       cancelAnimationFrame(this.viewportFrame);
+      cancelAnimationFrame(this.resizeFrame);
       cancelAnimationFrame(this.wheelZoomFrame);
       this.viewportFrame = 0;
       this.wheelZoomFrame = 0;

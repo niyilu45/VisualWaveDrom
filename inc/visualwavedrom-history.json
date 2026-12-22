@@ -1,5 +1,1292 @@
 [
   {
+    "version": "2026.12.22.17",
+    "date": "2026-12-22T01:53:55Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "恢复示波器模拟测量标签的点击、拖动与删除；修正简化波形的离散显示和旧读数回写；优化测量标签刷新、触控板横移和比较视图滚动。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.16",
+    "date": "2026-12-22T01:07:27Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修正示波器模拟波形尖角超出实际峰值的问题，优化 Firefox 折线绘制和连续缩放的预加载，减少滚轮操作中重复的完整刷新。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.15",
+    "date": "2026-12-22T00:06:14Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器高密度总线中短暂未知段被相邻笔画遮住的问题，减少 Firefox 缩放时绘制密集模拟波形的开销。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.14",
+    "date": "2026-12-21T23:39:04Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器数组汇总行能看到数值却无法跳转的问题。按元素原值查找并提示命中下标，支持半周期、偏移与连续条件。减少大数组重复查找和隐藏行读数传输。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.13",
+    "date": "2026-12-21T23:15:31Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复比较示波器快速点击上一个或下一个错误时漏跳、切换游标及筛选后旧查找干扰新操作的问题。复用已有差异区间，降低首次跳转的额外内存占用，减少重复绘图并优化重叠模式下的密集总线显示。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.12",
+    "date": "2026-12-21T22:45:05Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "优化普通和比较示波器的大数据绘制：直接读取紧凑采样缓冲区，仅遍历显示范围，合并物理像素内的密集曲线并保留峰值与未知区间。减少滚动时重复复制信号配置，适配高分辨率 Windows 宽屏绘图。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.11",
+    "date": "2026-12-21T22:04:15Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复普通和比较示波器快速连续跳转时只移动一次的问题。按输入顺序处理正反向查找，同向连续操作合并计算；修改条件、手动移动游标、切换信号或重载数据时取消过时的结果。输入法确认不触发跳转。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.10",
+    "date": "2026-12-21T21:42:42Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器连续缩放和快速反向缩放时旧预览覆盖当前画面的问题。滚动中合并重复的全精度请求，放大时优先绘制可见范围，停止后恢复完整精度。保留完整刷新后已准备的滚动行，优化 WebKit 密集模拟波形绘制并保留未知区间。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.9",
+    "date": "2026-12-21T21:10:06Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "优化示波器和比较示波器的模拟波形查找与绘制。大跨度信号即使缺少稀疏导入标记，也可按变化点读取；缩小时按实际时间分组，保留峰谷及未知区间的断点。减小峰谷索引并减少绘图点传输，宽屏快速缩小时提前准备边界外的波形，精细查看和条件跳转仍读取原始数据。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.8",
+    "date": "2026-12-21T20:20:02Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复时延检查快速滚动时原始区与展开区相差一帧的问题。两区统一按操作位置绘制，避免跟随滚动条重复刷新。复用相同的可见波形和长时钟行，加快高分辨率下的整屏跳转与缩放；不同数据、相位及展开结果保持独立。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.7",
+    "date": "2026-12-21T19:42:06Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "优化时延检查在高分辨率下滚动和移动游标的流畅度：保留狭窄区域边框，跳过放不下的文字测量；减少重复设置线型，在不增加图形缓存总预算的前提下复用更多可见行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.6",
+    "date": "2026-12-21T19:14:28Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "时延检查上下区共用限额缓存，复用视口内的密集波形，降低缩放后首次滚动及大屏连续滚动的开销；修复缩小时展开总线边框盖住数据颜色的问题；恢复原始区时保留滚动位置，避免取消高亮后跳回旧行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.5",
+    "date": "2026-12-21T18:30:46Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "时延检查按行合成密集的原始波形，减少高分辨率下缩放与滚动卡顿；限制图块和行缓存占用，隐藏原始波形或关闭窗口时释放绘图缓冲。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.4",
+    "date": "2026-12-21T18:03:09Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "时延检查保留数据标签换行并按行适配高度，修复窄窗口刻度截断；独立刷新原始和展开波形，复用当前可见的密集波形绘图，降低滚动和缩放卡顿。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.3",
+    "date": "2026-12-21T17:24:15Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复窗口左边界位于连续相同数值中间时，普通和比较示波器首次查找误报没有匹配边沿的问题。比较窗口滚动只补取新进入的行，优化 Firefox 密集总线绘制，避免展开信号时短暂出现空行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.2",
+    "date": "2026-12-21T16:59:54Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器跳转到右边界时目标不可见、刻度未更新以及长序号显示不全的问题。修复比较示波器连续滚动被另一侧旧位置拉回；比较有大偏移的信号时跳过双方均无数据的区间。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.22.1",
+    "date": "2026-12-21T16:25:42Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器、比较示波器在大起始序号下数值查找漏掉首个匹配、反向跳转停在原处的问题。时延检查精确补全宽整数地址及高精度小数，识别微小公差冲突，跳过无省略区间的数列扫描。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.13",
+    "date": "2026-12-21T15:47:06Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器快速缩放和横移时，刻度、标签、全局预览可能先于波形更新的错位。等待新范围数据时保留上一帧，数据到达后同步刷新。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.12",
+    "date": "2026-12-21T15:38:08Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "示波器和比较示波器可直接查找总线完整读数及带映射的标签，支持超过 256 字符的单个宽整数。优化有符号及多进制数值查找，避免 A、B、C 标志靠近时遮挡和拖动跳位。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.11",
+    "date": "2026-12-21T15:06:28Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复服务模式下主窗口和单图窗口连续编辑、撤销或调整目录后立即刷新，可能丢失最近修改的问题。恢复时核对同窗口前一次写入，其他窗口的冲突仍单独备份。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.10",
+    "date": "2026-12-21T14:35:10Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复按当前位宽、模拟格式跳转变化沿及大整数精度，保留全未知采样长度和缩略图缺口附近的极值。减少总线视图内存与模拟格式转换耗时，改善 Firefox 连续缩放。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.9",
+    "date": "2026-12-21T14:00:07Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器和比较示波器多波形行按数值跳转，按可见曲线缩放、格式和偏移查找最近匹配，避免调高把手遮挡游标值；比较长跨度叠加信号时跳过无变化区段。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.8",
+    "date": "2026-12-21T13:24:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "优化大参数表和引用表的首次打开与连续滚动，按可见范围加载编辑框；修正长说明滚动偏移、表尾定位及跨屏 Tab 顺序，保留全表筛选、公式、多选与拖动。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.7",
+    "date": "2026-12-21T12:38:14Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复参数比较手动更新后仍使用旧引用值及跨窗口修改的问题，保留其他窗口的字段和草稿撤销；批量测量参数行高，优化大表和引用查找。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.6",
+    "date": "2026-12-21T12:08:40Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器和比较示波器输入全角数字、中文逗号、数学负号及比较符号时无法跳到匹配值的问题，保留带引号的原始文本；优化 Windows WebKit 高缩放时密集总线的上下滚动和 Firefox 在单格不足一个网页像素时的连续缩放，控制图案缓存占用。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.5",
+    "date": "2026-12-21T11:35:23Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "优化示波器和比较示波器中密集总线的绘图，减少连续缩放时的重复填色；修复 5 像素边界处浮点误差导致的画法不一致。缓解 Linux WebKit 首次滚动停顿以及高缩放下的重复描边开销。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.4",
+    "date": "2026-12-21T10:47:53Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复有符号总线上手写数字标签显示 255:ready 却无法按 255 跳转的问题。优化示波器和比较示波器的大数据传输，合并相邻总线格的同色背景绘制，减少横移、缩放时的整图复制，避免重画时网格和信号线宽变化，修正非整数倍缩放下移动游标或取消选区后底图模糊的问题。修复比较窗口首次打开时可能缺少样式，以及游标标签互相遮挡或盖住时间刻度的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.3",
+    "date": "2026-12-21T09:35:14Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器与比较示波器左移信号后，数值查找漏掉第 0 列的问题。示波器按滚动方向和显示高度预取信号，减少快速滚动缺行与密集总线缩放卡顿，修复反复缩放可能中断其余行加载的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.2",
+    "date": "2026-12-21T09:03:01Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器和比较示波器按显示数值跳转时漏匹配的问题，支持按位宽、符号、标签数字和模拟读数查找，区分游标已匹配情形；加快大数据查找、连续横移和缩放时的波形刷新。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.21.1",
+    "date": "2026-12-21T08:10:18Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复波形导入改写其他信号数值、覆盖后仍显示旧公式的问题；保留高精度文本及复数采样值，统一表格预览和导入的数值筛选结果。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.17.2",
+    "date": "2026-12-16T16:57:11Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图、演讲者、时延检查和截图中采样标签缺失或数值舍入的问题，避免改一个标签时改变其他列；统一示波器与主图的数值映射，复用未改动波形的标签索引。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.17.1",
+    "date": "2026-12-16T16:26:15Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器总线、条件跳转和比较中长整数与高精度小数的精度丢失；改名或调整行样式不再改变其他信号和原始数值，正确显示带格式的标签与空值。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.57",
+    "date": "2026-12-16T15:44:24Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复数据标签越界、间隔符遮字与空值渲染失败；演讲者和时延检查保留原始长数字，时延检查窄格显示完整数值。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.56",
+    "date": "2026-12-16T14:51:11Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复带格式的页眉、页脚与波形说明编辑时数字舍入或样式丢失，并统一服务与离线保存的目录标题及说明。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.55",
+    "date": "2026-12-16T14:13:31Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复数字分组移空后残留、信号改名丢失高精度样点和缩放值，以及转义字段导致跨图复制漏带示波器配置或引用未更新。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.54",
+    "date": "2026-12-16T13:48:30Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "按分组结构定位时序图标签，避免与信号、标题或连接同名时误改；修复竖排标签点击范围、冻结区选中高亮和 Vim 编辑框位置。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.53",
+    "date": "2026-12-16T13:18:46Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复右侧菜单布局调整后快速点击或回车被忽略、窄屏退出布局选择焦点丢失、分页切换滚动位置跳变，以及边缘拖放与显示位置不一致的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.52",
+    "date": "2026-12-16T12:56:13Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "切换参数目录和行选区时依据当前焦点复制，修复 Firefox 先编辑文字后复制整表却只复制一行的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.51",
+    "date": "2026-12-16T12:48:47Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 Firefox、WebKit 参数表整表、选中行和引用行复制粘贴，参数目录空选时保留撤销和重做，输入框仍只处理文字。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.50",
+    "date": "2026-12-16T12:27:33Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 WebKit 中波形选区 Ctrl+C、Ctrl+V 不触发的问题，区分波形快捷键与文本框复制粘贴。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.49",
+    "date": "2026-12-16T12:14:02Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复带样式数据标签的跨行等值粘贴、编辑和悬停，保留嵌套标签的数字精度及样式，避免误拆延续段。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.48",
+    "date": "2026-12-16T11:57:17Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 Firefox 跨行拖选松手后选区缩为一格，修正带单位小数、负数、极小值和高精度数值的拖动填充，保留结构化标签样式。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.47",
+    "date": "2026-12-16T11:35:34Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复参数公式中大整数与小数混算、科学计数法、极值与除零判断的精度问题，统一参数表、时序图、筛选和 TOML 导出结果。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.46",
+    "date": "2026-12-16T11:13:17Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复比较示波器选中长差异后缩放跳到段首、最大放大时视图漂移、红框边界选错和单图误显示差异筛选的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.45",
+    "date": "2026-12-16T10:53:20Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复比较示波器换图和同步时筛选列表、当前差异及重名信号状态错位，错误标签保留半周期位置，避免同步时提交过期筛选。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.44",
+    "date": "2026-12-16T10:25:46Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器重新导入、重排行与删除信号时的筛选错位、隐藏行焦点和失效标注，波形缩短后同步游标、测量范围和撤销状态，简化覆盖后清除旧时间轴标记。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.43",
+    "date": "2026-12-16T09:56:08Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器连接线和标签模式下按 Del 误删信号行，连接线选点与游标冲突、半周期及偏移信号吸附错位、点击空白误选末行和第一行模拟波形无法添加标签的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.42",
+    "date": "2026-12-16T09:35:57Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器与比较示波器连续条件跳过半周期、仅有采样数据时条件跳转失败，以及半周期差异标注错位。稀疏信号查找跳过连续空段，比较时识别带下划线的等值整数。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.41",
+    "date": "2026-12-16T09:15:30Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器大整数被截断、标签误映射与条件跳转错位，自动推算总线位宽并保留手动配置。修复复数导入时相邻高精度采样值被误合并的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.40",
+    "date": "2026-12-16T08:43:26Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复撤销导入后立即继续编辑、切图或刷新时，主图、单图窗口和示波器仍显示旧数据的问题。合并保存时保留待同步状态，恢复草稿后按服务确认的版本通知其他窗口。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.39",
+    "date": "2026-12-16T08:18:18Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复从示波器导入后主图无法撤销或历史失配的问题。按原图记录已同步修改，切换图不串历史；撤销和重做导入后同步打开的示波器，隐藏编辑器不再重复保存导入历史。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.38",
+    "date": "2026-12-16T07:53:28Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复预设集合用短文件覆盖长波形后，旧信号和公式输出仍撑长计算范围的问题。保留未覆盖信号、半周期与自引用的有效范围；旧采样全为未知时，按有效波形计算长度与数值。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.37",
+    "date": "2026-12-16T07:09:39Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复编辑波形文字期间收到参数更新后仍显示旧值的问题。结束编辑时按最新参数同步当前图、其他预览和目录；从参数表跳转高亮时同步更新标题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.36",
+    "date": "2026-12-16T06:42:30Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主窗口和单图窗口在编辑标签、信号名、标题或页眉页脚期间漏收其他窗口更新的问题。结束编辑后读取最新版本，保留本地修改与并发保存冲突保护，避免保存提示抢走另一窗口的输入焦点。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.35",
+    "date": "2026-12-16T06:04:31Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复数据标签、悬停和编辑框的大数字显示，跨图、跨窗口及 Vim 选区粘贴保留数字原值和类型；避免控制字符导致波形图局部或整图消失。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.34",
+    "date": "2026-12-16T05:34:41Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "保留行、单格、连接线、等差填充、Vim 行寄存器和局部 JSON 编辑中未改动的数值原文，避免长整数与高精度小数在保存时被改写。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.33",
+    "date": "2026-12-16T05:05:35Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "打开演讲者模式、示波器、时延检查和单图之前同步当前 JSON 草稿，拦截无效内容，避免旧画面。直接导出和手动格式化保留宽整数、小数与科学计数法原文。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.32",
+    "date": "2026-12-16T04:43:07Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复编辑后立即复制时截图、标题和列范围沿用旧内容的问题。修复窄长图缩略校验漏掉细线时误报截图为空。修复快速编辑截图结束列时焦点跳回起始列。无效草稿不再复制旧图，选择截图范围时波形或参数更新会提示重新选择。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.31",
+    "date": "2026-12-16T04:02:57Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复演讲备注隐藏后接收按键、切换步骤后选区丢失、全屏工具栏隐藏键盘焦点的问题。全屏请求无响应时补充提示。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.30",
+    "date": "2026-12-16T03:25:27Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复演讲步骤写入后回执丢失，继续编辑保存误报其他窗口冲突、改回原文后误报已保存的问题。重试核对目标图元数据，保留真实冲突保护。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.29",
+    "date": "2026-12-16T03:02:25Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复增删、复制和移动多行文字波形时连接线标签与白底未按实际行高移动的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.28",
+    "date": "2026-12-16T02:35:20Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复切换波形库时旧页面仍在启动 JSON 分析导致的 WebKit 异常，恢复页面后继续绘图。同步离线单图与主窗口已保存的波形，保留未提交草稿。修复另存为文件选择受阻、缓存写入失败时的提示与重试。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.27",
+    "date": "2026-12-16T01:58:40Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复整图复制带入未完成的 JSON、新建和粘贴后连续撤销误报冲突，以及另存为遇到服务关闭或重复保存时提示被遮挡、无法重试的问题。兼容旧版 Chromium 对本地服务恢复地址的解析差异。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.26",
+    "date": "2026-12-16T01:28:20Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 Vim 可视选区跨行及 gg、G、o 跳转丢失选区，删除、插入、替换或撤销后残留旧光标和选区的问题；在短窗口点击编辑时露出被裁掉的首行信号，避免切图时短暂空白导致滚动位置回跳。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.25",
+    "date": "2026-12-16T00:59:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复参数表批量粘贴重名变量后公式引用错误、编辑和撤销重做后筛选结果失效、收起引用表后仍选中隐藏变量，以及大整数与高精度小数的筛选误判。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.24",
+    "date": "2026-12-16T00:42:23Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复删除波形图及目录操作造成未完成 JSON 草稿丢失、删除未完成时提前保存、删空后旧图残留，以及连续撤销重做导致错误切图和版本冲突。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.23",
+    "date": "2026-12-16T00:23:30Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复切换波形图遇服务繁忙或读取超时后一直空白的问题，按图显示加载失败并允许重试，避免旧请求覆盖当前提示，拒绝错库数据并隔离浏览器 SQLite 读取异常。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.22",
+    "date": "2026-12-16T00:02:21Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复跨图粘贴空数据标签时目标行重新显示旧采样值，以及时延检查遗漏采样标签的问题，保留原始采样数据。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.21",
+    "date": "2026-12-15T23:43:40Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复单文件和批量表格导入的重名表头、指定行回退、长文件表头、带引号的 TSV 与空单元格错位，普通文字误拆复数以及手填预设覆盖界面选列的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.20",
+    "date": "2026-12-15T23:24:03Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复单文件表格导入误识别标题行、无法指定序号和筛选信号的问题；路径与文件选择使用同一表头识别逻辑，修改选项后重新预览。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.19",
+    "date": "2026-12-15T23:01:57Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器及比较窗口按空格拆分参数标签、读取原公式导致的误报与漏报；联动刷新解析值和派生公式，更新自动识别的有符号与模拟数值类型，保存样式保留原始标签和自动识别。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.18",
+    "date": "2026-12-15T22:45:00Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复字符串格式的波形数据中带空格的 noCalc、noTrans 常数公式被拆分，引起编辑、复制粘贴及大图 JSON 窗口后续数据标签错位的问题；修复相邻长标签覆盖数据格时点错编辑列的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.17",
+    "date": "2026-12-15T22:25:00Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复大图跳转和调整宽度后应用窗口会覆盖参数公式、写入显示字段的问题；JSON 窗口只跟随当前编辑图，重新显示和切图时同步可见列。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.16",
+    "date": "2026-12-15T22:04:46Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "按实际可见列选择截图范围，修复大波形跳转、翻页漏列、末列不可见及调整窗口大小时回跳。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.15",
+    "date": "2026-12-15T21:43:43Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 WebKit 点击取消文字编辑时提前保存批注的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.14",
+    "date": "2026-12-15T21:33:13Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复大波形临时缩短后演讲步骤的分段起点被改写，保留主动翻段的新位置。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.13",
+    "date": "2026-12-15T21:22:13Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图缩短后演讲步骤的游标和聚焦位置被覆盖、画面整图变暗及末行误显示批注。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.12",
+    "date": "2026-12-15T21:01:43Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复比较示波器重导后时延跟错信号、筛选切图后边沿跳转失效和多窗口错误标签覆盖。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.11",
+    "date": "2026-12-15T20:36:09Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器信号名保存和导入换行错位、重开后临时公式丢失、时间轴边缘截字与大序号刻度异常。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.10",
+    "date": "2026-12-15T20:09:34Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器保存中继续编辑会丢失修改、失败后无法重试、撤销误触发主界面及样式保存后视口跳变。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.9",
+    "date": "2026-12-15T19:45:59Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复切图加载期间的编辑丢失，保留尚未写完的 JSON，并在切换失败时恢复当前图的目录选中状态。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.8",
+    "date": "2026-12-15T19:27:35Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复旧窗口关闭时自动保存会恢复其他窗口已删除的波形图，保留正常撤销和旧库修复。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.7",
+    "date": "2026-12-15T19:18:04Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复删除波形图并撤销后版本号重用，防止旧窗口覆盖或误删已恢复的图，服务与离线 SQLite 保持一致。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.6",
+    "date": "2026-12-15T18:58:18Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复参数表跨窗口重做删除会误删他人修改、连续撤销会丢失保留行及部分引用名单的问题，保留不冲突的历史和行顺序。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.5",
+    "date": "2026-12-15T18:12:29Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复多个窗口同时链接参数表时旧选择覆盖新顺序、离线导出失败和已删除参数表被重新引用的问题；预设保存失败时保留卡片选择并避免自动重复写入。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.4",
+    "date": "2026-12-15T17:50:54Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复链接参数表重复打开、请求返回后遮挡其他目录和取消预设却提示已保存的问题，兼容 WebKit 长预设名称；优化小窗口下参数比较的滚动、编辑定位与按钮显示。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.3",
+    "date": "2026-12-15T17:26:17Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "按窗口隔离同一波形库的待恢复修改，避免多个主窗口离开时互相覆盖，兼容旧版恢复记录；恢复时跳过活动编辑器，冲突单独备份，服务临时异常保留草稿供刷新重试。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.2",
+    "date": "2026-12-15T16:54:56Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主窗口退出时大波形草稿超过请求上限、返回页面后未继续同步的问题。无法暂存大草稿时请求退出确认并重试；空闲窗口离开时保留同库待恢复草稿。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.16.1",
+    "date": "2026-12-15T16:41:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复从浏览器历史缓存返回后大图撤销记录丢失、参数表跨窗口同步和跳转失效。直接打开 HTML 时兼容不支持 Blob 归档的浏览器，并补查离线窗口遗漏的参数版本通知。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.39",
+    "date": "2026-12-15T15:53:05Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "将波形按钮的图例与主图隔离，消除重复 SVG 编号和冗余图形定义；波形分类菜单复用精简图例，保留数据波形边沿、配色和原始比例。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.38",
+    "date": "2026-12-15T15:00:23Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图改名或撤销重做后，重开示波器丢失临时公式、图例缩放、可见性与信号顺序的问题。处理仍打开的示波器晚到的公式编辑，避免将新名称误读为自身或偏移。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.37",
+    "date": "2026-12-15T14:22:17Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图或示波器改名后公式和多波形图例仍引用旧名称的问题。保留半周期偏移、缩放和临时公式；未保存改名时重开恢复原名称引用，防止新名称被误读为自身或偏移。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.36",
+    "date": "2026-12-15T13:40:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器大图编辑缺失撤销记录、改名撤销后图例和缩放引用不恢复、拖动中断后卡住或误改行高，以及取消拖动损坏重做记录。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.35",
+    "date": "2026-12-15T13:06:29Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复触摸滚动误改波形选区、多指操作干扰示波器游标、比较窗口跨分屏误选，以及拖动中断后主图或全局预览无法继续操作。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.34",
+    "date": "2026-12-15T12:28:18Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复波形标题和说明读取尚未同步的 JSON 及直接保存时遗漏输入内容。无效 JSON 保留在编辑区，阻止错误写入并显示出错行，仍可撤销重做。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.33",
+    "date": "2026-12-15T11:55:25Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复多窗口编辑同一说明时覆盖已保存内容及取消后显示旧值的问题。修复示波器保存展示实例后主窗口新增波形遭遇目录冲突、离线重复保存冲突及 WebKit 直接打开 HTML 时示波器无法完成加载。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.32",
+    "date": "2026-12-15T11:11:19Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复演讲者刷新读取旧波形、长时间开窗后刷新等待及关闭后窗口引用未及时释放。修复 WebKit 时延检查脚本加载失败，检查结束、异常或关闭时释放工作线程和脚本地址。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.31",
+    "date": "2026-12-15T10:45:10Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 Markdown 标题特殊字符的显示和图片复制兼容问题。按浏览器所支持的格式分别保留 Office 图片链接、Markdown 图片和文本；不支持混合复制时回退 PNG 下载并区分链接复制结果。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.30",
+    "date": "2026-12-15T10:25:26Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "统一示波器与预设公式的时钟相位、数字判断、采样步长和越界处理。修复舍入、整除、取余及复数计算，校验调用参数。缓存命中时不再重复分发大数组，旧工作线程自动回退计算。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.29",
+    "date": "2026-12-15T09:54:40Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图和 Vim 行操作后示波器采样、单位错配和数组成员冲突，预设重导入清理被替换的旧采样。移动操作检测过期文档，避免覆盖新编辑。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.28",
+    "date": "2026-12-15T09:28:54Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复主图增删或重排行后示波器公式、偏移和隐藏状态串行，保留重导入前的改名草稿，解析失败时保留旧图。比较草稿使用正确行序及定点读数，另存展示实例排除已删除行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.27",
+    "date": "2026-12-15T09:05:01Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复示波器简化保存后读回旧数据、重复计算偏移和公式、改名换行导致采样错配；保留手工编辑点，改善偏移信号的跳变与峰谷选取，明确覆盖提示。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.26",
+    "date": "2026-12-15T08:31:51Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复无名分组漏行、改名及高亮错位。窗口 JSON 防止换行串接隐藏数据和破坏连接端点，保留空值及富文本样式，减少长数据合并时的内存占用。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.25",
+    "date": "2026-12-15T07:56:19Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复页眉、页脚及缩放可能写入嵌套同名字段的问题。保留标题换行和富文本样式，避免输入法选词提前提交，未改动的说明不再产生多余撤销记录。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.24",
+    "date": "2026-12-15T07:18:41Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复共用端点、同名连接标签与数字端点的选中编辑错位，避免误改嵌套字段。支持取消拖动，窄屏切换工具栏保留连接选择。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.23",
+    "date": "2026-12-15T06:46:16Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复编辑含方括号的标签损坏 JSON、嵌套 data 被误改、未改动输入改变值类型和部分浏览器点不中数据框的问题。保留采样标签与大整数推理精度，优化延续值读取。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.22",
+    "date": "2026-12-15T06:18:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复波形复制时丢失采样标签、从间隔符拖选失败和延续值错位；隔离 Vim 寄存器与工具栏粘贴，提前拦截超过容量的重复粘贴。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.21",
+    "date": "2026-12-15T05:55:08Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复编辑短行波形时截断后方连线端点、输入框撤销误改波形的问题。保留分类数量输入过程中的配置，改进备用快捷键错误定位和小屏大字号设置布局。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.20",
+    "date": "2026-12-15T05:35:58Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修正参数表大整数公式精度、跨窗口更新后导出旧值、空白行和过长中文文件名阻止导出的问题。改善导出失败后的键盘操作和小窗口大字号布局。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.19",
+    "date": "2026-12-15T05:14:19Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复离线刷新、快速关窗和交错保存丢失波形的问题，防止旧窗口恢复已删除的图；演讲步骤从最新工作库导出。完善缺图提示、加载期间的操作保护及窄屏大字体下的波形库选择和另存为。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.18",
+    "date": "2026-12-15T04:20:49Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 RTL 位选信号覆盖同名标量、同一总线多个切片导入冲突和示波器宽总线截断。重导入时同步更新普通与比较示波器的推定位宽，保留手动格式调整，改善窄屏预览。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.17",
+    "date": "2026-12-15T03:48:23Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复演讲者模式中间新增步骤丢失后续内容、批注和游标回退及跨步骤撤销，取消文字或备注输入时保留聚焦，改善长标题和分屏缩放稳定性。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.16",
+    "date": "2026-12-15T03:20:15Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复比较示波器重名配对、宽总线进制比较和字符串数据解析，统一差异跳转、标签与游标位置，改善窄屏分屏显示。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.15",
+    "date": "2026-12-15T02:57:38Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复时延配置覆盖 JSON 草稿、小数等差补全误报冲突和大周期显示失真，标出缺失端点并保留原始连接编号，改善双区缩放、分屏与小窗口定位。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.14",
+    "date": "2026-12-15T02:26:45Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 JSON 视图快速切换读到旧数据、未应用草稿丢失、窗口合并改写标签和导出漏点，保护隐藏采样，改进语法错误定位、稀疏列数、大字体布局与大图窗口读取。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.13",
+    "date": "2026-12-15T01:45:47Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复 Vim 跨图和重新选行后误删、行末插入、命令与标签焦点及大字体命令栏显示，保留嵌套分组和未选中的数据文字，减少长数据行编辑及复制耗时。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.12",
+    "date": "2026-12-15T01:03:23Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复子目录新图归属、目录缓存写满丢失和跨窗口误覆盖，支持直接打开 HTML 后恢复目录调整，改进目录快捷键、拖动后快速切图、窄栏显示和刷新时的预览加载。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.11",
+    "date": "2026-12-15T00:16:55Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复参数比较保存后的跨窗口误冲突、重名覆盖、重复保存及选区偏移；不同字段可合并，同一字段冲突保留输入，改善大字体下的参数比较布局。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.10",
+    "date": "2026-12-14T23:43:15Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复单文件导入更换路径后沿用旧预览、迟到的分析结果覆盖输入、单文件和 RTL 预览覆盖其他窗口新编辑。避免拖选文字误关闭弹窗，改善大字体和小窗口下的导入布局。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.9",
+    "date": "2026-12-14T23:10:38Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修复中文目录预设搜索、弹窗抢焦点、数组元素公式与旧数据误用、重复序号预览、单列 NPY 序号选择和复数有效分量丢失。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.8",
+    "date": "2026-12-14T22:42:26Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "修正截取范围时的底部列号、超宽图片尺寸与连续复制提示；修复演讲者聚焦截图的边界刻度，优化大波形窗口取数。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.7",
+    "date": "2026-12-14T22:12:55Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "降低大图 JSON 隐藏副本的内存开销；修复切图后的延迟保存提前应用窗口编辑。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.6",
+    "date": "2026-12-14T21:51:42Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Sync waveform edits and batched document updates across windows. Protect newer revisions on deletion in both SQLite modes. Recover large standalone drafts on close, archive conflicts and request confirmation when browser storage is full."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.5",
+    "date": "2026-12-14T21:16:50Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Respect numeric counts for Vim row yanks and preserve connection label alignment when pasting signal rows between endpoints."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.4",
+    "date": "2026-12-14T20:51:42Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Suspend SVG hover paints during waveform scrolling without disabling selection. Release temporary SQLite files on close, import failure and library replacement. Verify cached SQLite identity before changing the active waveform data and save target."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.3",
+    "date": "2026-12-14T20:24:24Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Check chunk ordering and completeness before library copies and offline imports. Preserve legacy inline JSON and protect existing data on failure. Keep the wave workspace usable in narrow windows, resize the scope canvas correctly, collapse presenter notes on small screens and batch resize work in the timing and scope views."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.2",
+    "date": "2026-12-14T19:30:22Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Use one parser for preset import and avoid redundant per-rule preview reads. Preserve newer edits when files are being parsed, isolate delayed save responses across libraries, and keep browser SQLite writes atomic and retryable. Keep formula results independent of the initial bus or analog display format."
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.15.1",
+    "date": "2026-12-14T18:55:05Z",
+    "head": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+    "notes": [
+      "Protect edits from late responses on library changes, startup, preset imports and cross-window saves. Preserve unsaved scope drafts. Keep analog traces and cursor values consistent across numeric formats, recognize decimal literals, use signal-based auto ranges and limit memory for short signals in long captures."
+    ],
+    "commits": [
+      {
+        "id": "4d54fdeec046470e8e3e81a92d873f7aff2c6148",
+        "date": "2026-11-28T11:47:52+08:00",
+        "title": "Share waveform preset import with oscilloscope views",
+        "body": "Add the oscilloscope preset import entry using the source document's per-wave paths, preset JSON, variables and parser options. Synchronize imports across diagram and scope windows, including opener-free scopes, while preserving zoom, scroll and row display settings. Include buffered source edits, isolate other documents, restore focus on close, and retain explicit formal-library saving.\n\nReuse raw source reads for repeated text, CSV and NPY import rules through bounded per-file parser sessions. Keep sequence, column, filter and mapping options independent; preserve preset order; release sessions on completion or cancellation; reject files changed during import; add focused Go regression tests and source-reuse diagnostics.\n\nUpdate usage documentation, version history, release hashes and bundled Windows/Linux services for version 2026.11.28.1. Verified targeted Go/Python tests, Ubuntu WSL shared-read cases, browser import/synchronization scenarios, toolbar regression and release integrity. Exclude personal libraries, temporary data and unrelated workspace changes."
+      }
+    ],
+    "uncommitted": true
+  },
+  {
     "version": "2026.11.28.1",
     "date": "2026-11-28T03:45:48Z",
     "head": "50d179c7dd87f5621fdc8582cc326bea9b0a19d5",

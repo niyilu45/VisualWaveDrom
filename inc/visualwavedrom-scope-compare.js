@@ -1,6 +1,8 @@
 (function (global) {
   'use strict';
   const AXIS_HEIGHT = 38;
+  const CURSOR_TAB_HEIGHT = 18;
+  const CURSOR_TAB_WIDTH = 20;
   const NAME_WIDTH = 160;
   const COLLAPSED_ROW_HEIGHT = 24;
   const OVERLAY_PAIR_GAP = 6;
@@ -29,6 +31,10 @@
       this.active = false;
       this.generation = 0;
       this.tags = [];
+      this.onTagStorage = event => {
+        if (this.active && this.loadedNames && !this.tagsLocalOnly &&
+            (event.key === this.tagKey() || event.key == null)) this.readTags();
+      };
       this.selectedError = null;
       this.cache = null;
       this.scrollTop = 0;
@@ -38,6 +44,7 @@
       this.sequence = 0;
       this.pendingChanges = new Map();
       this.cursorSequence = 0;
+      this.pairKeys = new Map();
       this.collapsedPairs = new Set();
       this.manuallyHiddenPairs = new Set();
       this.currentDifferenceFilter = null;
@@ -54,6 +61,7 @@
       if (!popup) { this.scope.setStatus('浏览器阻止了比较窗口，请允许弹出式窗口', true); return; }
       this.popup = popup;
       this.active = true;
+      global.addEventListener('storage', this.onTagStorage);
       this.layout = 'vertical';
       this.collapsedPairs.clear();
       this.manuallyHiddenPairs.clear();
@@ -67,6 +75,17 @@
       doc.title = this.scope.meta.title + ' - 示波器比较';
       doc.documentElement.lang = 'zh-CN';
       document.querySelectorAll('link[href*="visualwavedrom-scope-compare.css"], link[href*="visualwavedrom-scope.css"]').forEach(css => {
+        // Size the new window before the first canvas measurement, even when
+        // the popup cannot reload styles from its opener.
+        try {
+          const rules = css.sheet?.cssRules;
+          if (rules?.length) {
+            const style = doc.createElement('style');
+            style.textContent = Array.from(rules, rule => rule.cssText).join('\n');
+            doc.head.appendChild(style);
+            if (style.sheet) return;
+          }
+        } catch (_error) { /* file: documents may not expose CSS rules */ }
         const link = doc.createElement('link');
         link.rel = 'stylesheet'; link.href = css.href; doc.head.appendChild(link);
       });
@@ -155,6 +174,13 @@
       this.pan = this.root.querySelector('.scope-compare-pan');
       this.panThumb = this.pan.firstElementChild;
       this.condition = this.root.querySelector('.scope-compare-condition');
+      this.navigateCursor = this.scope.createCursorNavigator(
+        () => this.cursorSequence, (direction, count) => this.jumpCursor(direction, count)
+      );
+      this.navigate = this.scope.createCursorNavigator(
+        () => this.cursorSequence, (direction, count) => this.jumpDifference(direction, count)
+      );
+      this.condition.addEventListener('input', () => { this.cursorSequence++; });
       this.cursorSignal = this.root.querySelector('.scope-compare-cursor-signal');
       this.measurements = this.root.querySelector('.scope-compare-measurements');
       this.delayCard = this.root.querySelector('.scope-compare-delay-card');
@@ -215,7 +241,7 @@
       this.shortcutEvents = new this.popup.AbortController();
       const { signal } = this.shortcutEvents;
       doc.addEventListener('keydown', (event) => {
-        if (!this.active || event.defaultPrevented || event.isComposing) return;
+        if (!this.active || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') {
           if (!this.delayCard.hidden) { event.preventDefault(); this.closeDelayCard(); }
           else this.close();
@@ -288,9 +314,13 @@
       if (this.busy) return;
       if (!this.result) return;
       if (action === 'filter-signals') {
-        return global.VisualWaveDromScopeSignalFilter.open(this.root.querySelector('[data-action="filter-signals"]'),
-          this.result.pairs.map(pair => ({ id: pair.name, name: pair.name })), this.manuallyHiddenPairs,
-          ids => this.applySignalFilter(ids), { currentDifferences: () => this.currentDifferenceSignals() });
+        this.signalFilterDialog = global.VisualWaveDromScopeSignalFilter.open(
+          this.root.querySelector('[data-action="filter-signals"]'), this.filterSignals(), this.manuallyHiddenPairs,
+          ids => this.applySignalFilter(ids), {
+            currentDifferences: this.loadedNames.right ? () => this.currentDifferenceSignals() : null,
+            onClose: () => { this.signalFilterDialog = null; }
+          });
+        return;
       }
       if (action === 'filter-current-differences') return this.toggleCurrentDifferenceFilter();
       if (action === 'swap') return this.swap();
@@ -305,11 +335,7 @@
       if (action === 'fit') return this.setView(0, this.result.total);
       if (action === 'fit-cursors') return this.fitCursors();
       if (action === 'fit-selection') return this.fitSelection();
-      if (action.startsWith('zoom-')) {
-        const span = (this.end - this.start) * (action === 'zoom-in' ? 0.5 : 2);
-        const center = this.selectedError ? this.selectedError.start : (this.start + this.end) / 2;
-        this.setView(center - span / 2, span);
-      }
+      if (action.startsWith('zoom-')) this.zoomBy(action === 'zoom-in' ? 0.5 : 2);
     }
 
     async currentDifferenceSignals(cursor = 'C') {
@@ -377,6 +403,7 @@
 
     async swap() {
       if (!this.loadedNames.right || this.loadedNames.left === this.loadedNames.right) return;
+      this.cursorSequence++;
       const sequence = ++this.sequence;
       const generation = this.generation;
       const selected = this.selectedError && { ...this.selectedError,
@@ -404,8 +431,7 @@
         }
         this.selectedError = selected;
         this.setBusy(false, '已交换比较图 A 和 B');
-        if (selected) this.chooseError(selected, false);
-        else this.draw();
+        if (selected) this.chooseError(selected);
         this.schedule();
       } finally {
         if (this.active && sequence === this.sequence) {
@@ -453,6 +479,7 @@
       }
       const anchor = this.refreshAnchor;
       this.scope.log('scope-compare', { phase: 'load-start', source: leftName, target: rightName });
+      this.signalFilterDialog?.suspend();
       this.setBusy(true, refresh ? '正在同步比较数据…' : '正在载入比较图并计算公式…');
       this.cursorSequence++;
       this.result = this.cache = this.selectedError = null;
@@ -463,6 +490,7 @@
       this.releaseCanvasBuffers();
       if (!refresh) {
         this.tags = [];
+        this.tagsLocalOnly = false;
         this.renderTags();
         this.buildPanes();
       }
@@ -495,25 +523,27 @@
           return documents.get(name);
         };
         const [leftDocument, document] = await Promise.all([
-          !reuseLeft && (leftName !== ownSource || changes?.get(leftName)) ? getDocument(leftName) : null,
+          !reuseLeft && (leftName !== ownSource || changes?.get(leftName) || this.scope.dataDraftDirty)
+            ? getDocument(leftName) : null,
           reuseRight ? null : rightName ? getDocument(rightName) : { content: '{}' }
         ]);
         if (!this.active || sequence !== this.sequence) return;
-        const currentContent = !reuseLeft && !leftDocument && this.scope.dataDraftDirty ? await this.scope.buildDraftSourceContent() : null;
-        if (!this.active || sequence !== this.sequence) return;
         const result = await this.scope.worker.call('compare-start', { content: document?.content, transient: document?.transientState,
+          leftParameterData: this.scope.parameterDataFor(leftDocument?.content),
+          rightParameterData: this.scope.parameterDataFor(document?.content),
           single: !rightName,
           leftDelays: this.delayOverrides.left.get(leftName),
           rightDelays: this.delayOverrides.right.get(rightName),
-          leftDocument, reuseLeft, reuseRight, currentContent,
+          leftDocument, reuseLeft, reuseRight,
           currentNames: leftDocument ? null : this.scope.meta.rows.map((row) => this.scope.signalDisplayName(row.index)) });
         if (!this.active || sequence !== this.sequence) return;
         if (this.currentDifferenceFilter) {
+          const column = this.snapColumn(this.currentDifferenceFilter.column, result.total);
           const names = await this.scope.worker.call('compare-current-differences', {
-            generation: result.generation, column: this.currentDifferenceFilter.column
+            generation: result.generation, column
           });
           if (!this.active || sequence !== this.sequence) return;
-          this.currentDifferenceFilter.names = new Set(names);
+          this.currentDifferenceFilter = { column, names: new Set(names) };
         }
         this.result = result;
         this.generation = result.generation;
@@ -526,10 +556,7 @@
         if (!reuseRight) this.rightRenderer = this.scope.createComparisonRenderer(result.right,
           document.display || this.remapDisplay(rightDisplay, result.right), document.transientState);
         else this.rightRenderer.meta = result.right;
-        const pairNames = new Set(result.pairs.map(pair => pair.name));
-        for (const name of this.collapsedPairs) {
-          if (!pairNames.has(name)) this.collapsedPairs.delete(name);
-        }
+        const remap = this.rebindSignals(anchor);
         this.filteredPairs = this.hiddenSignalPairs();
         this.rebuildRowOffsets();
         this.selectedError = null;
@@ -544,10 +571,12 @@
           if (this.rangeSelection) {
             const pair = result.pairs.findIndex(item => item.name === this.rangeSelection.signal);
             const end = Math.min(result.total, this.rangeSelection.end);
-            if (pair < 0 || end <= this.rangeSelection.start) this.rangeSelection = null;
+            if (pair < 0 || this.filteredPairs.has(this.rangeSelection.signal) ||
+                end <= this.rangeSelection.start) this.rangeSelection = null;
             else Object.assign(this.rangeSelection, { pair, end });
           }
           this.syncPaneGeometry();
+          this.renderTags();
         } else {
           this.scrollTop = 0;
           this.activeCursor = ''; this.cursorPositions = { A: 0, B: Math.max(0, result.total - 1), C: null };
@@ -555,11 +584,13 @@
           this.readTags();
           this.buildPanes();
         }
+        this.ensureVisibleCursorPair();
         const warnings = result.pairs.filter((pair) => pair.diagnostics.some(Boolean));
         this.setBusy(false, warnings.length ? warnings.map((pair) => pair.name + '：' + pair.diagnostics.filter(Boolean).join('；')).join(' / ')
           : rightName ? '比较完成 · ' + result.pairs.length + ' 对信号 · ' + result.errorCount + ' 处差异'
             : result.pairs.length + ' 个信号 · 可选择比较图 B');
         this.count.textContent = rightName ? (result.errorCount ? result.errorCount + ' 处差异' : '无差异') : '';
+        this.signalFilterDialog?.refresh(this.filterSignals(), remap);
         this.setView(anchor?.start ?? 0, followFullExtent ? result.total : anchor?.span ?? result.total);
         if (!refresh) this.panes[0]?.canvas.focus({ preventScroll: true });
         this.refreshAnchor = null;
@@ -572,6 +603,7 @@
           await this.scope.worker.call('compare-close').catch(() => {});
           if (!this.active || sequence !== this.sequence) return;
           this.setBusy(false, '比较失败：' + error.message);
+          this.signalFilterDialog?.suspend('同步失败，已暂停筛选。请检查波形数据或重新选择比较图。');
           this.scope.log('scope-compare', { phase: 'error', target: rightName, message: error.message });
         }
       } finally {
@@ -628,14 +660,9 @@
       this.closeDelayCard();
       if (delay.commDly === row.delays.commDly && delay.dly === row.delays.dly) return;
       const name = this.loadedNames[side];
-      const overrides = { ...this.delayOverrides[side].get(name), [row.rowId]: delay };
-      if (delay.commDly !== row.delays.commDly) {
-        this.result[side].rows.forEach((member) => {
-          if (member !== row && member.arrayGroup?.index !== -1) {
-            overrides[member.rowId] = { commDly: delay.commDly, dly: member.delays.dly };
-          }
-        });
-      }
+      const overrides = this.delayOverrides[side].get(name) || { signals: Object.create(null) };
+      if (delay.commDly !== row.delays.commDly) overrides.commDly = delay.commDly;
+      if (delay.dly !== row.delays.dly) overrides.signals[row.delayKey] = delay.dly;
       this.delayOverrides[side].set(name, overrides);
       const followFullExtent = this.start === 0 && this.end === this.result.total;
       await this.load(new Map(), { followFullExtent });
@@ -648,6 +675,8 @@
         const key = row.sourceName || row.name;
         if (!rows.has(key)) rows.set(key, { entries: [], next: 0 });
         rows.get(key).entries.push({
+          sourceBusFormat: row.busFormat,
+          sourceAnalogFormat: row.analogFormat,
           modes: renderer.modes[row.index], busFormats: renderer.busFormats[row.index],
           analogFormats: renderer.analogFormats[row.index], rowStyles: renderer.rowStyles[row.index],
           rowHeights: renderer.rowHeights[row.index]
@@ -662,7 +691,10 @@
       meta.rows.forEach(row => {
         const queue = rows.get(row.sourceName || row.name);
         const entry = queue && queue.entries[queue.next++];
-        if (entry) Object.keys(display).forEach(key => { display[key][row.index] = entry[key]; });
+        if (!entry) return;
+        Object.keys(display).forEach(key => { display[key][row.index] = entry[key]; });
+        display.busFormats[row.index] = this.scope.refreshedBusFormat(row.busFormat, entry.busFormats, entry.sourceBusFormat);
+        display.analogFormats[row.index] = this.scope.refreshedAnalogFormat(row.analogFormat, entry.analogFormats, entry.sourceAnalogFormat);
       });
       return display;
     }
@@ -707,6 +739,37 @@
         this.busy || !this.result || !this.collapsedPairs.size;
     }
 
+    filterSignals() {
+      return this.result.pairs.map(pair => ({ id: pair.name, name: pair.name }));
+    }
+
+    rebindSignals(anchor) {
+      // A new literal "sig_1" can change the second "sig" display name to "sig_2".
+      // Keep only names and occurrences across loads, never the old sampled data.
+      const previous = this.pairKeys;
+      const counts = new Map(), names = new Map();
+      this.pairKeys = new Map();
+      for (const pair of this.result.pairs) {
+        const row = this.result.left.rows[pair.left] || this.result.right.rows[pair.right];
+        const base = String(row.name || '');
+        const occurrence = counts.get(base) || 0;
+        counts.set(base, occurrence + 1);
+        const key = JSON.stringify([base, occurrence]);
+        this.pairKeys.set(pair.name, key);
+        names.set(key, pair.name);
+      }
+      const renamed = name => names.get(previous.get(name));
+      const remap = ids => new Set(Array.from(ids, renamed).filter(name => name != null));
+      this.manuallyHiddenPairs = remap(this.manuallyHiddenPairs);
+      this.collapsedPairs = remap(this.collapsedPairs);
+      if (anchor) {
+        anchor.signal = renamed(anchor.signal);
+        anchor.topSignal = renamed(anchor.topSignal);
+        if (this.rangeSelection) this.rangeSelection.signal = renamed(this.rangeSelection.signal);
+      }
+      return remap;
+    }
+
     applySignalFilter(ids) {
       if (!this.result || this.busy) return;
       this.manuallyHiddenPairs = ids;
@@ -727,6 +790,13 @@
       button.textContent = this.currentDifferenceFilter ? '展开当前无差异信号' : '隐藏当前无差异信号';
     }
 
+    ensureVisibleCursorPair() {
+      const pairs = this.result.pairs;
+      if (!pairs[this.cursorPair] || this.filteredPairs.has(pairs[this.cursorPair].name)) {
+        this.cursorPair = pairs.findIndex(pair => !this.filteredPairs.has(pair.name));
+      }
+    }
+
     syncSignalVisibility() {
       this.updateSignalFilterControls();
       const ids = this.hiddenSignalPairs();
@@ -735,9 +805,7 @@
       this.cache = null;
       this.drawnView = null;
       if (ids.has(this.rangeSelection?.signal)) this.rangeSelection = null;
-      if (this.cursorPair < 0 || ids.has(this.result.pairs[this.cursorPair]?.name)) {
-        this.cursorPair = this.result.pairs.findIndex(pair => !ids.has(pair.name));
-      }
+      this.ensureVisibleCursorPair();
       this.cursorSequence++;
       this.refreshCollapsedLayout();
     }
@@ -874,7 +942,7 @@
     bindRowResize(controls) {
       controls.addEventListener('pointerdown', event => {
         const handle = event.target.closest('[data-resize-pair]');
-        if (!handle || event.button !== 0 || this.busy || !this.result || this.rowResize) return;
+        if (!handle || event.isPrimary === false || event.button !== 0 || this.busy || !this.result || this.rowResize) return;
         event.preventDefault();
         controls.setPointerCapture(event.pointerId);
         this.rowResize = {
@@ -974,7 +1042,7 @@
         this.setView(start, this.end - this.start);
       };
       pan.addEventListener('pointerdown', event => {
-        if (event.button !== 0 || thumb.tabIndex < 0) return;
+        if (event.isPrimary === false || event.button !== 0 || thumb.tabIndex < 0 || drag) return;
         const rect = pan.getBoundingClientRect();
         const handle = thumb.getBoundingClientRect();
         const travel = rect.width - handle.width;
@@ -990,7 +1058,11 @@
         if (event.target !== thumb) move(event);
       });
       pan.addEventListener('pointermove', move);
-      pan.addEventListener('lostpointercapture', () => { drag = null; pan.classList.remove('dragging'); });
+      pan.addEventListener('lostpointercapture', event => {
+        if (drag?.id !== event.pointerId) return;
+        drag = null;
+        pan.classList.remove('dragging');
+      });
       thumb.addEventListener('keydown', event => {
         if (thumb.tabIndex < 0) return;
         const span = this.end - this.start;
@@ -1042,6 +1114,7 @@
         spacer.style.height = (this.result ? this.rowOffsets.at(-1) : 0) + 'px';
         viewport.appendChild(spacer);
         const canvas = document.createElement('canvas');
+        this.scope.preparePlotCanvas(canvas);
         canvas.tabIndex = 0;
         const cursorCanvas = document.createElement('canvas');
         cursorCanvas.className = 'scope-compare-cursor-layer';
@@ -1091,7 +1164,9 @@
         this.panes.push(item);
         viewport.scrollTop = this.scrollTop;
         viewport.addEventListener('scroll', () => {
-          if (!this.panes.includes(item)) return;
+          // A mirrored scroll event can arrive after the other pane has already
+          // received the next wheel input. Never write the old offset back.
+          if (!this.panes.includes(item) || viewport.scrollTop === this.scrollTop) return;
           const limit = Math.min(...this.panes.map(pane => pane.viewport.scrollHeight - pane.viewport.clientHeight));
           const next = Math.min(viewport.scrollTop, limit);
           const changed = next !== this.scrollTop;
@@ -1101,27 +1176,29 @@
         });
         body.addEventListener('wheel', (event) => {
           event.preventDefault();
+          const names = this.nameWidth(item);
+          const width = Math.max(1, canvas.clientWidth - names);
+          const { horizontal, pixels } = this.scope.wheelMotion(event, width, viewport.clientHeight);
+          if (!pixels) return;
           if (event.ctrlKey || event.metaKey) {
             const rect = canvas.getBoundingClientRect();
-            const names = this.nameWidth(item);
             const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - names) / Math.max(1, rect.width - names)));
-            const old = this.end - this.start;
-            const span = old * Math.exp(Math.max(-1, Math.min(1, event.deltaY / 400)));
-            this.setView(this.start + ratio * (old - span), span);
-          } else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+            this.zoomBy(Math.exp(Math.max(-1, Math.min(1, pixels / 400))), ratio);
+          } else if (horizontal) {
             const run = event.target.closest('.scope-compare-collapsed-run');
             if (run && run.scrollWidth > run.clientWidth) {
-              run.scrollLeft += event.deltaX || event.deltaY;
+              run.scrollLeft += pixels;
               return;
             }
-            this.setView(this.start + (event.deltaX || event.deltaY) * (this.end - this.start) / Math.max(1, canvas.clientWidth), this.end - this.start);
-          } else viewport.scrollTop += event.deltaY * 0.5;
+            this.setView(this.start + pixels * (this.end - this.start) / width, this.end - this.start);
+          } else viewport.scrollTop += pixels * 0.5;
         }, { passive: false });
         canvas.addEventListener('click', (event) => {
           if (performance.now() < (item.suppressClickUntil || 0)) return;
           void this.selectAt(event, item);
         });
         canvas.addEventListener('pointerdown', (event) => {
+          if (event.isPrimary === false || item.drag || item.cursorDrag || item.rangeDrag) return;
           // Suppress the click from the previous gesture, not a new press.
           item.suppressClickUntil = 0;
           const touch = event.pointerType === 'touch';
@@ -1133,12 +1210,12 @@
           if (event.button !== 1 && !touch) return;
           event.preventDefault();
           canvas.setPointerCapture(event.pointerId);
-          item.drag = { x: event.clientX, y: event.clientY, start: this.start, scrollTop: viewport.scrollTop, touch, moved: false };
+          item.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: this.start, scrollTop: viewport.scrollTop, touch, moved: false };
         });
         canvas.addEventListener('pointermove', (event) => {
           if (item.cursorDrag) { this.moveCursorDrag(event, item); return; }
           if (item.rangeDrag) { this.moveRangeDrag(event, item); return; }
-          if (!item.drag) return;
+          if (item.drag?.id !== event.pointerId) return;
           const dx = event.clientX - item.drag.x;
           const dy = event.clientY - item.drag.y;
           if (Math.abs(dx) + Math.abs(dy) > 5) item.drag.moved = true;
@@ -1150,17 +1227,29 @@
           if (item.cursorDrag) { this.finishCursorDrag(event, item); return; }
           if (item.rangeDrag) { this.finishRangeDrag(event, item); return; }
           const drag = item.drag;
+          if (drag?.id !== event.pointerId) return;
           item.drag = null;
-          if (drag && drag.moved) item.suppressClickUntil = performance.now() + 400;
-          else if (drag && drag.touch) {
+          if (drag.moved) item.suppressClickUntil = performance.now() + 400;
+          else if (drag.touch) {
             item.suppressClickUntil = performance.now() + 400;
             void this.selectAt(event, item);
           }
         });
-        canvas.addEventListener('pointercancel', (event) => {
+        const cancelDrag = event => {
           if (item.rangeDrag) this.finishRangeDrag(event, item, true);
-          item.drag = item.cursorDrag = null;
-        });
+          if (item.drag?.id === event.pointerId) item.drag = null;
+          if (item.cursorDrag?.pointerId === event.pointerId) {
+            const drag = item.cursorDrag;
+            item.cursorDrag = null;
+            if (drag.moved && drag.generation === this.generation) {
+              this.cursorPositions[drag.name] = drag.previous;
+              this.updateCursorControls();
+              this.drawCursorOverlays();
+            }
+          }
+        };
+        canvas.addEventListener('pointercancel', cancelDrag);
+        canvas.addEventListener('lostpointercapture', cancelDrag);
       });
       if (this.result) {
         this.syncPaneGeometry();
@@ -1175,6 +1264,22 @@
       return Math.min(NAME_WIDTH, Math.max(pane?.namesHeader ? 105 : 85, (pane?.canvas.clientWidth || 600) * 0.26));
     }
 
+    zoomBy(factor, pointerRatio) {
+      if (!this.result || this.busy) return;
+      const old = this.end - this.start;
+      const span = Math.max(0.5, Math.min(this.result.total, old * factor));
+      // Clamp before computing the anchor so zooming at the limit cannot pan.
+      if (Math.abs(span - old) < 1e-9) return;
+      if (pointerRatio != null) {
+        this.setView(this.start + pointerRatio * (old - span), span);
+        return;
+      }
+      const selected = this.selectedError?.position ?? this.selectedError?.start;
+      const center = selected != null && selected >= this.start && selected < this.end
+        ? selected : (this.start + this.end) / 2;
+      this.setView(center - span / 2, span);
+    }
+
     setView(start, span) {
       if (!this.result) return;
       if (!Number.isFinite(span) || !Number.isFinite(start)) return;
@@ -1186,8 +1291,12 @@
       this.end = nextEnd;
       this.startInput.value = Number(this.start.toFixed(3));
       this.spanInput.value = Number(span.toFixed(3));
-      this.startInput.max = Math.max(0, this.result.total - 0.5);
-      this.spanInput.max = this.result.total;
+      if (this.spanInput.max !== String(this.result.total)) {
+        this.startInput.max = Math.max(0, this.result.total - 0.5);
+        this.spanInput.max = this.result.total;
+        const digits = String(Math.ceil(this.result.total)).length;
+        this.root.style.setProperty('--scope-cycle-width', (digits + 4) + 'ch');
+      }
       this.updatePan();
       if (changed || this.drawnView?.start !== nextStart || this.drawnView?.end !== nextEnd) this.schedule();
     }
@@ -1218,13 +1327,14 @@
       if (!coverage || coverage.generation !== view.generation || coverage.start > view.start + 1e-9
           || coverage.end < view.end - 1e-9 || coverage.rowStart > view.rowStart || coverage.rowEnd < view.rowEnd) return false;
       if (coverage.filteredPairs !== this.filteredPairs) return false;
-      if (!precise) return true;
+      // A lower-resolution preview is fine, but a reopened row has no samples.
       if (coverage.collapsedPairs?.size) {
         for (let index = view.rowStart; index < view.rowEnd; index += 1) {
           const name = this.result.pairs[index].name;
           if (!this.collapsedPairs.has(name) && coverage.collapsedPairs.has(name)) return false;
         }
       }
+      if (!precise) return true;
       const density = view.width / (view.end - view.start);
       return Math.abs(coverage.density - density) <= density * 0.05;
     }
@@ -1233,6 +1343,49 @@
       if (!this.covers(coverage, view, false)) return false;
       const ratio = coverage.density * (view.end - view.start) / view.width;
       return ratio >= 0.5 && ratio <= 2;
+    }
+
+    missingRows(view) {
+      const old = this.cache?.view;
+      if (!old || old.generation !== view.generation || old.filteredPairs !== view.filteredPairs
+          || old.start !== view.start || old.end !== view.end || old.width !== view.width) return view;
+      const first = Math.max(old.rowStart, view.rowStart);
+      const end = Math.min(old.rowEnd, view.rowEnd);
+      // A vertical scroll exposes a single strip. Refetch the whole window
+      // when a resize exposes both ends or a previously hidden row reopens.
+      if (first >= end || (first > view.rowStart && end < view.rowEnd)) return view;
+      for (let i = first; i < end; i++) {
+        const name = this.result.pairs[i].name;
+        if (old.collapsedPairs.has(name) !== view.collapsedPairs.has(name)) return view;
+      }
+      if (first > view.rowStart) return { ...view, rowEnd: first };
+      if (end < view.rowEnd) return { ...view, rowStart: end };
+      return view;
+    }
+
+    windowPayload(strip) {
+      // Cloning every signal's display settings on each scroll is expensive.
+      // Multi-wave rows also need the analog formats of off-screen sources.
+      const request = { ...strip };
+      for (const side of SIDES) {
+        const renderer = side === 'left' ? this.leftRenderer : this.rightRenderer;
+        const modes = {}, bus = {}, analog = {};
+        for (let i = strip.rowStart; i < strip.rowEnd; i++) {
+          const pair = this.result.pairs[i];
+          const index = pair[side];
+          if (index < 0 || strip.filteredPairs.has(pair.name) || strip.collapsedPairs.has(pair.name)) continue;
+          modes[index] = renderer.modes[index];
+          bus[index] = renderer.busFormats[index];
+          analog[index] = renderer.analogFormats[index];
+          for (const source of renderer.meta.rows[index]?.multiWave?.sources || []) {
+            analog[source.rowIndex] = renderer.analogFormats[source.rowIndex];
+          }
+        }
+        request[side + 'Modes'] = modes;
+        request[side + 'BusFormats'] = bus;
+        request[side + 'AnalogFormats'] = analog;
+      }
+      return request;
     }
 
     async render() {
@@ -1259,20 +1412,21 @@
       const start = Math.max(0, viewport.start - span / 2);
       const end = Math.min(this.result.total, viewport.end + span / 2);
       const margin = Math.min(8, Math.max(2, Math.ceil((viewport.rowEnd - viewport.rowStart) / 3)));
-      const left = this.leftRenderer, right = this.rightRenderer;
-      const view = { start, end, rowStart: Math.max(0, viewport.rowStart - margin),
-        rowEnd: Math.min(this.result.pairs.length, viewport.rowEnd + margin),
+      // Cover another wheel step while the worker prepares the incoming rows.
+      const step = this.drawnView ? viewport.rowStart - this.drawnView.rowStart : 0;
+      const ahead = Math.min(12, Math.max(margin, Math.abs(step) + 1));
+      const view = { start, end, rowStart: Math.max(0, viewport.rowStart - (step < 0 ? ahead : margin)),
+        rowEnd: Math.min(this.result.pairs.length, viewport.rowEnd + (step > 0 ? ahead : margin)),
         generation, density, width: Math.min(8192, Math.ceil((end - start) * density)),
         windowToken: (this.windowToken = (this.windowToken || 0) + 1),
         collapsedPairs: new Set(this.collapsedPairs),
-        filteredPairs: this.filteredPairs,
-        leftModes: left.modes, leftBusFormats: left.busFormats, leftAnalogFormats: left.analogFormats,
-        rightModes: right.modes, rightBusFormats: right.busFormats, rightAnalogFormats: right.analogFormats };
+        filteredPairs: this.filteredPairs };
       this.loadingView = view;
-      const request = this.windowRequest = this.scope.worker.call('compare-window', view);
       let paintedCurrent = false;
       try {
-        const data = await request;
+        const strip = this.missingRows(view);
+        this.windowRequest = this.scope.worker.call('compare-window', this.windowPayload(strip));
+        const data = await this.windowRequest;
         if (!view.cancelled && !data.cancelled && this.active && this.result && generation === this.generation
             && view.filteredPairs === this.filteredPairs) {
           const current = this.viewport();
@@ -1283,9 +1437,22 @@
             if (!errors.has(error.pair)) errors.set(error.pair, []);
             errors.get(error.pair).push(error);
           });
-          this.cache = { view, errors,
+          const next = { view, errors,
             left: new Map(data.left.rows.map(row => [row.index, row])),
             right: new Map(data.right.rows.map(row => [row.index, row])) };
+          if (strip !== view) {
+            // Only carry the intersection forward, never retain scrolled-out rows.
+            for (let i = view.rowStart; i < view.rowEnd; i++) {
+              if (i >= strip.rowStart && i < strip.rowEnd) continue;
+              const pair = this.result.pairs[i];
+              for (const side of SIDES) {
+                const row = this.cache[side].get(pair[side]);
+                if (row) next[side].set(row.index, row);
+              }
+              if (this.cache.errors.has(i)) errors.set(i, this.cache.errors.get(i));
+            }
+          }
+          this.cache = next;
           this.draw(current);
           paintedCurrent = exact;
         }
@@ -1415,7 +1582,6 @@
       const inNameColumn = event.clientX - rect.left < this.nameWidth(pane);
       if (!pair || y - this.rowOffsets[row] >= this.pairContentHeight(row)
           || (!inNameColumn && this.collapsedPairs.has(pair.name))) return;
-      const column = this.columnAt(event, pane);
       this.cursorPair = row;
       if (pane.side !== 'overlay') this.cursorSide = pane.side;
       else if (!inNameColumn) this.cursorSide = this.overlaySideAt(event, pane, row);
@@ -1426,10 +1592,14 @@
         return;
       }
       if (!this.activeCursor) this.rangeSelection = null;
-      this.moveCursor(this.activeCursor || 'C', column);
-      const generation = this.generation;
-      const error = await this.scope.worker.call('compare-inspect', { generation, pair: row, column });
-      if (this.active && !this.busy && generation === this.generation && error) this.chooseError(error, false);
+      const cursor = this.activeCursor || 'C';
+      this.moveCursor(cursor, this.clickedColumn(event, pane, row));
+      const generation = this.generation, sequence = this.cursorSequence;
+      const error = await this.scope.worker.call('compare-inspect', { generation, pair: row, column: this.cursorPositions[cursor] });
+      if (this.active && !this.busy && generation === this.generation && sequence === this.cursorSequence && error) {
+        this.chooseError(error);
+        this.schedule();
+      }
     }
 
     columnAt(event, pane) {
@@ -1440,8 +1610,24 @@
         / Math.max(1, rect.width - names) * (end - start);
     }
 
-    snapColumn(column) {
-      return Math.max(0, Math.min(Math.round(column * 2) / 2, Math.ceil(this.result.total * 2) / 2 - 0.5));
+    clickedColumn(event, pane, row) {
+      const column = this.columnAt(event, pane);
+      const nearest = this.snapColumn(column);
+      const { start, end } = this.drawnView;
+      if (nearest < start) return Math.ceil(start * 2) / 2;
+      if (nearest >= end) return (Math.ceil(end * 2) - 1) / 2;
+      // At a visible error boundary, keep a click on the side it landed on.
+      // Allow one CSS pixel for browsers that round pointer coordinates.
+      const pixel = (end - start) / Math.max(1, pane.canvas.clientWidth - this.nameWidth(pane));
+      if (nearest - column > pixel && nearest - 0.5 >= start &&
+          this.cache?.errors.get(row)?.some(error => error.start === nearest || error.end === nearest)) {
+        return nearest - 0.5;
+      }
+      return nearest;
+    }
+
+    snapColumn(column, total = this.result.total) {
+      return Math.max(0, Math.min(Math.round(column * 2) / 2, Math.ceil(total * 2) / 2 - 0.5));
     }
 
     selectCursor(name) {
@@ -1459,26 +1645,32 @@
       this.setView(this.cursorPositions[name] - span / 2, span);
     }
 
-    moveCursor(name, column) {
+    positionCursor(name, column) {
       this.cursorSequence++;
-      if (name === 'C') {
-        this.selectedError = null;
-        this.updateErrorControls();
-      }
       this.cursorPositions[name] = this.snapColumn(column);
       this.updateCursorControls();
+    }
+
+    moveCursor(name, column) {
+      this.positionCursor(name, column);
+      if (this.selectedError) {
+        this.chooseError(null);
+        this.schedule();
+      }
       this.drawCursorOverlays();
     }
 
     cursorTrack(pane) {
       const offset = this.nameWidth(pane), width = Math.max(1, pane.canvas.clientWidth - offset);
       const view = this.drawnView || { start: this.start, end: this.end };
-      return CURSORS.filter(name => this.cursorPositions[name] != null).map(name => {
+      const cursors = CURSORS.filter(name => this.cursorPositions[name] != null).map(name => {
         const column = this.cursorPositions[name];
         const x = offset + (column - view.start) / (view.end - view.start) * width;
-        return { name, x, inView: column >= view.start && column <= view.end,
-          marker: Math.max(offset + 10, Math.min(offset + width - 10, x)) };
-      }).sort((a, b) => Number(a.name === (this.activeCursor || 'C')) - Number(b.name === (this.activeCursor || 'C')));
+        return { name, x, inView: column >= view.start && column <= view.end };
+      });
+      const reserved = !offset && pane.namesHeader ? pane.namesHeader.offsetWidth : 0;
+      this.scope.layoutCursorTabs(cursors, offset + reserved, offset + width, CURSOR_TAB_WIDTH);
+      return cursors.sort((a, b) => Number(a.name === (this.activeCursor || 'C')) - Number(b.name === (this.activeCursor || 'C')));
     }
 
     drawCursorOverlays() {
@@ -1517,10 +1709,12 @@
             ctx.setLineDash(cursor.name === 'C' ? [9, 5] : []);
             ctx.beginPath(); ctx.moveTo(cursor.x, AXIS_HEIGHT); ctx.lineTo(cursor.x, height); ctx.stroke();
           }
-          ctx.fillStyle = color; ctx.fillRect(cursor.marker - 10, 0, 20, active ? 20 : 17);
+          const tabHeight = active ? CURSOR_TAB_HEIGHT : CURSOR_TAB_HEIGHT - 2;
+          ctx.fillStyle = color;
+          ctx.fillRect(cursor.marker - CURSOR_TAB_WIDTH / 2, AXIS_HEIGHT - tabHeight, CURSOR_TAB_WIDTH, tabHeight);
           ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
           ctx.font = 'bold 11px "Segoe UI", sans-serif';
-          ctx.fillText(cursor.name, cursor.marker, active ? 10 : 8.5);
+          ctx.fillText(cursor.name, cursor.marker, AXIS_HEIGHT - tabHeight / 2);
         }
         ctx.restore();
       }
@@ -1584,13 +1778,15 @@
       const rect = pane.canvas.getBoundingClientRect();
       const x = event.clientX - rect.left, y = event.clientY - rect.top;
       if (x < this.nameWidth(pane)) return false;
-      const marker = this.cursorTrack(pane).reverse().find(cursor => y < 20
-        ? Math.abs(x - cursor.marker) <= 10
+      const marker = this.cursorTrack(pane).reverse().find(cursor => y < AXIS_HEIGHT
+        ? y >= AXIS_HEIGHT - CURSOR_TAB_HEIGHT && Math.abs(x - cursor.marker) <= CURSOR_TAB_WIDTH / 2
         : y >= AXIS_HEIGHT && cursor.name !== 'C' && cursor.inView && Math.abs(x - cursor.x) <= 4);
       if (!marker) return false;
       event.preventDefault();
       pane.canvas.setPointerCapture(event.pointerId);
-      pane.cursorDrag = { ...marker, pointerId: event.pointerId, startX: event.clientX, moved: false };
+      pane.cursorDrag = { ...marker, pointerId: event.pointerId, startX: event.clientX, moved: false,
+        grabOffset: marker.inView && y < AXIS_HEIGHT ? x - marker.x : 0,
+        previous: this.cursorPositions[marker.name], generation: this.generation };
       return true;
     }
 
@@ -1598,7 +1794,7 @@
       const drag = pane.cursorDrag;
       if (drag.pointerId !== event.pointerId || !this.drawnView || this.busy) return;
       if (Math.abs(event.clientX - drag.startX) > 2) drag.moved = true;
-      if (drag.moved) this.moveCursor(drag.name, this.columnAt(event, pane));
+      if (drag.moved) this.moveCursor(drag.name, this.columnAt({ clientX: event.clientX - drag.grabOffset }, pane));
     }
 
     finishCursorDrag(event, pane) {
@@ -1638,7 +1834,7 @@
       for (const action of ['edge-prev', 'edge-next']) this.root.querySelector('[data-action="' + action + '"]').disabled = !enabled;
     }
 
-    async navigateCursor(direction) {
+    async jumpCursor(direction, count) {
       const pair = this.result?.pairs[this.cursorPair];
       if (!pair || this.busy) return;
       const side = pair[this.cursorSide] >= 0 ? this.cursorSide : this.cursorSide === 'left' ? 'right' : 'left';
@@ -1647,57 +1843,66 @@
       const condition = this.condition.value.trim();
       const sequence = ++this.cursorSequence, generation = this.generation;
       try {
-        const result = await this.scope.worker.call('compare-navigate', { generation, side, rowIndex,
+        const result = await this.scope.worker.call('compare-navigate', { generation, side, rowIndex, count,
           column: this.cursorPositions[name] ?? this.start, direction, kind: condition ? 'condition' : 'edge',
-          condition, mode: renderer.modes[rowIndex], analogFormat: renderer.analogFormats[rowIndex] });
+          includeStart: this.cursorPositions[name] == null, busFormat: renderer.busFormats[rowIndex],
+          condition, mode: renderer.modes[rowIndex], analogFormat: renderer.analogFormats[rowIndex],
+          analogFormats: renderer.multiWaveCursorFormats(rowIndex) });
         if (!this.active || sequence !== this.cursorSequence || generation !== this.generation) return;
-        if (!result.found) { this.status.textContent = '没有匹配的边沿'; return; }
+        if (!result.found) {
+          this.status.textContent = pair.name + '：' + (result.currentMatches ? '当前值已匹配，' : '')
+            + (direction < 0 ? '前方' : '后方') + '没有其他匹配边沿';
+          return this.cursorSequence;
+        }
         this.moveCursor(name, result.column);
-        if (result.column < this.start || result.column > this.end) this.locateCursor(name);
+        if (result.column < this.start || result.column >= this.end) this.locateCursor(name);
         this.status.textContent = name + ' 已跳到 ' + pair.name + ' 的匹配边沿：' + result.column + ' cycle';
+        return this.cursorSequence;
       } catch (error) {
         if (this.active && sequence === this.cursorSequence) this.status.textContent = error.message;
       }
     }
 
-    async navigate(direction) {
-      if (this.differencePending || !this.result?.errorCount) return;
-      const generation = this.generation, sequence = this.cursorSequence;
+    async jumpDifference(direction, count) {
+      if (!this.active || this.busy || !this.result?.errorCount) return;
+      const generation = this.generation, sequence = ++this.cursorSequence;
       const name = this.activeCursor || 'C';
       const position = this.cursorPositions[name];
       const column = position ?? (direction > 0 ? this.start : this.end);
-      this.differencePending = true;
       try {
         const error = await this.scope.worker.call('compare-difference', {
-          generation, column, direction, hasCursor: position != null, filteredPairs: this.filteredPairs
+          generation, column, direction, count, hasCursor: position != null, filteredPairs: this.filteredPairs
         });
         if (!this.active || this.busy || generation !== this.generation || sequence !== this.cursorSequence) return;
         if (!error || this.snapColumn(error.runStart) === position) {
           this.status.textContent = (direction > 0 ? '后方' : '前方') + '没有更多差异';
-          return;
+          return this.cursorSequence;
         }
-        this.rangeSelection = null;
+        this.jump(error.pair, error.runStart, error.runEnd, error);
         const hidden = this.filteredPairs.has(this.result.pairs[error.pair].name);
-        if (!hidden) this.cursorPair = error.pair;
-        this.moveCursor(name, error.runStart);
-        this.chooseError(error, true);
         this.status.textContent += ' · 连续差异 cycle ' + error.runStart + '–' + error.runEnd
           + (hidden ? ' · 该信号已被筛选隐藏' : '');
-      } finally {
-        this.differencePending = false;
+        return this.cursorSequence;
+      } catch (error) {
+        if (this.active && sequence === this.cursorSequence && generation === this.generation && !this.busy) {
+          this.status.textContent = error.message;
+        }
       }
     }
 
-    chooseError(error, jump) {
+    chooseError(error) {
       this.selectedError = error;
+      this.updateErrorControls();
+      if (!error) {
+        this.count.textContent = this.result.errorCount + ' 处差异';
+        this.status.textContent = '';
+        return;
+      }
       const pair = this.result.pairs[error.pair];
       this.count.textContent = (error.index + 1) + ' / ' + this.result.errorCount + ' 处差异';
       this.status.textContent = pair.name + ' · cycle ' + error.start + '–' + error.end + ' · ' + error.reason
         + ' · cycle ' + (error.position == null ? error.start : error.position)
         + ' 的值 A: ' + display(error.leftValue) + ' · B: ' + display(error.rightValue);
-      if (jump) this.jump(error.pair, error.runStart ?? error.start, error.runEnd ?? error.end);
-      else this.draw();
-      this.updateErrorControls();
     }
 
     updateErrorControls() {
@@ -1706,9 +1911,13 @@
       this.root.querySelector('[data-action="tag"]').disabled = this.busy || !this.selectedError;
     }
 
-    jump(pair, start, end) {
+    jump(pair, start, end, error) {
+      // Commit the selection and viewport together instead of painting the
+      // previous viewport once to clear the old highlight and again to move.
+      this.rangeSelection = null;
       const name = this.result.pairs[pair]?.name;
       if (!this.filteredPairs.has(name)) {
+        this.cursorPair = pair;
         if (this.collapsedPairs.delete(name)) {
           this.rebuildRowOffsets();
           this.updateExpandAllControl();
@@ -1716,6 +1925,8 @@
         this.scrollTop = Math.max(0, this.rowOffsets[pair] - 12);
         this.syncPaneGeometry();
       }
+      this.positionCursor(this.activeCursor || 'C', start);
+      this.chooseError(error);
       const span = Math.max(8, Math.min(this.end - this.start, Math.max(16, (end - start) * 3)));
       this.setView(start - span / 4, span);
       this.schedule();
@@ -1726,7 +1937,7 @@
         this.scope.adapter.comparisonLibraryId || '', ...Object.values(this.loadedNames).sort()
       ]);
     }
-    readTags() {
+    readTags(render = true) {
       const read = key => {
         try {
           return JSON.parse(localStorage.getItem(key) || '[]').filter((tag) =>
@@ -1746,12 +1957,38 @@
           if (this.tags.length) localStorage.setItem(key, JSON.stringify(this.tags));
         }
       } catch (_error) { /* Browser storage is optional. */ }
-      this.renderTags();
+      if (render) this.renderTags();
     }
-    saveTags() {
-      try { localStorage.setItem(this.tagKey(), JSON.stringify(this.tags)); }
-      catch (_error) { this.status.textContent = '浏览器未允许保存错误标签，本次窗口内仍可使用'; }
-      this.renderTags();
+    async changeTag(previous, next) {
+      const key = this.tagKey(), root = this.root;
+      // Other windows may edit the same pair, even with A and B reversed.
+      const apply = () => {
+        if (this.root !== root || !this.loadedNames || key !== this.tagKey()) return;
+        if (!this.tagsLocalOnly) this.readTags(false);
+        if (previous) {
+          const index = this.tags.findIndex(tag => tag.id === previous.id && tag.name === previous.name &&
+            tag.signal === previous.signal && tag.start === previous.start && tag.end === previous.end);
+          if (index < 0) {
+            this.status.textContent = '该错误标签已在其他窗口修改或删除';
+            this.renderTags();
+            return;
+          }
+          if (next) this.tags[index] = next;
+          else this.tags.splice(index, 1);
+        } else this.tags.push(next);
+        try { localStorage.setItem(key, JSON.stringify(this.tags)); this.tagsLocalOnly = false; }
+        catch (_error) {
+          this.tagsLocalOnly = true;
+          this.status.textContent = '浏览器未允许保存错误标签，本次窗口内仍可使用';
+        }
+        this.renderTags();
+      };
+      try {
+        if (global.navigator.locks?.request) return await global.navigator.locks.request(key, apply);
+      } catch (error) {
+        if (error.name !== 'SecurityError') throw error;
+      }
+      apply();
     }
     addTag() {
       if (!this.selectedError) return;
@@ -1760,32 +1997,35 @@
       const start = error.position == null ? error.start : error.position;
       const name = this.popup.prompt('错误标签名称', pair.name + ' @ ' + start);
       if (name == null || !name.trim()) return;
-      this.tags.push({ name: name.trim(), signal: pair.name, start, end: error.end });
-      this.saveTags();
+      const id = global.crypto?.randomUUID?.() || Date.now() + '-' + Math.random();
+      return this.changeTag(null, { id, name: name.trim(), signal: pair.name,
+        signalKey: this.pairKeys.get(pair.name), start, end: error.end });
     }
     renderTags() {
       const host = this.root.querySelector('.scope-compare-tags');
       host.replaceChildren();
-      this.tags.forEach((tag, index) => {
+      if (!this.tags.length) return;
+      const names = new Map();
+      this.pairKeys.forEach((key, name) => names.set(key, name));
+      this.tags.forEach(tag => {
         const group = document.createElement('span');
         group.className = 'scope-compare-tag';
         const jump = document.createElement('button');
         jump.textContent = tag.name;
-        jump.title = tag.signal + ' · cycle ' + tag.start + '–' + tag.end;
+        const signal = tag.signalKey == null ? tag.signal : names.get(tag.signalKey);
+        jump.title = (signal ?? tag.signal) + ' · cycle ' + tag.start + '–' + tag.end;
         jump.addEventListener('click', async () => {
           if (this.busy) return;
-          const pair = this.result && this.result.pairs.findIndex((item) => item.name === tag.signal);
+          const pair = this.result && this.result.pairs.findIndex((item) => item.name === signal);
           if (pair == null || pair < 0) { this.status.textContent = '该标签对应的信号已不存在'; return; }
-          const generation = this.generation;
+          const generation = this.generation, sequence = ++this.cursorSequence;
           const error = await this.scope.worker.call('compare-inspect', { generation, pair, column: tag.start });
-          if (!this.active || this.generation !== generation) return;
-          if (error) this.chooseError(error, false);
-          else {
-            this.selectedError = null;
-            this.count.textContent = this.result.errorCount + ' 处差异';
-            this.updateErrorControls();
+          if (!this.active || this.busy || this.generation !== generation || sequence !== this.cursorSequence) return;
+          if (tag.start < 0 || tag.start >= this.result.total) {
+            this.status.textContent = tag.name + ' · 该标签已超出当前波形范围';
+            return;
           }
-          this.jump(pair, tag.start, tag.end);
+          this.jump(pair, tag.start, tag.end, error);
           this.status.textContent = tag.name + ' · ' + jump.title + (error ? ' · A: ' + display(error.leftValue) + ' · B: ' + display(error.rightValue) : ' · 此处已无差异');
         });
         group.appendChild(jump);
@@ -1793,13 +2033,11 @@
           const control = document.createElement('button');
           control.innerHTML = icon(symbol); control.title = label; control.setAttribute('aria-label', label);
           control.addEventListener('click', () => {
-            if (symbol === 'close') this.tags.splice(index, 1);
-            else {
-              const name = this.popup.prompt('错误标签名称', tag.name);
-              if (name == null || !name.trim()) return;
-              tag.name = name.trim();
-            }
-            this.saveTags();
+            if (this.busy || !this.result) return;
+            if (symbol === 'close') return this.changeTag(tag, null);
+            const name = this.popup.prompt('错误标签名称', tag.name);
+            if (name == null || !name.trim()) return;
+            return this.changeTag(tag, { ...tag, name: name.trim() });
           });
           group.appendChild(control);
         }
@@ -1810,6 +2048,9 @@
     close(options) {
       if (!this.active) return;
       this.active = false;
+      global.removeEventListener('storage', this.onTagStorage);
+      this.pairKeys.clear();
+      this.signalFilterDialog = null;
       this.currentDifferenceFilter = this.differenceFilterRequest = null;
       this.shortcutEvents?.abort();
       this.shortcutEvents = null;

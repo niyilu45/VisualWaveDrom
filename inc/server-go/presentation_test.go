@@ -91,4 +91,30 @@ func TestPresentationAPIAndInvalidData(t *testing.T) {
 			t.Fatalf("%s %s: got %d %s", item.method, item.wave, response.Code, response.Body.String())
 		}
 	}
+
+	for _, wave := range []string{"wave-one", "missing"} {
+		request := httptest.NewRequest(http.MethodGet, "/api/wave-document?summary=1&libraryId=library-test&waveId="+wave, nil)
+		response := httptest.NewRecorder()
+		instance.routes().ServeHTTP(response, request)
+		if wave == "missing" {
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("missing document summary: %d", response.Code)
+			}
+			continue
+		}
+		var saved struct {
+			LibraryID string         `json:"libraryId"`
+			Document  map[string]any `json:"document"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &saved); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || saved.LibraryID != "library-test" || saved.Document["name"] != wave ||
+			saved.Document["presentation"] != testPresentation || saved.Document["deferred"] != true {
+			t.Fatalf("invalid saved presentation summary: %s", response.Body.String())
+		}
+		if _, included := saved.Document["content"]; included {
+			t.Fatal("summary read included the waveform data")
+		}
+	}
 }

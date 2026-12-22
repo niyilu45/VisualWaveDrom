@@ -801,8 +801,9 @@
         };
       }
       const positionMatch = /\bposition\s+(\d+)/i.exec(message);
-      if (positionMatch) {
-        const position = Math.max(0, Math.min(source.length, Number(positionMatch[1]) || 0));
+      const fallback = window.VisualWaveDromJsonBigData?.findJsonErrorOffset;
+      if (positionMatch || (error instanceof SyntaxError && fallback)) {
+        const position = positionMatch ? Math.min(source.length, Number(positionMatch[1])) : fallback(source);
         const lineStart = source.lastIndexOf('\n', Math.max(0, position - 1)) + 1;
         return {
           line: lineNumberAt(source, position),
@@ -1683,8 +1684,23 @@
       return parseEditor(false) || preset;
     }
 
+    function updateSingleOutputs(entry) {
+      if (entry.importMode !== 'single') return;
+      const layout = entry.singleLayouts?.[entry.hasSeq ? 'indexed' : 'automatic'];
+      if (!layout) return;
+      entry.complexDetected = layout.complex;
+      if (entry.npy) entry.npy.arrayLength = layout.width;
+      const bases = layout.complex ? [entry.name + '_I', entry.name + '_Q'] : [entry.name];
+      entry.outputNames = [];
+      if (layout.width > 10000) return;
+      for (let i = 0; i < layout.width; i++) {
+        for (const base of bases) entry.outputNames.push(layout.width > 1 ? base + '_' + i : base);
+      }
+    }
+
     function collectionEntryOutputNames(entry) {
       if (!entry || entry.importMode === 'formula') return [];
+      if (entry.importMode === 'single' && Array.isArray(entry.outputNames)) return entry.outputNames;
       const existing = (Array.isArray(entry.outputNames) ? entry.outputNames : [])
         .map((name) => String(name || '').trim()).filter(Boolean);
       if (entry.importMode === 'table') {
@@ -1704,7 +1720,7 @@
             else names.push(name + suffix);
             return names;
           }, []);
-        return configured.length ? configured : existing;
+        return Array.isArray(entry.columns) ? configured : existing;
       }
       const name = String(entry.name || '').trim();
       if (!name) return existing;
@@ -1723,11 +1739,18 @@
 
     function formulaSignalNames(preset, payload) {
       const names = new Set();
-      if (typeof settings.getFormulaSignalNames === 'function') {
+      const arrayMembers = new Map();
+      if (typeof settings.getFormulaSignals === 'function') {
         try {
-          (settings.getFormulaSignalNames() || []).forEach((name) => {
-            const normalized = String(name || '').trim();
-            if (normalized) names.add(normalized);
+          (settings.getFormulaSignals() || []).forEach((signal) => {
+            const name = String(signal?.name || '').trim();
+            if (!name) return;
+            names.add(name);
+            const group = signal.scope?.arrayGroup;
+            if (group?.name && name === group.name + '_' + group.index) {
+              if (!arrayMembers.has(group.name)) arrayMembers.set(group.name, []);
+              arrayMembers.get(group.name).push(name);
+            }
           });
         } catch (error) {
           debug({ phase: 'formula-signal-names-error', message: error.message || String(error) });
@@ -1740,6 +1763,14 @@
         const matched = new Set();
         payload.entries.forEach((entry) => {
           if (!isCollectionFileEntry(entry)) return;
+          // Retire old array members before adding this search's actual outputs.
+          // A hand-authored name ending in "_0" is not necessarily an array member.
+          const base = String(entry.name || '').trim();
+          if (base && entry.importMode !== 'table') {
+            for (const group of [base, base + '_I', base + '_Q']) {
+              arrayMembers.get(group)?.forEach((member) => names.delete(member));
+            }
+          }
           if (hasCollectionFileMatch(entry)) {
             collectionEntryOutputNames(entry).forEach((name) => matched.add(name));
             return;
@@ -1751,7 +1782,7 @@
             names.delete(name + '_I' + suffix);
             names.delete(name + '_Q' + suffix);
           };
-          remove(String(entry.name || '').trim());
+          remove(base);
           declaredColumns(paths[entry.index]).forEach((column) => {
             remove(String(column?.name || column?.source || '').trim(), entry.nameSuffix || '');
           });
@@ -1802,7 +1833,11 @@
           }
         }
         collectionEntryOutputNames(entry).forEach((output) => {
-          if (suffix && output.endsWith(suffix)) bind(output.slice(0, -suffix.length), output);
+          if (suffix && entry.importMode === 'single' && name.endsWith(suffix) && output.startsWith(name + '_')) {
+            bind(name.slice(0, -suffix.length) + output.slice(name.length), output);
+          } else if (suffix && output.endsWith(suffix)) {
+            bind(output.slice(0, -suffix.length), output);
+          }
         });
       });
       const paths = [];
@@ -2047,183 +2082,15 @@
         || entry.matches && entry.matches[0] && /\.npy$/i.test(String(entry.matches[0].fileName || entry.matches[0].path || '')));
     }
 
-    function firstSequenceField(line, delimiter) {
-      const source = String(line == null ? '' : line);
-      const trimmed = source.trim();
-      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
-        return null;
-      }
-      const normalized = String(delimiter || '').trim().toLowerCase();
-      if (normalized === 'comma' || normalized === 'csv') {
-        let cursor = 0;
-        while (cursor < source.length && /\s/.test(source[cursor])) cursor += 1;
-        let value = '';
-        if (source[cursor] === '"') {
-          cursor += 1;
-          while (cursor < source.length) {
-            if (source[cursor] !== '"') {
-              value += source[cursor];
-              cursor += 1;
-              continue;
-            }
-            if (source[cursor + 1] === '"') {
-              value += '"';
-              cursor += 2;
-              continue;
-            }
-            cursor += 1;
-            break;
-          }
-          while (cursor < source.length && /\s/.test(source[cursor])) cursor += 1;
-        } else {
-          const separator = source.indexOf(',', cursor);
-          if (separator < 0) return { value: source.slice(cursor).trim(), hasData: false };
-          value = source.slice(cursor, separator).trim();
-          cursor = separator;
-        }
-        return { value: value.trim(), hasData: source[cursor] === ',' };
-      }
-      if (normalized === 'tab' || normalized === 'tsv') {
-        const separator = source.indexOf('\t');
-        return {
-          value: (separator < 0 ? source : source.slice(0, separator)).trim(),
-          hasData: separator >= 0
-        };
-      }
-      const match = /^\s*(\S+)(?:\s+([\s\S]*))?$/.exec(source);
-      return match ? { value: match[1], hasData: match[2] !== undefined } : null;
-    }
-
-    function previewDataColumns(line, delimiter) {
-      const source = String(line == null ? '' : line);
-      const trimmed = source.trim();
-      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return null;
-      const normalized = String(delimiter || '').trim().toLowerCase();
-      if (normalized === 'comma' || normalized === 'csv') {
-        const fields = [];
-        let value = '';
-        let quoted = false;
-        for (let index = 0; index < source.length; index += 1) {
-          const character = source[index];
-          if (quoted) {
-            if (character === '"' && source[index + 1] === '"') {
-              value += '"';
-              index += 1;
-            } else if (character === '"') {
-              quoted = false;
-            } else {
-              value += character;
-            }
-          } else if (character === '"' && !value.trim()) {
-            quoted = true;
-          } else if (character === ',') {
-            fields.push(value.trim());
-            value = '';
-          } else {
-            value += character;
-          }
-        }
-        fields.push(value.trim());
-        return fields;
-      }
-      if (normalized === 'tab' || normalized === 'tsv') {
-        return source.split('\t').map((value) => value.trim());
-      }
-      return trimmed.split(/\s+/);
-    }
-
-    function sequencePreviewError(lines, delimiter) {
-      const candidates = (Array.isArray(lines) ? lines : [])
-        .map((line, index) => {
-          const parsed = firstSequenceField(line && line.text, delimiter);
-          if (!parsed) return null;
-          return {
-            line: Math.max(1, Number(line && line.number || index + 1)),
-            text: String(line && line.text != null ? line.text : ''),
-            value: parsed.value,
-            hasData: parsed.hasData
-          };
-        })
-        .filter(Boolean);
-      if (!candidates.length) return '文件前 64 行中没有可检查的数据';
-
-      const validToken = (candidate) => candidate.hasData && /^\+?\d+$/.test(candidate.value);
-      let start = 0;
-      if (!validToken(candidates[0]) && candidates.length > 1
-          && validToken(candidates[1])
-          && /[A-Za-z_\u3400-\u9fff]/.test(candidates[0].text)) {
-        start = 1;
-      }
-      let previous = -1;
-      for (let index = start; index < candidates.length; index += 1) {
-        const candidate = candidates[index];
-        if (!/^\+?\d+$/.test(candidate.value)) {
-          return '第 ' + candidate.line + ' 行第一列不是整数序号：' + candidate.value;
-        }
-        if (!candidate.hasData) {
-          return '第 ' + candidate.line + ' 行只有序号，没有对应的数据列';
-        }
-        const value = Number(candidate.value.replace(/^\+/, ''));
-        if (!Number.isSafeInteger(value)) {
-          return '第 ' + candidate.line + ' 行序号超出可支持范围：' + candidate.value;
-        }
-        if (value < previous) {
-          return '第 ' + candidate.line + ' 行序号 ' + value
-            + ' 小于上一序号 ' + previous + '，序号不能倒退';
-        }
-        previous = value;
-      }
-      return '';
-    }
-
-    function unsequencedPreviewError(lines, delimiter) {
-      const candidates = (Array.isArray(lines) ? lines : [])
-        .map((line, index) => {
-          const columns = previewDataColumns(line && line.text, delimiter);
-          if (!columns) return null;
-          return {
-            line: Math.max(1, Number(line && line.number || index + 1)),
-            text: String(line && line.text != null ? line.text : ''),
-            columns
-          };
-        })
-        .filter(Boolean);
-      if (!candidates.length) return '';
-      const numeric = (value) => String(value || '').trim() !== ''
-        && Number.isFinite(Number(value));
-      const validDataRow = (candidate) => {
-        if (candidate.columns.length <= 1) return true;
-        if (candidate.columns.length === 2) {
-          return numeric(candidate.columns[0]) && numeric(candidate.columns[1]);
-        }
-        return /[ij]/i.test(candidate.columns.join(''));
-      };
-      let start = 0;
-      if (!validDataRow(candidates[0]) && candidates.length > 1
-          && validDataRow(candidates[1])
-          && /[A-Za-z_\u3400-\u9fff]/.test(candidates[0].text)) {
-        start = 1;
-      }
-      for (let index = start; index < candidates.length; index += 1) {
-        const candidate = candidates[index];
-        if (validDataRow(candidate)) continue;
-        if (candidate.columns.length === 2) {
-          return '第 ' + candidate.line
-            + ' 行有两列，但不能作为数值 I/Q 复数解析；如果第一列是序号，请勾选“第一列为序号”';
-        }
-        return '第 ' + candidate.line
-          + ' 行包含过多数据列；如果第一列是序号，请勾选“第一列为序号”';
-      }
-      return '';
-    }
-
-    function presetForRawSequencePreview(preset, entryIndex) {
-      const copy = JSON.parse(JSON.stringify(preset));
-      const path = copy.paths && copy.paths[entryIndex];
-      if (!path) return copy;
-      path.usrGen = Object.assign({}, path.usrGen || {}, { hasSeq: false });
-      path.autoGen = Object.assign({}, path.autoGen || {}, { hasSeq: false });
-      return copy;
+    function fileImportErrorMessage(message) {
+      const reason = String(message || '无法解析').replace(/^fileProc:\s*/i, '');
+      return reason
+        .replace(/^line (\d+): sequence number (\d+) must be at least (\d+)$/i,
+          '第 $1 行序号 $2 小于上一序号 $3，序号不能倒退')
+        .replace(/^line (\d+) has an invalid sequence number: (.*)$/i,
+          '第 $1 行第一列不是整数序号：$2')
+        .replace(/^line (\d+) needs a data column after the sequence number$/i,
+          '第 $1 行只有序号，没有对应的数据列');
     }
 
     function revealEntryImportError(entryIndex) {
@@ -2245,63 +2112,6 @@
       setHint(message, true);
       status(false, message);
       return true;
-    }
-
-    async function validateSingleFileSelections(preset, variables, rootPath, signal) {
-      const entries = Array.isArray(searchResult && searchResult.entries)
-        ? searchResult.entries
-        : [];
-      const targets = entries.filter((entry) => entry.importMode === 'single'
-        && !isNpyEntry(entry)
-        && Array.isArray(entry.matches)
-        && entry.matches.length > 0);
-      if (!targets.length) return true;
-
-      debug({
-        phase: 'single-parser-preflight-start',
-        entryIndexes: targets.map((entry) => entry.index)
-      });
-      for (const entry of targets) {
-        let payload;
-        try {
-          payload = await post('single-preview', {
-            rootPath,
-            preset: presetForCollectionService(
-              presetForRawSequencePreview(preset, entrySourceIndex(entry))
-            ),
-            variables,
-            searchToken: searchResult.searchToken || '',
-            index: entry.index,
-            startLine: 1,
-            lineCount: 64,
-            quick: true
-          }, { signal });
-        } catch (error) {
-          if (importWasCancelled(error)) throw error;
-          // The full parser reports file errors with their entry IDs.
-          continue;
-        }
-        const validationError = entry.hasSeq
-          ? sequencePreviewError(payload.lines, entry.delimiter)
-          : unsequencedPreviewError(payload.lines, entry.delimiter);
-        if (!validationError) continue;
-        entry.importError = String(payload.relativePath || entry.matches[0].relativePath || entry.name || '未命名信号')
-          + (entry.hasSeq ? ' 的“第一列为序号”设置有误：' : '：')
-          + validationError;
-        debug({
-          phase: 'single-parser-preflight-invalid',
-          entryIndex: entry.index,
-          relativePath: payload.relativePath || '',
-          message: entry.importError
-        });
-      }
-      const invalidCount = targets.filter((entry) => entry.importError).length;
-      debug({
-        phase: 'single-parser-preflight-complete',
-        valid: invalidCount === 0,
-        invalidCount
-      });
-      return invalidCount === 0;
     }
 
     function syncEntryAutoGen(entry, reason) {
@@ -2334,6 +2144,14 @@
           if (filter) normalized.filter = filter;
           return normalized;
         });
+        // Explicit preset fields take precedence over autoGen during import.
+        if (reason === 'index-column-change' && path.usrGen?.indexColumn) {
+          if (autoGen.indexColumn) path.usrGen.indexColumn = autoGen.indexColumn;
+          else delete path.usrGen.indexColumn;
+        }
+        if (reason.startsWith('column') && path.usrGen?.columns?.length) {
+          path.usrGen.columns = autoGen.columns.map(column => ({ ...column }));
+        }
         delete autoGen.hasSeq;
       } else {
         autoGen.hasSeq = !!entry.hasSeq;
@@ -2356,10 +2174,12 @@
           if (entry[key] !== undefined) sibling[key] = JSON.parse(JSON.stringify(entry[key]));
           else delete sibling[key];
         });
-        sibling.outputNames = collectionEntryOutputNames(sibling);
+        if (sibling.importMode === 'single') updateSingleOutputs(sibling);
+        else sibling.outputNames = collectionEntryOutputNames(sibling);
         delete sibling.importError;
       });
-      entry.outputNames = collectionEntryOutputNames(entry);
+      if (entry.importMode === 'single') updateSingleOutputs(entry);
+      else entry.outputNames = collectionEntryOutputNames(entry);
       if (entry.status === 'duplicate-name') {
         entry.status = Array.isArray(entry.matches) && entry.matches.length > 1
           ? 'multiple'
@@ -2391,6 +2211,10 @@
       const owners = new Map();
       active.forEach((entry) => {
         if (entry.status === 'formula-ready' || entry.status === 'multi-wave-ready') return;
+        if (entry.pendingHeaderRow !== undefined) {
+          errors.push('第 ' + (entry.index + 1) + ' 条规则已修改标题行，请先应用预览');
+          return;
+        }
         if (entry.status === 'config-error') {
           errors.push(entry.message || ('第 ' + (entry.index + 1) + ' 条规则配置有误'));
           return;
@@ -2795,7 +2619,11 @@
           const sequenceCheckbox = document.createElement('input');
           sequenceCheckbox.type = 'checkbox';
           sequenceCheckbox.checked = !!entry.hasSeq;
-          sequenceCheckbox.disabled = !!(entry.npy && !entry.hasSeq && (entry.npy.shape || []).length < 2);
+          const indexedWidth = entry.singleLayouts?.indexed?.width;
+          sequenceCheckbox.disabled = !entry.hasSeq && (indexedWidth === 0 || indexedWidth > 10000
+            || !!(entry.npy && (entry.npy.shape || []).length < 2));
+          if (sequenceCheckbox.disabled) sequenceCheckbox.dataset.permanentDisabled = 'true';
+          if (indexedWidth > 10000) sequenceCheckbox.title = '每个序号的数组长度超过 10000';
           sequenceCheckbox.setAttribute(
             'aria-label', String(entry.name || '单波形文件') + ' 第一列为序号');
           const sequenceText = document.createElement('span');
@@ -2977,7 +2805,13 @@
           headerInput.className = 'modal-input wave-collection-header-row';
           headerInput.min = '1';
           headerInput.step = '1';
-          headerInput.value = String(Math.max(1, Number(entry.headerRow || 1)));
+          const activeHeader = Math.max(1, Number(entry.headerRow || 1));
+          headerInput.value = entry.pendingHeaderRow ?? String(activeHeader);
+          headerInput.addEventListener('input', () => {
+            if (Number(headerInput.value) === activeHeader) delete entry.pendingHeaderRow;
+            else entry.pendingHeaderRow = headerInput.value;
+            updateButtons();
+          });
           headerInput.setAttribute('aria-label', '表格标题所在行');
           const applyHeader = document.createElement('button');
           applyHeader.type = 'button';
@@ -2985,8 +2819,8 @@
           applyHeader.textContent = '应用预览';
           const apply = () => {
             const headerRow = Number(headerInput.value);
-            if (!Number.isInteger(headerRow) || headerRow < 1) {
-              setHint('标题行必须是大于或等于 1 的整数', true);
+            if (!Number.isInteger(headerRow) || headerRow < 1 || headerRow > 1000000) {
+              setHint('标题行必须是 1 到 1000000 之间的整数', true);
               headerInput.focus();
               return;
             }
@@ -3934,6 +3768,7 @@
         setHint('目标波形图或波形库已切换，请关闭后重新打开导入窗口', true);
         return;
       }
+      const target = settings.captureImportTarget?.();
       const preset = parseEditor(true);
       if (!preset) return;
       const selection = collectionSelectionStatus();
@@ -3985,17 +3820,7 @@
         hasSearchToken: !!searchResult.searchToken
       });
       try {
-        const preflightValid = await validateSingleFileSelections(
-          preset,
-          variables,
-          rootPath,
-          importController ? importController.signal : undefined
-        );
-        if (importCancelRequested) {
-          const cancelled = new Error('导入已取消');
-          cancelled.name = 'AbortError';
-          throw cancelled;
-        }
+        // The full parser validates every rule and shares file reads; previews may be truncated.
         updateProgress('正在核对并解析 ' + fileCount + ' 个文件、'
           + formulas.length + ' 个公式、' + multiWaves.length + ' 个多波形…');
         startImportProgressPolling(progressToken, fileCount);
@@ -4027,10 +3852,6 @@
           const cancelled = new Error('导入已取消');
           cancelled.name = 'AbortError';
           throw cancelled;
-        }
-        if (!preflightValid) {
-          showFileImportErrors(entries);
-          return;
         }
         payload.formulas = formulas;
         payload.multiWaves = multiWaves;
@@ -4071,6 +3892,7 @@
           ? '文件解析完成，正在计算公式…'
           : '文件解析完成，正在写入当前波形图…');
         const result = await settings.applyImport(payload, {
+          target,
           onProgress: applyFormulaProgress,
           signal: importController ? importController.signal : undefined,
           onCancelableChange: (allowed) => {
@@ -4126,7 +3948,7 @@
           error.fileErrors.forEach(failure => {
             const entry = byIndex.get(failure?.index);
             if (entry && !entry.importError) {
-              const reason = String(failure.message || '无法解析').replace(/^fileProc:\s*/i, '');
+              const reason = fileImportErrorMessage(failure.message);
               entry.importError = failure.relativePath ? failure.relativePath + '：' + reason : reason;
             }
           });
@@ -4229,8 +4051,9 @@
       setHint(restored ? '已恢复上次的数据文件夹和预设 JSON' : '', false);
       updateButtons();
       requestAnimationFrame(() => {
+        if (modal.hidden) return;
         if (presetCodeEditor) presetCodeEditor.refresh();
-        presetPathInput.focus();
+        if (!modal.contains(document.activeElement)) presetPathInput.focus({ preventScroll: true });
       });
       debug({ phase: 'modal-open', restored });
     }

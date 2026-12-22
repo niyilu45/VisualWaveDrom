@@ -1,16 +1,78 @@
 (function (root, factory) {
   'use strict';
 
-  const api = factory();
+  const api = factory(typeof module === 'object' && module.exports && typeof require === 'function'
+    ? require('./visualwavedrom-bigdata.js') : root.VisualWaveDromBigData);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.VisualWaveDromJsonBigData = api;
-}(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+}(typeof globalThis !== 'undefined' ? globalThis : this, function (bigData) {
   'use strict';
 
   const VIEW_METADATA_KEY = '__vwdView';
   const DEFAULT_CHUNK_SIZE = 8192;
   const PATCH_CHUNK_THRESHOLD = 1024 * 1024;
   const DATA_TOKEN_RE = /[2-9=]/;
+
+  // Preserve non-round-tripping tokens across edits in both the editor and scope worker.
+  function mayContainExactNumbers(text) {
+    return /\d{16}|\d[.eE]\d|\d[eE][+-]\d|-0\b/.test(text);
+  }
+
+  function createWaveEditCodec(texts, incomingNumbers, reservedValues) {
+    if (!incomingNumbers && !texts.some(mayContainExactNumbers)) return JSON;
+    // NUL must be escaped in JSON. Pick an escape sequence absent from both
+    // inputs, so even a user string containing the same digits stays a string.
+    let marker = '\\u0000';
+    function chooseMarker() {
+      // Imports can add arbitrary strings. Only inspect them if a protected
+      // number actually exists, so ordinary large imports need no extra copy.
+      const incoming = reservedValues == null ? '' : JSON.stringify(reservedValues);
+      while (incoming.includes(marker) || texts.some(text => text.includes(marker))) marker += marker;
+    }
+    if (incomingNumbers) chooseMarker();
+    const protectedTexts = new Map();
+    for (const text of texts) {
+      const token = /"|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g;
+      let result = '', start = 0, match;
+      while ((match = token.exec(text))) {
+        if (match[0] === '"') {
+          let end = token.lastIndex;
+          while (end < text.length) {
+            const ch = text[end++];
+            if (ch === '"') break;
+            if (ch === '\\') end++;
+          }
+          token.lastIndex = end;
+          continue;
+        }
+        const raw = match[0];
+        if (String(Number(raw)) === raw) continue;
+        if (!start && !incomingNumbers && !protectedTexts.size) chooseMarker();
+        result += text.slice(start, match.index) + '"' + marker + raw + '"';
+        start = token.lastIndex;
+      }
+      if (start) protectedTexts.set(text, result + text.slice(start));
+    }
+    if (!protectedTexts.size && !incomingNumbers) return JSON;
+    const prefix = '\0'.repeat(marker.length / 6);
+    const restore = new RegExp('"(?:\\\\u0000){' + prefix.length + '}(-?[0-9.eE+-]+)"', 'g');
+    return {
+      numberToken(raw) { return prefix + raw; },
+      numberText(value) {
+        return typeof value === 'string' && value.startsWith(prefix) ? value.slice(prefix.length) : null;
+      },
+      parse(text, releaseText = false) {
+        if (!protectedTexts.has(text)) return JSON.parse(text);
+        JSON.parse(text); // Validate the original tokens before quoting them.
+        const result = JSON.parse(protectedTexts.get(text));
+        if (releaseText) protectedTexts.delete(text);
+        return result;
+      },
+      stringify(value, replacer, space) {
+        return JSON.stringify(value, replacer, space).replace(restore, '$1');
+      }
+    };
+  }
 
   function isObject(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -21,8 +83,47 @@
   }
 
   function cloneValue(value) {
+    if (value === null || typeof value !== 'object') return value;
     if (typeof structuredClone === 'function') return structuredClone(value);
     return JSON.parse(JSON.stringify(value));
+  }
+
+  // Some engines report neither a line nor an offset for a JSON.parse failure.
+  // Walk tokens only on that error path; no second document is constructed.
+  function findJsonErrorOffset(text) {
+    const token = /[ \t\r\n]+|"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?|true|false|null|[{}\[\],:]/y;
+    const containers = [];
+    let expected = 'value';
+    while (token.lastIndex < text.length) {
+      const offset = token.lastIndex;
+      const match = token.exec(text);
+      if (!match) return offset;
+      const ch = match[0][0];
+      if (ch <= ' ') continue;
+      if (ch === '}' || ch === ']') {
+        if (containers.pop() !== ch || (expected !== 'separator' && expected !== 'first')) return offset;
+        expected = 'separator';
+        continue;
+      }
+      if (expected === 'separator') {
+        if (ch !== ',' || !containers.length) return offset;
+        expected = containers.at(-1) === '}' ? 'key' : 'value';
+      } else if (expected === 'key' || (expected === 'first' && containers.at(-1) === '}')) {
+        if (ch !== '"') return offset;
+        expected = 'colon';
+      } else if (expected === 'colon') {
+        if (ch !== ':') return offset;
+        expected = 'value';
+      } else if (ch === '[' || ch === '{') {
+        containers.push(ch === '[' ? ']' : '}');
+        expected = 'first';
+      } else if (ch === ':' || ch === ',') {
+        return offset;
+      } else {
+        expected = 'separator';
+      }
+    }
+    return text.length;
   }
 
   function cloneScopeForWindow(scope) {
@@ -57,11 +158,8 @@
   }
 
   function normalizeDataValues(data) {
-    if (Array.isArray(data)) return data.map(function (value) {
-      return value == null ? '' : String(value);
-    });
-    if (typeof data !== 'string' || !data.trim()) return [];
-    return data.match(/(?:\{(?=[^{}]*\$)\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*\}|\S)+/g) || [];
+    if (Array.isArray(data)) return data;
+    return bigData.normalizeDataValues(data);
   }
 
   function collectDataColumns(wave) {
@@ -73,15 +171,14 @@
     return columns;
   }
 
-  function dataValuesByColumn(wave, data, columnOffset) {
-    const values = normalizeDataValues(data);
-    const columns = collectDataColumns(wave);
-    const offset = Number(columnOffset) || 0;
-    const result = new Map();
-    columns.forEach(function (column, index) {
-      result.set(column + offset, values[index] === undefined ? '' : values[index]);
-    });
-    return result;
+  function countDataColumns(wave, end) {
+    const text = typeof wave === 'string' ? wave : '';
+    const limit = end == null ? text.length : Math.min(end, text.length);
+    let count = 0;
+    for (let i = 0; i < limit; i++) {
+      if (isDataToken(text[i])) count++;
+    }
+    return count;
   }
 
   function measureSignalList(signals, metrics) {
@@ -89,7 +186,7 @@
     signals.forEach(function (signal) {
       if (Array.isArray(signal)) {
         metrics.groupCount += 1;
-        measureSignalList(signal.slice(1), metrics);
+        measureSignalList(signal, metrics);
         return;
       }
       if (!isObject(signal)) return;
@@ -100,7 +197,7 @@
         metrics.signalCount += 1;
         metrics.cellCount += waveLength;
         metrics.maxWaveLength = Math.max(metrics.maxWaveLength, waveLength);
-        metrics.dataCellCount += collectDataColumns(signal.wave).length;
+        metrics.dataCellCount += countDataColumns(signal.wave);
       }
       if (Array.isArray(signal.children)) measureSignalList(signal.children, metrics);
     });
@@ -119,8 +216,34 @@
     });
   }
 
-  function sliceSignalObject(signal, start, end) {
-    const copy = {};
+  function visitSignalObjects(signals, visit) {
+    if (!Array.isArray(signals)) return;
+    for (const signal of signals) {
+      if (Array.isArray(signal)) {
+        visitSignalObjects(signal, visit);
+      } else if (isObject(signal)) {
+        visit(signal);
+        if (Array.isArray(signal.children)) visitSignalObjects(signal.children, visit);
+      }
+    }
+  }
+
+  // Window fragments have hidden tails. An ordinal moves with its JSON object even
+  // when names are duplicated, and does not prevent renaming in place.
+  function windowRowContext(source) {
+    const reserved = new Set();
+    visitSignalObjects(source.signal, signal => {
+      for (const key of Object.keys(signal)) {
+        if (key.startsWith('__vwdRow')) reserved.add(key);
+      }
+    });
+    let key = '__vwdRow';
+    for (let i = 1; reserved.has(key); ++i) key = '__vwdRow' + i;
+    return { key, row: 0, nodeChanged: false };
+  }
+
+  function sliceSignalObject(signal, start, end, context) {
+    const copy = { [context.key]: ++context.row };
     Object.keys(signal).forEach(function (key) {
       if (key === 'children') return;
       if (key === 'wave') {
@@ -141,31 +264,26 @@
 
     if (Object.prototype.hasOwnProperty.call(signal, 'data')) {
       const fullWave = typeof signal.wave === 'string' ? signal.wave : '';
-      const valuesByColumn = dataValuesByColumn(fullWave, signal.data, 0);
-      const windowValues = [];
-      collectDataColumns(fullWave).forEach(function (column) {
-        if (column >= start && column < end) {
-          windowValues.push(valuesByColumn.get(column) || '');
-        }
-      });
-      copy.data = Array.isArray(signal.data) ? windowValues : windowValues.join(' ');
+      const first = countDataColumns(fullWave, start);
+      const count = countDataColumns(copy.wave);
+      const values = normalizeDataValues(signal.data).slice(first, first + count);
+      copy.data = Array.isArray(signal.data) ? cloneValue(values) : values.join(' ');
     }
 
     if (Array.isArray(signal.children)) {
-      copy.children = sliceSignalList(signal.children, start, end);
+      copy.children = sliceSignalList(signal.children, start, end, context);
     }
     return copy;
   }
 
-  function sliceSignalList(signals, start, end) {
+  function sliceSignalList(signals, start, end, context) {
     if (!Array.isArray(signals)) return cloneValue(signals);
     return signals.map(function (signal) {
       if (Array.isArray(signal)) {
-        const label = signal.length ? cloneValue(signal[0]) : '';
-        return [label].concat(sliceSignalList(signal.slice(1), start, end));
+        return sliceSignalList(signal, start, end, context);
       }
       if (!isObject(signal)) return cloneValue(signal);
-      return sliceSignalObject(signal, start, end);
+      return sliceSignalObject(signal, start, end, context);
     });
   }
 
@@ -190,7 +308,7 @@
     Object.keys(source).forEach(function (key) {
       if (key === VIEW_METADATA_KEY) return;
       result[key] = key === 'signal'
-        ? sliceSignalList(source.signal, start, end)
+        ? sliceSignalList(source.signal, start, end, windowRowContext(source))
         : cloneValue(source[key]);
     });
     if (!Object.prototype.hasOwnProperty.call(result, 'signal')) result.signal = [];
@@ -220,11 +338,16 @@
 
   function copyEditableSignalFields(fullSignal, windowSignal) {
     const result = {};
+    if (isObject(fullSignal.scope) && Object.keys(fullSignal.scope).some(key =>
+      omitScopeWindowField(key, fullSignal.scope[key])
+        && (!isObject(windowSignal.scope) || Object.prototype.hasOwnProperty.call(windowSignal.scope, key)))) {
+      throw new Error('当前窗口省略了采样数据，请在完整 JSON 中删除或替换 ' + (fullSignal.name || '信号') + ' 的 scope 数据');
+    }
     Object.keys(fullSignal).forEach(function (key) {
       if (key === 'children') return;
-      result[key] = key === 'scope' && isObject(fullSignal.scope)
-        ? fullSignal.scope
-        : cloneValue(fullSignal[key]);
+      const mergeSeparately = (key === 'scope' && isObject(fullSignal.scope))
+        || (key === 'data' && Array.isArray(fullSignal.data));
+      result[key] = mergeSeparately ? fullSignal[key] : cloneValue(fullSignal[key]);
     });
     Object.keys(result).forEach(function (key) {
       if (key === 'wave' || key === 'node' || key === 'data') return;
@@ -239,7 +362,61 @@
     return result;
   }
 
+  function mergeWindowData(result, fullSignal, windowSignal, start, originalSlice, windowWave) {
+    const hasFull = Object.prototype.hasOwnProperty.call(fullSignal, 'data');
+    const hasWindow = Object.prototype.hasOwnProperty.call(windowSignal, 'data');
+    if (!hasFull && !hasWindow) return;
+    if (hasWindow && typeof windowSignal.data !== 'string' && !Array.isArray(windowSignal.data)) {
+      throw new Error('当前窗口的 data 必须是字符串或数组');
+    }
+    const first = countDataColumns(fullSignal.wave, start);
+    const before = collectDataColumns(originalSlice);
+    const after = collectDataColumns(windowWave);
+    const original = normalizeDataValues(fullSignal.data);
+    const visible = original.slice(first, first + before.length);
+    const unchanged = hasFull === hasWindow && (!hasFull || (Array.isArray(fullSignal.data)
+      ? JSON.stringify(visible) === JSON.stringify(windowSignal.data)
+      : visible.join(' ') === windowSignal.data));
+    // A title or row edit must not rewrite types, optional fields or hidden labels.
+    if (unchanged && before.length === after.length) return;
+    let edited;
+    if (unchanged) {
+      const byColumn = new Map(visible.map((value, i) => [before[i], value]));
+      edited = after.map(column => byColumn.has(column) ? byColumn.get(column) : '');
+    } else {
+      edited = normalizeDataValues(windowSignal.data);
+      if (edited.length > after.length) throw new Error('当前窗口数据标签数量超过数据波形数量');
+    }
+    const suffix = original.slice(first + before.length);
+    const merged = original.slice(0, first);
+    if (edited.length || suffix.length) {
+      while (merged.length < first) merged.push('');
+      merged.push(...edited);
+    }
+    const slotsToKeep = suffix.length ? after.length : Math.min(visible.length, after.length);
+    if (slotsToKeep > 0 && (hasWindow || suffix.length)) {
+      while (merged.length < first + slotsToKeep) merged.push('');
+    }
+    const values = merged.concat(suffix);
+    if (!values.length && !hasWindow) {
+      delete result.data;
+    } else {
+      // Space-delimited labels cannot represent an empty slot before a later value.
+      result.data = Array.isArray(fullSignal.data) || Array.isArray(windowSignal.data) || values.includes('')
+        ? values : values.join(' ');
+    }
+  }
+
   function mergeWaveFields(result, fullSignal, windowSignal, start, end) {
+    for (const key of ['wave', 'node']) {
+      if (Object.prototype.hasOwnProperty.call(windowSignal, key)) {
+        if (typeof windowSignal[key] !== 'string' && windowSignal[key] !== fullSignal[key]) {
+          throw new Error('当前窗口的 ' + key + ' 必须是字符串');
+        }
+      } else if (Object.prototype.hasOwnProperty.call(fullSignal, key)) {
+        throw new Error('请在完整 JSON 中删除 ' + key + ' 字段');
+      }
+    }
     const fullWave = typeof fullSignal.wave === 'string' ? fullSignal.wave : '';
     const originalSlice = fullWave.slice(start, end);
     const hasWindowWave = Object.prototype.hasOwnProperty.call(windowSignal, 'wave');
@@ -248,63 +425,67 @@
       : originalSlice;
 
     if (hasWindowWave && windowWave.length !== originalSlice.length) {
-      const error = new Error('Window wave length cannot change; use full JSON mode for insert/delete');
+      const error = new Error('当前窗口不能改变 wave 长度，请在完整 JSON 中增删波形');
       error.code = 'WINDOW_WAVE_LENGTH_CHANGED';
       throw error;
     }
 
-    if (Object.prototype.hasOwnProperty.call(fullSignal, 'wave') || hasWindowWave) {
+    if (typeof windowSignal.wave === 'string' && (windowWave !== originalSlice || typeof fullSignal.wave !== 'string')) {
       result.wave = fullWave.slice(0, start) + windowWave + fullWave.slice(end);
     }
 
     const fullNode = typeof fullSignal.node === 'string' ? fullSignal.node : '';
     const originalNodeSlice = fullNode.slice(start, end);
-    if (Object.prototype.hasOwnProperty.call(windowSignal, 'node')) {
-      const windowNode = typeof windowSignal.node === 'string' ? windowSignal.node : '';
+    if (typeof windowSignal.node === 'string') {
+      const windowNode = windowSignal.node;
       if (windowNode.length !== originalNodeSlice.length) {
-        const error = new Error('Window node length cannot change; use full JSON mode for insert/delete');
+        const error = new Error('当前窗口不能改变 node 长度，请在完整 JSON 中增删端点');
         error.code = 'WINDOW_NODE_LENGTH_CHANGED';
         throw error;
       }
-      result.node = fullNode.slice(0, start) + windowNode + fullNode.slice(end);
-    } else if (Object.prototype.hasOwnProperty.call(fullSignal, 'node')) {
-      result.node = fullNode;
+      if (windowNode !== originalNodeSlice || typeof fullSignal.node !== 'string') {
+        result.node = fullNode.slice(0, start) + windowNode + fullNode.slice(end);
+      }
     }
 
-    const mergedWave = typeof result.wave === 'string' ? result.wave : fullWave;
-    const fullValues = dataValuesByColumn(fullWave, fullSignal.data, 0);
-    const windowValues = dataValuesByColumn(windowWave, windowSignal.data, start);
-    const mergedValues = collectDataColumns(mergedWave).map(function (column) {
-      if (column >= start && column < end) {
-        return windowValues.has(column) ? windowValues.get(column) : '';
+    mergeWindowData(result, fullSignal, windowSignal, start, originalSlice, windowWave);
+    // Copy the final slots only once. Strings and numbers are immutable, but
+    // JsonML attributes must not be shared with a previous document or draft.
+    if (Array.isArray(result.data)) {
+      if (result.data === fullSignal.data) result.data = result.data.slice();
+      for (let i = 0; i < result.data.length; i++) {
+        const label = result.data[i];
+        if (label && typeof label === 'object') result.data[i] = cloneValue(label);
       }
-      return fullValues.has(column) ? fullValues.get(column) : '';
-    });
-    if (mergedValues.length) {
-      result.data = Array.isArray(fullSignal.data) || Array.isArray(windowSignal.data)
-        ? mergedValues
-        : mergedValues.join(' ');
-    } else {
-      delete result.data;
     }
   }
 
-  function mergeSignalObject(fullSignal, windowSignal, start, end) {
+  function mergeSignalObject(fullSignal, windowSignal, start, end, context) {
     if (!isObject(windowSignal)) throw new Error('Window signal structure does not match the document');
+    if (windowSignal[context.key] !== ++context.row) {
+      throw new Error('第 ' + context.row + ' 个信号的窗口行号 ' + context.key + ' 不匹配。请在完整 JSON 中调整行或分组顺序');
+    }
     const result = copyEditableSignalFields(fullSignal, windowSignal);
+    delete result[context.key];
     mergeWaveFields(result, fullSignal, windowSignal, start, end);
+    if (result.node !== fullSignal.node) context.nodeChanged = true;
     if (Array.isArray(fullSignal.children) || Array.isArray(windowSignal.children)) {
       result.children = mergeSignalList(
         Array.isArray(fullSignal.children) ? fullSignal.children : [],
         Array.isArray(windowSignal.children) ? windowSignal.children : [],
         start,
-        end
+        end,
+        context
       );
     }
     return result;
   }
 
-  function mergeSignalList(fullSignals, windowSignals, start, end) {
+  function hasGroupLabel(group) {
+    return typeof group[0] === 'string' || typeof group[0] === 'number';
+  }
+
+  function mergeSignalList(fullSignals, windowSignals, start, end, context) {
     if (!Array.isArray(fullSignals) || !Array.isArray(windowSignals)
         || fullSignals.length !== windowSignals.length) {
       throw new Error('Window signal structure changed; use full JSON mode for row/group changes');
@@ -315,8 +496,12 @@
         if (!Array.isArray(windowSignal) || fullSignal.length !== windowSignal.length) {
           throw new Error('Window group structure changed; use full JSON mode for row/group changes');
         }
-        return [cloneValue(windowSignal[0])].concat(
-          mergeSignalList(fullSignal.slice(1), windowSignal.slice(1), start, end)
+        if (hasGroupLabel(fullSignal) !== hasGroupLabel(windowSignal)) {
+          throw new Error('请在完整 JSON 中增删分组标签');
+        }
+        if (!hasGroupLabel(fullSignal)) return mergeSignalList(fullSignal, windowSignal, start, end, context);
+        return [windowSignal[0]].concat(
+          mergeSignalList(fullSignal.slice(1), windowSignal.slice(1), start, end, context)
         );
       }
       if (!isObject(fullSignal)) {
@@ -325,8 +510,28 @@
         }
         return cloneValue(fullSignal);
       }
-      return mergeSignalObject(fullSignal, windowSignal, start, end);
+      return mergeSignalObject(fullSignal, windowSignal, start, end, context);
     });
+  }
+
+  function linkedNodeCounts(source) {
+    const counts = new Map();
+    if (!Array.isArray(source.edge)) return counts;
+    for (const edge of source.edge) {
+      if (typeof edge !== 'string') continue;
+      const ids = edge.trim().split(/\s+/, 1)[0].match(/[a-zA-Z0-9]/g);
+      if (!ids || ids.length < 2) continue;
+      counts.set(ids[0], 0);
+      counts.set(ids[ids.length - 1], 0);
+    }
+    if (counts.size) visitSignalObjects(source.signal, signal => {
+      if (typeof signal.node !== 'string') return;
+      for (const match of signal.node.matchAll(/[a-zA-Z0-9]/g)) {
+        const id = match[0];
+        if (counts.has(id)) counts.set(id, counts.get(id) + 1);
+      }
+    });
+    return counts;
   }
 
   function mergeWindowDocument(fullSource, windowSource, expectedWindow) {
@@ -338,18 +543,15 @@
       throw new Error('Window JSON metadata is missing');
     }
     const expected = expectedWindow || {};
-    const start = clampInteger(metadata.start, 0, Math.max(0, Number(metadata.totalColumns) || 0));
-    const end = clampInteger(metadata.end, start, Math.max(start, Number(metadata.totalColumns) || start));
-    if (Number.isFinite(Number(expected.start)) && start !== Number(expected.start)) {
-      throw new Error('Window start changed; refresh the current-window JSON');
-    }
-    if (Number.isFinite(Number(expected.end)) && end !== Number(expected.end)) {
-      throw new Error('Window end changed; refresh the current-window JSON');
+    const { start, end, totalColumns } = metadata;
+    if (![start, end, totalColumns].every(Number.isSafeInteger) || start < 0 || end < start || end > totalColumns
+        || ['start', 'end', 'totalColumns'].some(key => expected[key] != null && metadata[key] !== expected[key])) {
+      throw new Error('当前窗口的列范围已改变，请恢复 __vwdView 中的原始列范围');
     }
 
     const result = {};
     Object.keys(fullSource).forEach(function (key) {
-      if (key !== VIEW_METADATA_KEY && key !== 'signal') result[key] = cloneValue(fullSource[key]);
+      if (key !== 'signal') result[key] = cloneValue(fullSource[key]);
     });
     Object.keys(result).forEach(function (key) {
       if (!Object.prototype.hasOwnProperty.call(windowSource, key)) delete result[key];
@@ -358,12 +560,24 @@
       if (key === VIEW_METADATA_KEY || key === 'signal') return;
       result[key] = cloneValue(windowSource[key]);
     });
+    const context = windowRowContext(fullSource);
     result.signal = mergeSignalList(
       Array.isArray(fullSource.signal) ? fullSource.signal : [],
       Array.isArray(windowSource.signal) ? windowSource.signal : [],
       start,
-      end
+      end,
+      context
     );
+    if (Array.isArray(result.edge) && result.edge.length &&
+        (context.nodeChanged || JSON.stringify(result.edge) !== JSON.stringify(fullSource.edge))) {
+      const previous = linkedNodeCounts(fullSource);
+      for (const [id, count] of linkedNodeCounts(result)) {
+        // Do not block unrelated edits to an older document with unresolved edges.
+        if (count !== 1 && count !== previous.get(id)) {
+          throw new Error('连接线端点 ' + id + (count ? ' 重复' : ' 缺失') + '，请检查窗口内外的 node 和 edge');
+        }
+      }
+    }
     return {
       source: result,
       start: start,
@@ -376,14 +590,14 @@
     if (!Array.isArray(signals)) return;
     signals.forEach(function (signal, index) {
       if (Array.isArray(signal)) {
-        const label = signal.length ? String(signal[0] == null ? '' : signal[0]) : '';
-        const nextPath = path.concat(label);
+        const label = hasGroupLabel(signal) ? String(signal[0]) : '';
+        const nextPath = label ? path.concat(label) : path;
         groups.push({
           path: nextPath.join(' / '),
           label: label,
           depth: nextPath.length
         });
-        summarizeSignalList(signal.slice(1), rows, groups, nextPath);
+        summarizeSignalList(signal, rows, groups, nextPath);
         return;
       }
       if (!isObject(signal)) return;
@@ -392,8 +606,9 @@
           row: rows.length + 1,
           name: typeof signal.name === 'string' ? signal.name : '',
           group: path.join(' / '),
-          columns: typeof signal.wave === 'string' ? signal.wave.length : 0,
-          dataCells: collectDataColumns(signal.wave).length,
+          columns: globalThis.VisualWaveDromBigData?.sparsePointData(signal)?.totalSamples
+            || (typeof signal.wave === 'string' ? signal.wave.length : 0),
+          dataCells: countDataColumns(signal.wave),
           hasNode: typeof signal.node === 'string' && !!signal.node,
           description: typeof signal.description === 'string' ? signal.description : ''
         });
@@ -582,10 +797,13 @@
     version: '1.0.0',
     VIEW_METADATA_KEY: VIEW_METADATA_KEY,
     ChunkedText: ChunkedText,
+    createWaveEditCodec,
+    mayContainExactNumbers,
     applyOperationPatch: applyOperationPatch,
     createReverseOperationPatch: createReverseOperationPatch,
     createSummaryDocument: createSummaryDocument,
     createWindowDocument: createWindowDocument,
+    findJsonErrorOffset: findJsonErrorOffset,
     invertOperationPatch: invertOperationPatch,
     measureSource: measureSource,
     mergeWindowDocument: mergeWindowDocument,

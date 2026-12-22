@@ -14,6 +14,84 @@ import (
 	"time"
 )
 
+func TestTableHeaderAndPreviewPreserveColumns(t *testing.T) {
+	rule := effectiveCollectionPresetPath(collectionRuleConfig{ImportMode: "table"}, collectionRuleConfig{})
+	match := collectionFileMatch{FileName: "capture.tsv"}
+	input := collectionTextPreview{lines: []string{
+		"# comment", "\"job\"\t\"jitter\"\t\"adj\"",
+		"\t\"jump\"\t\"1+2j\"", "\"0\"\t\"join\"\t\"3-4j\"",
+	}}
+	_, entry, err := prepareCollectionTextEntry(rule, match, 0, input)
+	if err != nil || entry.HeaderRow != 2 || strings.Join(entry.OutputNames, ",") != "job,jitter,adj_I,adj_Q" ||
+		len(entry.PreviewRows) != 2 || strings.Join(entry.PreviewRows[0], ",") != ",jump,1+2j" {
+		t.Fatalf("header changed cell positions or types: %+v, %v", entry, err)
+	}
+	if _, _, err := prepareCollectionTextEntry(rule, match, 7, input); err == nil || !strings.Contains(err.Error(), "7") {
+		t.Fatalf("requested row fell back to a different row: %v", err)
+	}
+	for _, header := range []string{"sig\tsig", "\tsig", "sig\t"} {
+		input.lines = []string{header, "ignore\tclk", "RUN\tEND", "WAIT\tREADY"}
+		if _, _, err := prepareCollectionTextEntry(rule, match, 0, input); err == nil || !strings.Contains(err.Error(), "第 1 行") {
+			t.Fatalf("invalid header %q allowed a sample as a name: %v", header, err)
+		}
+	}
+}
+
+func TestExplicitAndRememberedColumnSelection(t *testing.T) {
+	columns := []collectionColumnConfig{{Source: "a", Enabled: true, Name: "picked"}}
+	for _, explicit := range []bool{true, false} {
+		user, remembered := collectionRuleConfig{ImportMode: "table"}, collectionRuleConfig{}
+		expected := "picked,b"
+		if explicit {
+			user.Columns, expected = columns, "picked"
+		} else {
+			remembered.Columns = columns
+		}
+		rule := effectiveCollectionPresetPath(user, remembered)
+		input := collectionTextPreview{lines: []string{"a,b", "1,2", "3,4"}}
+		prepared, entry, err := prepareCollectionTextEntry(rule, collectionFileMatch{FileName: "capture.csv"}, 0, input)
+		if err != nil || strings.Join(entry.OutputNames, ",") != expected || len(prepared.Columns) != 2 ||
+			prepared.Columns[1].Enabled == explicit || entry.Columns[1].Enabled != prepared.Columns[1].Enabled {
+			t.Fatalf("explicit=%t: preview=%v parser=%v error=%v", explicit, entry.Columns, prepared.Columns, err)
+		}
+	}
+}
+
+func TestLateTableHeaderWindow(t *testing.T) {
+	for _, row := range []int{256, 301, 70001} {
+		file := filepath.Join(t.TempDir(), "sample.csv")
+		data := "old,header\r0,1\r" + strings.Repeat("#\r", row-3) + "time,flag\r0,yes\r1,no\r"
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		scope := newCollectionReadScope()
+		rule := effectiveCollectionPresetPath(collectionRuleConfig{ImportMode: "table", HeaderRow: row}, collectionRuleConfig{})
+		match := collectionFileMatch{Path: file, FileName: "sample.csv"}
+		_, entry, err := scope.prepare(rule, match, nil)
+		if err != nil || entry.HeaderRow != row || strings.Join(entry.OutputNames, ",") != "time,flag" ||
+			len(entry.PreviewRows) != 2 || entry.PreviewRows[1][1] != "no" {
+			t.Fatalf("wrong header for row %d: %+v %v", row, entry, err)
+		}
+		preview, err := scope.text(file, row)
+		if err != nil || len(preview.lines) > collectionPreviewLines || len(preview.headerLines) > collectionPreviewLines {
+			t.Fatalf("unbounded preview: %d + %d lines, %v", len(preview.lines), len(preview.headerLines), err)
+		}
+	}
+}
+
+func TestComplexHintRequiresNumericLiteral(t *testing.T) {
+	for _, value := range []string{"jump", "join", "adj", "check-in", "(label,other)", "[x,y]", "1", ""} {
+		if looksComplexLiteral(value) {
+			t.Errorf("misinterpreted %q as complex data", value)
+		}
+	}
+	for _, value := range []string{"i", "-j", "2I", "1 - 2j", "-1.25e-3 + 4E+5J", ".1-j", "(1.5, -2.0)", "[.5; .6]"} {
+		if !looksComplexLiteral(value) {
+			t.Errorf("missed complex data %q", value)
+		}
+	}
+}
+
 func TestCollectionPresetUsePersistsAcrossServiceInstances(t *testing.T) {
 	directory := t.TempDir()
 	call := func(action, library, wave string, state *collectionPresetUse, last bool) struct {
@@ -740,6 +818,31 @@ func TestCollectionTablePreviewAppliesColumnFilters(t *testing.T) {
 	if rows[0][0] != "1" || rows[0][1] != "one" ||
 		rows[1][0] != "2" || rows[1][1] != "two" {
 		t.Fatalf("preview did not apply CurSt filter: %#v", rows)
+	}
+}
+
+func TestCollectionPreviewPreservesNumericFilterPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		filter, value string
+		want          bool
+	}{
+		{"=18446744073709551615", "18446744073709551614", false},
+		{"<18446744073709551615", "18446744073709551614", true},
+		{"!=1.000000000000000012", "1.000000000000000011", true},
+		{">0", "1e-400", true},
+		{"<=0", "-1e-400", true},
+		{"=1e345", "10e344", true},
+		{"=10", "010", true},
+		{">=1&&<=2", "1.00", true},
+		{"=ready", "ready", true},
+	} {
+		groups, err := compileCollectionPreviewFilter(tc.filter, "data")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collectionPreviewFilterMatches(tc.value, groups); got != tc.want {
+			t.Errorf("%q with filter %q: got %v, want %v", tc.value, tc.filter, got, tc.want)
+		}
 	}
 }
 

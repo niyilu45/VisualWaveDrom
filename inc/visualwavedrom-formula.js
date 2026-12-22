@@ -2,7 +2,7 @@
   'use strict';
 
   const UNKNOWN = Object.freeze({ unknown: true });
-  const DERIVED_CACHE_PROTOCOL = 2;
+  const DERIVED_CACHE_PROTOCOL = 3;
   const DEFAULT_FORMULA_CHUNK_SIZE = 32768;
   const DEFAULT_PARALLEL_THRESHOLD = 16384;
   const COMPACT_DATA_LABEL_THRESHOLD = 2000;
@@ -72,7 +72,8 @@
         return;
       }
       if (ArrayBuffer.isView(candidate)) {
-        update('typed:' + candidate.constructor.name + ':' + candidate.length + '[');
+        // Numeric worker transfers and their JSON arrays represent the same sequence.
+        update('array:' + candidate.length + '[');
         for (let index = 0; index < candidate.length; index += 1) visit(candidate[index]);
         update('];');
         return;
@@ -468,7 +469,7 @@
   }
 
   function complex(real, imaginary) {
-    return { complex: true, re: Number(real) || 0, im: Number(imaginary) || 0 };
+    return { complex: true, re: Number(real), im: Number(imaginary) };
   }
 
   function isComplex(value) {
@@ -521,12 +522,15 @@
   }
 
   function complexDivide(a, b) {
-    const denominator = b.re * b.re + b.im * b.im;
-    if (!denominator) return UNKNOWN;
-    return complex(
-      (a.re * b.re + a.im * b.im) / denominator,
-      (a.im * b.re - a.re * b.im) / denominator
-    );
+    if (!isComplex(a) || !isComplex(b)) return UNKNOWN;
+    // Normalize before squaring to avoid overflow and underflow at large gain ratios.
+    const scale = Math.max(Math.abs(b.re), Math.abs(b.im));
+    if (!scale) return UNKNOWN;
+    const re = b.re / scale;
+    const im = b.im / scale;
+    const denominator = re * re + im * im;
+    return complex(((a.re / scale) * re + (a.im / scale) * im) / denominator,
+      ((a.im / scale) * re - (a.re / scale) * im) / denominator);
   }
 
   function complexMagnitude(value) {
@@ -543,7 +547,10 @@
   }
 
   function complexPow(a, b) {
-    if (a.re === 0 && a.im === 0) return b.re === 0 && b.im === 0 ? complex(1, 0) : complex(0, 0);
+    if (a.re === 0 && a.im === 0) {
+      if (b.im !== 0 || b.re < 0) return UNKNOWN;
+      return complex(b.re === 0 ? 1 : 0, 0);
+    }
     return complexExp(complexMultiply(complexLog(a), b));
   }
 
@@ -621,7 +628,26 @@
     ), 0.5);
   }
 
-  function validateAst(node, context, state) {
+  function validateCall(target, count, errors) {
+    const name = target.type === 'name' ? target.name : target.object.name + '.' + target.property;
+    let min = 1;
+    let max = 1;
+    if (name === 'math.hypot') { min = 0; max = Infinity; }
+    else if (name === 'max' || name === 'min') { min = 2; max = Infinity; }
+    else if (name === 'complex') { min = 0; max = 2; }
+    else if (['int', 'float', 'bool'].includes(name)) min = 0;
+    else if (['round', 'numpy.round', 'math.log', 'cmath.log'].includes(name)) max = 2;
+    else if (name === 'numpy.clip') min = max = 3;
+    else if (['pow', 'math.pow', 'math.copysign', 'math.atan2', 'math.fmod',
+      'cmath.rect', 'cmath.isclose', 'numpy.hypot', 'numpy.maximum', 'numpy.minimum',
+      'numpy.power', 'numpy.fmod', 'numpy.arctan2', 'numpy.atan2'].includes(name)) min = max = 2;
+    if (count < min || count > max) {
+      const range = min === max ? String(min) : (max === Infinity ? '至少 ' + min : min + ' 至 ' + max);
+      errors.push(name + ' 需要 ' + range + ' 个参数，实际传入 ' + count + ' 个');
+    }
+  }
+
+  function validateAst(node, context, state, asCallTarget) {
     if (!node) return;
     if (node.type === 'reference') {
       const requested = node.name === 'self' ? context.selfName : node.name;
@@ -641,6 +667,8 @@
     if (node.type === 'name') {
       if (!BUILTIN_FUNCTIONS.has(node.name) && !ALLOWED_LIBRARIES.has(node.name)) {
         state.errors.push('名称 ' + node.name + ' 不可用；信号变量需要写在 {} 中');
+      } else if (!asCallTarget) {
+        state.errors.push(node.name + (ALLOWED_LIBRARIES.has(node.name) ? ' 缺少成员名' : ' 缺少调用括号'));
       }
       return;
     }
@@ -651,25 +679,28 @@
         return;
       }
       const library = node.object.name;
-      const allowed = library === 'math'
-        ? (MATH_FUNCTIONS.has(node.property) || MATH_CONSTANTS.has(node.property))
-        : (library === 'cmath'
-          ? CMATH_FUNCTIONS.has(node.property)
-          : (NUMPY_FUNCTIONS.has(node.property) || NUMPY_CONSTANTS.has(node.property)));
-      if (!allowed) state.errors.push(library + ' 不支持成员 ' + node.property);
+      const functions = library === 'math' ? MATH_FUNCTIONS : library === 'cmath' ? CMATH_FUNCTIONS : NUMPY_FUNCTIONS;
+      const constants = library === 'math' ? MATH_CONSTANTS : library === 'numpy' ? NUMPY_CONSTANTS : null;
+      if (functions.has(node.property)) {
+        if (!asCallTarget) state.errors.push(library + '.' + node.property + ' 缺少调用括号');
+      } else if (constants?.has(node.property)) {
+        if (asCallTarget) state.errors.push(library + '.' + node.property + ' 是常量，不能作为函数调用');
+      } else state.errors.push(library + ' 不支持成员 ' + node.property);
       state.libraries.add(library);
       return;
     }
     if (node.type === 'call') {
+      const before = state.errors.length;
       if (node.target.type === 'name') {
         if (!BUILTIN_FUNCTIONS.has(node.target.name)) {
           state.errors.push('不支持函数 ' + node.target.name);
         }
       } else if (node.target.type === 'attribute') {
-        validateAst(node.target, context, state);
+        validateAst(node.target, context, state, true);
       } else {
         state.errors.push('只允许调用受支持的内置函数、math、cmath 或 numpy 函数');
       }
+      if (state.errors.length === before) validateCall(node.target, node.args.length, state.errors);
       node.args.forEach((argument) => validateAst(argument, context, state));
       return;
     }
@@ -839,10 +870,27 @@
     return layers.filter(Boolean);
   }
 
+  function truthy(value) {
+    return isComplex(value) ? value.re !== 0 || value.im !== 0 : !!value;
+  }
+
+  function modulo(a, b) {
+    const remainder = a % b;
+    if (!remainder) return b < 0 ? -0 : 0;
+    return (remainder < 0) !== (b < 0) ? remainder + b : remainder;
+  }
+
+  function floorDivide(a, b) {
+    // Compute the integral quotient before rounding: 1 / 0.1 rounds to 10, but 1 // 0.1 is 9.
+    const remainder = a % b;
+    const quotient = Math.round((a - remainder) / b);
+    return remainder && (remainder < 0) !== (b < 0) ? quotient - 1 : quotient;
+  }
+
   function evalBinary(operator, left, right) {
     if (isUnknown(left) || isUnknown(right)) return UNKNOWN;
-    if (operator === 'and') return left ? right : left;
-    if (operator === 'or') return left ? left : right;
+    if (operator === 'and') return truthy(left) ? right : left;
+    if (operator === 'or') return truthy(left) ? left : right;
     if (['==', '!=', '<', '<=', '>', '>='].includes(operator)) {
       if (isComplex(left) || isComplex(right)) {
         const a = asComplex(left);
@@ -882,8 +930,8 @@
     if (operator === '-') return a - b;
     if (operator === '*') return a * b;
     if (operator === '/') return b === 0 ? UNKNOWN : a / b;
-    if (operator === '//') return b === 0 ? UNKNOWN : Math.floor(a / b);
-    if (operator === '%') return b === 0 ? UNKNOWN : ((a % b) + b) % b;
+    if (operator === '//') return b === 0 ? UNKNOWN : floorDivide(a, b);
+    if (operator === '%') return b === 0 ? UNKNOWN : modulo(a, b);
     if (operator === '**') return Math.pow(a, b);
     return UNKNOWN;
   }
@@ -896,24 +944,57 @@
     return result;
   }
 
+  function roundEven(value) {
+    const rounded = Math.round(value);
+    return rounded % 2 !== 0 && rounded - value === 0.5 ? rounded - 1 : rounded;
+  }
+
+  function roundDecimal(value, digits, numpy) {
+    if (!Number.isFinite(value) || !Number.isInteger(digits)) return UNKNOWN;
+    if (!digits) return roundEven(value);
+    if (digits > 323 || value === 0) return value;
+    if (digits < -308) return 0;
+    if (numpy) {
+      const factor = 10 ** Math.abs(digits);
+      return digits < 0 ? roundEven(value / factor) * factor : roundEven(value * factor) / factor;
+    }
+    // Python rounds the exact float, not the product with 10 ** digits (e.g. 2.675).
+    // toFixed is correct except at ties. Only multiples of 2 ** -(digits+1) can tie.
+    if (digits > 0 && digits <= 100 && Math.abs(value * 2 ** digits % 1) !== 0.5) {
+      return Number(value.toFixed(digits));
+    }
+    const bits = new DataView(new ArrayBuffer(8));
+    bits.setFloat64(0, Math.abs(value));
+    const raw = bits.getBigUint64(0);
+    const exponent = Number(raw >> 52n);
+    const significand = (raw & ((1n << 52n) - 1n)) | (exponent ? 1n << 52n : 0n);
+    const shift = Math.max(exponent, 1) - 1075;
+    const numerator = (significand << BigInt(Math.max(shift, 0))) * 10n ** BigInt(Math.max(digits, 0));
+    const denominator = (1n << BigInt(Math.max(-shift, 0))) * 10n ** BigInt(Math.max(-digits, 0));
+    let rounded = numerator / denominator;
+    const twice = 2n * (numerator % denominator);
+    if (twice > denominator || (twice === denominator && (rounded & 1n))) rounded++;
+    return Math.sign(value) * Number(String(rounded) + 'e' + (-digits));
+  }
+
   function callBuiltin(name, args) {
     if (args.some(isUnknown)) return UNKNOWN;
     if (name === 'abs') {
       const value = asComplex(args[0]);
       return value ? complexMagnitude(value) : UNKNOWN;
     }
-    if (name === 'bool') return !!args[0];
-    if (name === 'complex') return complex(Number(args[0]) || 0, Number(args[1]) || 0);
-    if (name === 'float') return Number(args[0]);
-    if (name === 'int') return Math.trunc(Number(args[0]));
+    if (name === 'bool') return truthy(args[0]);
+    if (name === 'complex') {
+      const real = asComplex(args[0] ?? 0);
+      const imaginary = asComplex(args[1] ?? 0);
+      return real && imaginary ? complex(real.re - imaginary.im, real.im + imaginary.re) : UNKNOWN;
+    }
+    if (name === 'float') return Number(args[0] ?? 0);
+    if (name === 'int') return Math.trunc(Number(args[0] ?? 0));
     if (name === 'max') return Math.max.apply(Math, args.map(Number));
     if (name === 'min') return Math.min.apply(Math, args.map(Number));
     if (name === 'pow') return evalBinary('**', args[0], args[1]);
-    if (name === 'round') {
-      const digits = args.length > 1 ? Math.trunc(Number(args[1])) : 0;
-      const factor = Math.pow(10, digits);
-      return Math.round(Number(args[0]) * factor) / factor;
-    }
+    if (name === 'round') return roundDecimal(Number(args[0]), Number(args[1] ?? 0), false);
     return UNKNOWN;
   }
 
@@ -955,12 +1036,8 @@
     if (name === 'minimum') return Math.min(values[0], values[1]);
     if (name === 'power') return Math.pow(values[0], values[1]);
     if (name === 'sign') return Math.sign(values[0]);
-    if (name === 'rint') return Math.round(values[0]);
-    if (name === 'round') {
-      const digits = values.length > 1 ? Math.trunc(values[1]) : 0;
-      const factor = Math.pow(10, digits);
-      return Math.round(values[0] * factor) / factor;
-    }
+    if (name === 'rint') return roundEven(values[0]);
+    if (name === 'round') return roundDecimal(values[0], values[1] ?? 0, true);
     const aliases = {
       arccos: 'acos',
       arccosh: 'acosh',
@@ -998,7 +1075,9 @@
     if (name === 'exp') return complexExp(value);
     if (name === 'log') {
       const result = complexLog(value);
-      return args.length > 1 ? complexDivide(result, complexLog(asComplex(args[1]))) : result;
+      if (args.length === 1) return result;
+      const base = asComplex(args[1]);
+      return base ? complexDivide(result, complexLog(base)) : UNKNOWN;
     }
     if (name === 'log10') return complexDivide(complexLog(value), complex(Math.log(10), 0));
     if (name === 'sin') return complexSin(value);
@@ -1012,15 +1091,31 @@
     if (name === 'isnan') return Number.isNaN(value.re) || Number.isNaN(value.im);
     if (name === 'isclose') {
       const other = asComplex(args[1]);
-      return !!other && complexMagnitude(complexAdd(value, complex(-other.re, -other.im))) <= 1e-9;
+      if (!other) return UNKNOWN;
+      const tolerance = 1e-9 * Math.max(complexMagnitude(value), complexMagnitude(other));
+      return complexMagnitude(complexSubtract(value, other)) <= tolerance;
     }
     return UNKNOWN;
+  }
+
+  function checkedResult(value) {
+    if (value?.complex && !isComplex(value)) return UNKNOWN;
+    return typeof value === 'number' && !Number.isFinite(value) ? UNKNOWN : value;
+  }
+
+  function sampleOperand(value) {
+    if (typeof value !== 'string') return checkedResult(value);
+    const text = value.trim();
+    if (!text || /^x$/i.test(text)) return UNKNOWN;
+    const number = Number(text);
+    if (!Number.isFinite(number) || (Number.isInteger(number) && !Number.isSafeInteger(number))) return value;
+    return number;
   }
 
   function evaluateAst(node, resolveReference) {
     if (!node) return UNKNOWN;
     if (node.type === 'literal') return node.value;
-    if (node.type === 'reference') return resolveReference(node.resolvedName || node.name, node.offset);
+    if (node.type === 'reference') return sampleOperand(resolveReference(node.resolvedName || node.name, node.offset));
     if (node.type === 'name') {
       if (ALLOWED_LIBRARIES.has(node.name)) return node.name;
       return UNKNOWN;
@@ -1040,29 +1135,29 @@
     if (node.type === 'unary') {
       const value = evaluateAst(node.value, resolveReference);
       if (isUnknown(value)) return UNKNOWN;
-      if (node.operator === 'not') return !value;
+      if (node.operator === 'not') return !truthy(value);
       if (isComplex(value)) return node.operator === '-' ? complex(-value.re, -value.im) : value;
       const number = Number(value);
       return Number.isFinite(number) ? (node.operator === '-' ? -number : number) : UNKNOWN;
     }
     if (node.type === 'binary') {
       const left = evaluateAst(node.left, resolveReference);
-      if (node.operator === 'and' && !isUnknown(left) && !left) return left;
-      if (node.operator === 'or' && !isUnknown(left) && left) return left;
-      return evalBinary(node.operator, left, evaluateAst(node.right, resolveReference));
+      if (node.operator === 'and' && !isUnknown(left) && !truthy(left)) return left;
+      if (node.operator === 'or' && !isUnknown(left) && truthy(left)) return left;
+      return checkedResult(evalBinary(node.operator, left, evaluateAst(node.right, resolveReference)));
     }
     if (node.type === 'conditional') {
       const condition = evaluateAst(node.condition, resolveReference);
       if (isUnknown(condition)) return UNKNOWN;
-      return evaluateAst(condition ? node.yes : node.no, resolveReference);
+      return evaluateAst(truthy(condition) ? node.yes : node.no, resolveReference);
     }
     if (node.type === 'call') {
       const args = node.args.map((argument) => evaluateAst(argument, resolveReference));
-      if (node.target.type === 'name') return callBuiltin(node.target.name, args);
+      if (node.target.type === 'name') return checkedResult(callBuiltin(node.target.name, args));
       if (node.target.type === 'attribute' && node.target.object.type === 'name') {
-        if (node.target.object.name === 'math') return callMath(node.target.property, args);
-        if (node.target.object.name === 'numpy') return callNumpy(node.target.property, args);
-        return callCmath(node.target.property, args);
+        if (node.target.object.name === 'math') return checkedResult(callMath(node.target.property, args));
+        if (node.target.object.name === 'numpy') return checkedResult(callNumpy(node.target.property, args));
+        return checkedResult(callCmath(node.target.property, args));
       }
     }
     return UNKNOWN;
@@ -1239,14 +1334,16 @@
             + '=' + valid + '?(' + left.value + operator + right.value + '?1:0):0;');
         } else {
           let expression = left.value + node.operator + right.value;
-          if (node.operator === '//') expression = 'Math.floor(' + left.value + '/' + right.value + ')';
-          if (node.operator === '%') expression = '((' + left.value + '%' + right.value + ')+'
-            + right.value + ')%' + right.value;
+          if (node.operator === '//' || node.operator === '%') {
+            const operation = node.operator === '//' ? 'floorDivide' : 'modulo';
+            expression = operation + '(' + left.value + ',' + right.value + ')';
+          }
           if (node.operator === '**') expression = 'Math.pow(' + left.value + ',' + right.value + ')';
           const nonzero = ['/', '//', '%'].includes(node.operator) ? '&&' + right.value + '!==0' : '';
           statements.push('let ' + valid + '=' + left.valid + '&&' + right.valid
             + '&&Number.isFinite(' + left.value + ')&&Number.isFinite(' + right.value + ')'
-            + nonzero + ',' + value + '=' + valid + '?' + expression + ':0;');
+            + nonzero + ',' + value + '=' + valid + '?' + expression + ':0;'
+            + valid + '=' + valid + '&&Number.isFinite(' + value + ');');
         }
         return { valid, value };
       }
@@ -1273,7 +1370,7 @@
         statements.push('let ' + valid + '=' + allValid + ',' + value + '=0;'
           + 'if(' + valid + '){const ' + raw + '=calls[' + callIndex + ']([' + values + ']);'
           + 'if(' + raw + '===UNKNOWN||' + raw + '==null||(typeof ' + raw
-          + '!=="number"&&typeof ' + raw + '!=="boolean")){' + valid + '=false;}'
+          + '!=="boolean"&&!Number.isFinite(' + raw + '))){' + valid + '=false;}'
           + 'else{' + value + '=typeof ' + raw + '==="boolean"?(' + raw + '?1:0):' + raw + ';}}');
         return { valid, value };
       }
@@ -1290,7 +1387,8 @@
     const step = lane < 0 ? 1 : 2;
     let run = null;
     try {
-      run = Function('calls', 'UNKNOWN', 'return function(refs,result,length,rangeStart,rangeEnd){'
+      run = Function('calls', 'UNKNOWN', 'floorDivide', 'modulo',
+        'return function(refs,result,length,rangeStart,rangeEnd){'
         + 'const outValues=result.values,outValid=result.valid;'
         + 'const lower=Math.max(0,Math.floor(Number(rangeStart)||0));'
         + 'const requestedEnd=rangeEnd==null?length:Math.floor(Number(rangeEnd)||0);'
@@ -1298,7 +1396,7 @@
         + 'for(let index=' + firstIndex + ';index<upper;index+=' + step + '){'
         + statements.join('')
         + 'if(' + root.valid + '&&Number.isFinite(' + root.value + ')){outValues[index]='
-        + root.value + ';outValid[index]=1;}}}')(calls, UNKNOWN);
+        + root.value + ';outValid[index]=1;}}}')(calls, UNKNOWN, floorDivide, modulo);
     } catch (_error) {
       run = null;
     }
@@ -1310,7 +1408,7 @@
   function materializeNumericVector(length, valueAt) {
     const result = createNumericVector(length);
     for (let index = 0; index < length; index += 1) {
-      if (!storeNumericVectorValue(result, index, valueAt(index))) return null;
+      if (!storeNumericVectorValue(result, index, sampleOperand(valueAt(index)))) return null;
     }
     return result;
   }
@@ -1738,35 +1836,45 @@
     return mask;
   }
 
+  function signalLabels(data) {
+    return Array.isArray(data) ? data : (typeof data === 'string' ? data.match(/\S+/g) || [] : []);
+  }
+
+  // Project direct and document-level samples before the import worker drops unrelated rows.
+  function resolveSignalSource(documentValue, signal, rowIndex) {
+    const configs = documentValue?.scope?.signals;
+    const name = String(signal.name ?? '');
+    const globalScope = configs && typeof configs === 'object'
+      ? (!Array.isArray(configs) && own(configs, name) && configs[name]) || configs[rowIndex]
+      : null;
+    const scope = signal.scope || {};
+    if (!globalScope && !signal.samples && !signal.values && !signal.changePoints
+        && !signal.sampleStep && typeof signal.data !== 'string') return signal;
+    const resolved = { ...signal, scope: { ...scope } };
+    if (typeof signal.data === 'string') resolved.data = signalLabels(signal.data);
+    for (const key of ['values', 'samples', 'changePoints', 'sampleStep']) {
+      const value = scope[key] ?? signal[key] ?? globalScope?.[key];
+      if (value != null) resolved.scope[key] = value;
+    }
+    return resolved;
+  }
+
   function sourceVersionForSignal(signal) {
     const source = signal && typeof signal === 'object' ? signal : {};
-    const scope = source.scope && typeof source.scope === 'object' ? source.scope : {};
-    return stableHash({
-      wave: String(source.wave || ''),
-      data: Array.isArray(source.data) ? source.data : [],
-      samples: isSampleSequence(scope.samples)
-        ? scope.samples : (isSampleSequence(source.samples) ? source.samples : []),
-      values: isSampleSequence(scope.values)
-        ? scope.values : (isSampleSequence(source.values) ? source.values : []),
-      changePoints: scope.changePoints || source.changePoints || null,
-      sampleStep: Number(scope.sampleStep || source.sampleStep || 1),
-      mode: String(scope.mode || ''),
-      table: scope.tbl || source.tbl || null
-    });
+    const scope = source.scope || {};
+    // Projected worker inputs omit display fields. Only hash what supplies the samples.
+    const changePoints = scope.changePoints || source.changePoints;
+    if (changePoints) return stableHash({ changePoints });
+    const step = Number(scope.sampleStep || source.sampleStep || 1);
+    const values = scope.values ?? source.values;
+    if (isSampleSequence(values) && values.length) return stableHash({ step, values });
+    const samples = scope.samples ?? source.samples;
+    if (hasUsableSamples(samples)) return stableHash({ step, samples });
+    return stableHash({ wave: String(source.wave || ''), data: signalLabels(source.data) });
   }
 
   function sourceVersionForUpdate(update) {
-    const source = update && typeof update === 'object' ? update : {};
-    return stableHash({
-      wave: String(source.wave || ''),
-      data: Array.isArray(source.data) ? source.data : [],
-      samples: isSampleSequence(source.samples) ? source.samples : [],
-      values: isSampleSequence(source.values) ? source.values : [],
-      changePoints: source.changePoints || null,
-      sampleStep: Number(source.sampleStep || 1),
-      mode: String(source.sampleKind || source.mode || ''),
-      table: source.tbl || null
-    });
+    return sourceVersionForSignal(update);
   }
 
   function formulaHash(item) {
@@ -1781,7 +1889,7 @@
   }
 
   function sourceVersionsForEvaluation(signalNames, settings) {
-    const versions = Object.assign({}, settings && settings.sourceVersions || {});
+    const versions = Object.assign(Object.create(null), settings && settings.sourceVersions || {});
     const sources = settings && settings.sources || {};
     (Array.isArray(signalNames) ? signalNames : []).forEach((name) => {
       if (versions[name]) return;
@@ -1798,7 +1906,7 @@
     const layers = dependencyLayers(analysis);
     layers.forEach((layer) => {
       layer.forEach((item) => {
-        const dependencyVersions = {};
+        const dependencyVersions = Object.create(null);
         let cacheable = true;
         (item.references || []).slice().sort().forEach((name) => {
           const dependency = (item.dependencies || []).includes(name)
@@ -1894,7 +2002,7 @@
       protocol: DERIVED_CACHE_PROTOCOL,
       name: item.name,
       formulaHash: planInfo.formulaHash,
-      dependencyVersions: Object.assign({}, planInfo.dependencyVersions),
+      dependencyVersions: { ...planInfo.dependencyVersions },
       sampleStep: planInfo.sampleStep,
       totalColumns: planInfo.totalColumns,
       version: planInfo.version,
@@ -1915,7 +2023,7 @@
     return {
       protocol: DERIVED_CACHE_PROTOCOL,
       formulaHash: String(entry.formulaHash || ''),
-      dependencyVersions: Object.assign({}, entry.dependencyVersions || {}),
+      dependencyVersions: { ...entry.dependencyVersions },
       sampleStep: Number(entry.sampleStep || 0.5),
       totalColumns: Number(entry.totalColumns || 0),
       resultVersion: String(entry.version || ''),
@@ -1941,7 +2049,7 @@
       protocol: DERIVED_CACHE_PROTOCOL,
       name: String(payload.name || ''),
       formulaHash: String(source.formulaHash || ''),
-      dependencyVersions: Object.assign({}, source.dependencyVersions || {}),
+      dependencyVersions: { ...source.dependencyVersions },
       sampleStep: Number(source.sampleStep || 0.5),
       totalColumns: Number(source.totalColumns || 0),
       version: String(source.resultVersion || ''),
@@ -2038,7 +2146,7 @@
       try {
         for (let index = 0; index < workerCount; index += 1) {
           const worker = new global.Worker(workerUrl);
-          const slot = { worker, pending: new Map() };
+          const slot = { worker, pending: new Map(), inputs: new Map() };
           worker.addEventListener('message', (event) => {
             const message = event.data || {};
             const pending = slot.pending.get(message.requestId);
@@ -2047,11 +2155,14 @@
             if (message.ok) pending.resolve(message.result);
             else pending.reject(new Error(message.error || 'Formula worker failed'));
           });
-          worker.addEventListener('error', (event) => {
+          const fail = (event) => {
             const error = new Error(event && event.message ? event.message : 'Formula worker failed');
+            slot.error = error;
             slot.pending.forEach((pending) => pending.reject(error));
             slot.pending.clear();
-          });
+          };
+          worker.addEventListener('error', fail);
+          worker.addEventListener('messageerror', fail);
           this.slots.push(slot);
         }
       } catch (error) {
@@ -2061,6 +2172,7 @@
     }
 
     request(slot, type, payload) {
+      if (slot.error) return Promise.reject(slot.error);
       const requestId = ++this.sequence;
       return new Promise((resolve, reject) => {
         slot.pending.set(requestId, { resolve, reject });
@@ -2073,20 +2185,29 @@
       });
     }
 
-    broadcast(type, payload) {
-      return Promise.all(this.slots.map((slot) => this.request(slot, type, payload)));
-    }
-
-    async evaluateLayer(items, payload) {
+    async evaluateLayer(items, availableSources, payload) {
       const results = Object.create(null);
       let nextIndex = 0;
       await Promise.all(this.slots.map(async (slot) => {
         while (nextIndex < items.length) {
           const item = items[nextIndex];
           nextIndex += 1;
-          results[item.name] = await this.request(slot, 'evaluate', Object.assign({}, payload, {
+          // Buffers are immutable within a run. A self-reference can be replaced by
+          // its computed output in a later layer, so compare identity, not only name.
+          const sources = Object.create(null);
+          for (const name of item.references) {
+            if (!own(availableSources, name) || slot.inputs.get(name) === availableSources[name]) continue;
+            sources[name] = availableSources[name];
+            slot.inputs.set(name, sources[name]);
+          }
+          // Older workers require a separate reset. Reject a mixed-version request
+          // instead of letting them evaluate with an empty set of samples.
+          const result = await this.request(slot, 'evaluate', Object.assign({}, payload, {
+            sources,
             definition: { id: item.id, name: item.name, formula: item.formula }
           }));
+          if (result?.protocol !== DERIVED_CACHE_PROTOCOL) throw new Error('Incompatible formula worker');
+          results[item.name] = result;
         }
       }));
       return results;
@@ -2131,7 +2252,7 @@
     const hardwareCount = global.navigator && Number(global.navigator.hardwareConcurrency) || 2;
     const requestedWorkers = Math.max(1, Math.floor(Number(settings.maxWorkers) || hardwareCount - 1));
     const workerCount = Math.min(4, requestedWorkers, largestLayer);
-    const canParallelize = settings.parallel !== false
+    let canParallelize = settings.parallel !== false
       && halfCount >= Math.max(1024, Number(settings.parallelThreshold) || DEFAULT_PARALLEL_THRESHOLD)
       && largestLayer > 1
       && workerCount > 1
@@ -2139,15 +2260,6 @@
       && settings.workerUrl;
     let pool = null;
     let usedParallelWorkerCount = 0;
-    if (canParallelize) {
-      try {
-        pool = new FormulaWorkerPool(settings.workerUrl, workerCount);
-        await pool.broadcast('reset', { sources: availableSources });
-      } catch (_error) {
-        if (pool) pool.close();
-        pool = null;
-      }
-    }
 
     const evaluateLocal = (item) => {
       const evaluated = evaluateDefinitions(
@@ -2197,6 +2309,15 @@
           hitNames.push(item.name);
         });
 
+        if (typeof settings.resolveSourceSamples === 'function') {
+          for (const item of missing) {
+            for (const name of item.references) {
+              if (own(availableSources, name)) continue;
+              const values = settings.resolveSourceSamples(name);
+              if (values) availableSources[name] = values;
+            }
+          }
+        }
         let calculated = Object.create(null);
         missing.forEach((item, itemIndex) => {
           if (typeof settings.onFormulaStart !== 'function') return;
@@ -2208,17 +2329,19 @@
             layerTotal: plan.layers.length
           });
         });
-        if (missing.length > 1 && pool) {
+        if (missing.length > 1 && canParallelize) {
           try {
-            calculated = await pool.evaluateLayer(missing, {
+            if (!pool) pool = new FormulaWorkerPool(settings.workerUrl, Math.min(workerCount, missing.length));
+            calculated = await pool.evaluateLayer(missing, availableSources, {
               signalNames: evaluationSignalNames,
               totalColumns,
               chunkSize: settings.chunkSize
             });
-            usedParallelWorkerCount = Math.max(usedParallelWorkerCount, workerCount);
+            usedParallelWorkerCount = Math.max(usedParallelWorkerCount, pool.slots.length);
           } catch (_error) {
-            pool.close();
+            if (pool) pool.close();
             pool = null;
+            canParallelize = false;
             missing.forEach((item) => { calculated[item.name] = evaluateLocal(item); });
           }
         } else {
@@ -2255,13 +2378,10 @@
           }
         });
 
-        const layerOutputs = {};
         layer.forEach((item) => {
           if (!own(outputs, item.name)) return;
           availableSources[item.name] = outputs[item.name];
-          layerOutputs[item.name] = outputs[item.name];
         });
-        if (pool && Object.keys(layerOutputs).length) await pool.broadcast('update', { sources: layerOutputs });
         if (typeof settings.onLayerComplete === 'function') {
           settings.onLayerComplete({ index: layerIndex + 1, total: plan.layers.length, names: layer.map((item) => item.name) });
         }
@@ -2297,7 +2417,7 @@
     if (!Array.isArray(signals)) return rows;
     signals.forEach((entry) => {
       if (Array.isArray(entry)) {
-        flattenDocumentSignals(entry.slice(1), rows);
+        flattenDocumentSignals(entry, rows);
       } else if (entry && typeof entry === 'object') {
         const hasChildren = Array.isArray(entry.children);
         const hasSignalField = ['name', 'wave', 'node', 'data', 'period', 'phase']
@@ -2366,7 +2486,7 @@
       return repeatedSamples(localScope.samples, localScope.sampleStep || 1, totalColumns);
     }
     const wave = String(signal && signal.wave || '');
-    const labels = Array.isArray(signal && signal.data) ? signal.data : [];
+    const labels = signalLabels(signal?.data);
     const result = new Array(Math.max(2, totalColumns * 2)).fill('x');
     let current = 'x';
     let dataIndex = 0;
@@ -2376,18 +2496,14 @@
       const lower = character.toLowerCase();
       let left = current;
       let right = current;
-      if ((character === '.' || character === '|' || character === ' ') && clock) {
-        left = clock.toLowerCase() === 'p' ? 0 : 1;
-        right = clock.toLowerCase() === 'p' ? 1 : 0;
+      if (lower === 'p' || lower === 'n' || ((character === '.' || character === '|') && clock)) {
+        if (lower === 'p' || lower === 'n') clock = lower;
+        left = clock === 'p' ? 1 : 0;
+        right = 1 - left;
         current = right;
       } else if (character === '.' || character === '|' || character === ' ') {
         left = current;
         right = current;
-      } else if (lower === 'p' || lower === 'n') {
-        clock = character;
-        left = lower === 'p' ? 0 : 1;
-        right = lower === 'p' ? 1 : 0;
-        current = right;
       } else if (/[2-9=]/.test(character)) {
         clock = '';
         current = labels[dataIndex] == null ? character : labels[dataIndex];
@@ -2406,42 +2522,49 @@
     return result;
   }
 
-  function valueLengthFromSignal(signal) {
-    const localScope = signal && signal.scope && typeof signal.scope === 'object' ? signal.scope : {};
-    if (localScope.changePoints && typeof localScope.changePoints === 'object') {
-      const changePoints = normalizeChangePoints(localScope.changePoints);
-      return Math.ceil(changePoints.totalSamples * changePoints.sampleStep);
+  function formulaSourceColumns(scope, wave) {
+    const points = scope?.changePoints;
+    if (points && typeof points === 'object') {
+      // Imported change points already carry their span. Older documents may omit it.
+      const total = Number(points.totalSamples) || normalizeChangePoints(points).totalSamples;
+      return Math.ceil(total * (Number(points.sampleStep || scope.sampleStep) || 0.5));
     }
-    if (isSampleSequence(localScope.values) && localScope.values.length) {
-      return Math.ceil(localScope.values.length * (Number(localScope.sampleStep) || 1));
+    const sequence = isSampleSequence(scope?.values) && scope.values.length
+      ? scope.values : (hasUsableSamples(scope?.samples) ? scope.samples : null);
+    if (sequence) {
+      return Math.ceil(sequence.length * (Number(scope.sampleStep) || 1));
     }
-    if (hasUsableSamples(localScope.samples)) {
-      return Math.ceil(localScope.samples.length * (Number(localScope.sampleStep) || 1));
+    return String(wave || '').length;
+  }
+
+  function formulaImportColumns(signals, updates, analysis, minimumTotalColumns) {
+    let total = Math.max(1, Math.ceil(Number(minimumTotalColumns) || 1));
+    const replaced = new Set();
+    for (const update of updates) {
+      const name = String(update.signal || '').trim();
+      if (name) replaced.add(name);
+      total = Math.max(total, formulaSourceColumns(update, update.wave));
     }
-    return Math.max(1, String(signal && signal.wave || '').length);
+    // A previous result is not an input to a fresh import, except for self references.
+    // Formula-only edits still use the existing chart as their time base.
+    if (replaced.size && analysis) {
+      for (const item of analysis.items) {
+        if (item.valid && !item.references.includes(item.name)) replaced.add(item.name);
+      }
+    }
+    for (const signal of signals) {
+      if (replaced.has(String(signal.name || ''))) continue;
+      total = Math.max(total, formulaSourceColumns(signal.scope, signal.wave));
+    }
+    return total;
   }
 
   function sourcesFromDocument(documentValue, updates, options) {
     const settings = options || {};
     const source = typeof documentValue === 'string' ? JSON.parse(documentValue) : (documentValue || {});
-    const signals = flattenDocumentSignals(source.signal, []);
-    let totalColumns = Math.max(1, Math.ceil(Number(settings.minimumTotalColumns) || 1));
-    signals.forEach((signal) => { totalColumns = Math.max(totalColumns, valueLengthFromSignal(signal)); });
-    (Array.isArray(updates) ? updates : []).forEach((update) => {
-      if (isSampleSequence(update.values) && update.values.length) {
-        totalColumns = Math.max(totalColumns, Math.ceil(update.values.length * (Number(update.sampleStep) || 1)));
-      } else if (update.changePoints) {
-        const changePoints = normalizeChangePoints(update.changePoints);
-        totalColumns = Math.max(
-          totalColumns,
-          Math.ceil(changePoints.totalSamples * changePoints.sampleStep)
-        );
-      } else if (hasUsableSamples(update.samples)) {
-        totalColumns = Math.max(totalColumns, Math.ceil(update.samples.length * (Number(update.sampleStep) || 1)));
-      } else {
-        totalColumns = Math.max(totalColumns, String(update.wave || '').length || 1);
-      }
-    });
+    const signals = flattenDocumentSignals(source.signal, [])
+      .map((signal, index) => resolveSignalSource(source, signal, index));
+    const imported = Array.isArray(updates) ? updates : [];
     const sources = Object.create(null);
     const sourceKinds = Object.create(null);
     const sourceVersions = Object.create(null);
@@ -2468,7 +2591,7 @@
         if (restored) cacheEntries[name] = restored;
       }
     });
-    (Array.isArray(updates) ? updates : []).forEach((update) => {
+    imported.forEach((update) => {
       const name = String(update && update.signal || '').trim();
       if (!name) return;
       if (!knownNames.has(name)) {
@@ -2483,6 +2606,8 @@
       sourceKinds[name] = kind;
       descriptors[name] = { kind: 'update', value: update, sourceKind: kind };
     });
+    const analysis = settings.definitions ? analyzeDefinitions(settings.definitions, names) : null;
+    const totalColumns = formulaImportColumns(signals, imported, analysis, settings.minimumTotalColumns);
     const materializeVersions = (requiredNames) => {
       const required = requiredNames == null
         ? null
@@ -2498,11 +2623,9 @@
       return sourceVersions;
     };
     const materialize = (requiredNames) => {
-      const required = requiredNames == null
-        ? null
-        : new Set(Array.from(requiredNames).map((name) => String(name || '')));
-      names.forEach((name) => {
-        if (required && !required.has(name)) return;
+      const requested = requiredNames == null ? names : Array.from(requiredNames, String);
+      requested.forEach((name) => {
+        if (own(sources, name)) return;
         const descriptor = descriptors[name];
         if (!descriptor) return;
         if (descriptor.kind === 'signal') {
@@ -2540,6 +2663,7 @@
       sourceVersions,
       cacheEntries,
       names,
+      analysis,
       totalColumns,
       materializeVersions,
       materialize
@@ -2566,14 +2690,15 @@
     return { wave, data };
   }
 
-  function prepareFormulaBuild(documentValue, importedUpdates, definitions, options) {
+  function prepareFormulaBuild(documentValue, importedUpdates, definitions, options, lazy) {
     const settings = options || {};
     const sourceData = sourcesFromDocument(documentValue, importedUpdates, {
+      definitions: definitions || [],
       deferSources: true,
       deferVersions: true,
       minimumTotalColumns: settings.totalColumns
     });
-    const analysis = analyzeDefinitions(definitions, sourceData.names);
+    const analysis = sourceData.analysis;
     const requiredSourceNames = new Set();
     analysis.items.forEach((item) => {
       if (!item.valid) return;
@@ -2583,7 +2708,7 @@
       });
     });
     sourceData.materializeVersions(requiredSourceNames);
-    sourceData.materialize(requiredSourceNames);
+    if (!lazy) sourceData.materialize(requiredSourceNames);
     return { sourceData, analysis };
   }
 
@@ -2673,13 +2798,13 @@
 
   async function buildFormulaUpdatesAsync(documentValue, importedUpdates, definitions, options) {
     const settings = options || {};
-    const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings);
+    const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings, true);
     const evaluated = await evaluateDefinitionsLayeredAsync(
       definitions,
       prepared.sourceData.names,
       {
         analysis: prepared.analysis,
-        sources: prepared.sourceData.sources,
+        resolveSourceSamples: name => prepared.sourceData.materialize([name])[name],
         sourceVersions: prepared.sourceData.sourceVersions,
         cacheEntries: prepared.sourceData.cacheEntries,
         totalColumns: prepared.sourceData.totalColumns,
@@ -2702,6 +2827,39 @@
       evaluated,
       settings
     );
+  }
+
+  function isReferenceName(name) {
+    if (!name || name === 'self') return false;
+    try { return new Tokenizer('{' + name + '}').readReference().value === name; }
+    catch (_error) { return false; }
+  }
+
+  function renameFormulaReferences(definition, renames) {
+    if (!definition || !renames.size) return definition;
+    function rewrite(text) {
+      if (typeof text !== 'string' || !text.includes('{')) return text;
+      const lexer = new Tokenizer(text);
+      // A draft may end in an incomplete expression. Only touch complete tokens.
+      try { lexer.tokenize(); } catch (_error) {}
+      let result = '', cursor = 0;
+      for (const token of lexer.tokens) {
+        if (token.type !== 'reference' || token.value === 'self' || !renames.has(token.value)) continue;
+        const start = token.start + token.raw.indexOf(token.value, 1);
+        result += text.slice(cursor, start) + renames.get(token.value);
+        cursor = start + token.value.length;
+      }
+      return cursor ? result + text.slice(cursor) : text;
+    }
+    if (typeof definition === 'string') return rewrite(definition);
+    let updated = definition;
+    for (const key of ['cycle0', 'cycle05', 'cycle0_5', '0 cycle', '0.5 cycle', 'at0', 'at05']) {
+      const value = rewrite(definition[key]);
+      if (value === definition[key]) continue;
+      if (updated === definition) updated = { ...definition };
+      updated[key] = value;
+    }
+    return updated;
   }
 
   function highlightExpression(text, compiled, knownNames, selfName) {
@@ -2753,6 +2911,9 @@
     evaluateDefinitions,
     evaluateDerivedDefinitions,
     evaluateDefinitionsLayeredAsync,
+    resolveSignalSource,
+    hasUsableSamples,
+    formulaImportColumns,
     sourcesFromDocument,
     buildFormulaUpdates,
     buildFormulaUpdatesAsync,
@@ -2766,6 +2927,8 @@
     derivedCacheMetadata,
     restoreDerivedCacheEntry,
     clearDerivedCache,
+    isReferenceName,
+    renameFormulaReferences,
     highlightExpression,
     pythonPreview,
     serializableValue,

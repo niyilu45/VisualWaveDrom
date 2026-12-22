@@ -92,12 +92,14 @@ body.scope-wave-view > #vim-help-modal {
   width: 100vw;
   height: 100vh;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(240px, 1fr) auto 30px;
   background: #ffffff;
 }
 
 .scope-toolbar {
   min-height: 52px;
+  max-height: max(52px, min(40vh, 100vh - 320px));
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -105,7 +107,7 @@ body.scope-wave-view > #vim-help-modal {
   padding: 6px 10px;
   border-bottom: 1px solid #c9cdd2;
   background: #f7f8f9;
-  overflow: hidden;
+  overflow: auto;
 }
 
 .scope-title-block {
@@ -136,6 +138,8 @@ body.scope-wave-view > #vim-help-modal {
 .scope-toolbar-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 5px;
   min-height: 34px;
   padding-right: 8px;
@@ -238,7 +242,7 @@ body.scope-wave-view > #vim-help-modal {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  width: 132px;
+  width: max(132px, calc(var(--scope-column-width, 1ch) + 7.5em));
   height: 28px;
   font-variant-numeric: tabular-nums;
 }
@@ -287,6 +291,7 @@ body.scope-wave-view > #vim-help-modal {
 
 .scope-toolbar input[type="number"] {
   width: 72px;
+  min-width: calc(var(--scope-column-width, 1ch) + 38px);
 }
 
 .scope-toolbar select {
@@ -394,6 +399,8 @@ body.scope-wave-view > #vim-help-modal {
   min-width: 0;
   min-height: 0;
   display: grid;
+  /* The previous canvas width must not set the minimum width after a resize. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 38px minmax(0, 1fr) 76px;
 }
 
@@ -695,7 +702,16 @@ body.scope-row-dragging * {
   font-style: normal;
 }
 
+.scope-signal-name em span,
 .scope-signal-name em b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scope-signal-name em b {
+  flex: 0 0 auto;
+  max-width: calc(100% - 5px);
   color: #2c5d94;
   font-family: Consolas, "Courier New", monospace;
   font-weight: 700;
@@ -704,7 +720,16 @@ body.scope-row-dragging * {
 .scope-signal-row-multi-wave .scope-signal-name {
   min-height: 0;
   align-self: stretch;
+  padding-bottom: 2px;
   overflow: hidden;
+}
+
+.scope-signal-row-multi-wave .scope-row-resize-handle {
+  height: 5px;
+}
+
+.scope-signal-row-multi-wave .scope-row-resize-handle::after {
+  bottom: 1px;
 }
 
 .scope-multi-wave-legend {
@@ -950,6 +975,11 @@ body.scope-multi-wave-legend-dragging * {
   z-index: 1;
   cursor: crosshair;
   outline: none;
+  touch-action: pan-y pinch-zoom;
+}
+
+.scope-plot.point-label-mode,
+.scope-plot.connection-mode {
   touch-action: none;
 }
 
@@ -1647,6 +1677,8 @@ body.scope-multi-wave-legend-dragging * {
 
 .scope-statusbar {
   display: flex;
+  overflow: auto;
+  white-space: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1694,6 +1726,7 @@ body.scope-multi-wave-legend-dragging * {
   }
 
   .scope-save-controls {
+    justify-content: flex-start;
     padding-right: 0;
     border-right: 0;
   }

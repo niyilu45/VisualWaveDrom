@@ -1,6 +1,6 @@
 'use strict';
 
-importScripts('visualwavedrom-bigdata.js?v=sparse-import-v1');
+importScripts('visualwavedrom-bigdata.js?v=label-tokens-v1');
 
 function analyzeDocument(text) {
   const source = JSON.parse(text);

@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 
 
 # Custom functions only need to parse a file into:
@@ -292,10 +293,10 @@ def _table_delimiter(header_line, options):
 
 def _filter_number(value):
     try:
-        number = float(str(value).strip())
-    except (TypeError, ValueError):
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
         return None
-    return number if math.isfinite(number) else None
+    return number if number.is_finite() else None
 
 
 def _filter_operand(value):
@@ -614,24 +615,36 @@ _PAIR_PATTERN = re.compile(
 )
 
 
+def _numeric_sample(value):
+    """Use JSON numbers where they round-trip, text for exact bus samples."""
+    text = str(value).strip()
+    number = float(text)
+    if not math.isfinite(number):
+        raise OverflowError("non-finite number")
+    if abs(number) >= 2 ** 53:
+        return text.lstrip("+")
+    # Check long decimals and the subnormal range, including underflow to 0.
+    if len(text) > 15 or (abs(number) < 1e-307 and "e" in text.lower()):
+        if Decimal(text) != Decimal(repr(number)):
+            return text.lstrip("+")
+    return int(number) if number.is_integer() else number
+
+
 def _normalized_number_text(value):
     try:
-        number = float(str(value).strip())
-    except (TypeError, ValueError):
-        raise FileProcError("complex component is not numeric: %s" % value)
-    if number != number or number in (float("inf"), float("-inf")):
+        return str(_numeric_sample(value))
+    except OverflowError:
         raise FileProcError("complex component must be finite: %s" % value)
-    if number.is_integer():
-        return str(int(number))
-    return "%.15g" % number
+    except (TypeError, ValueError, InvalidOperation):
+        raise FileProcError("complex component is not numeric: %s" % value)
 
 
-def _complex_components(value):
+def _complex_components(value, npy_data=False):
     if isinstance(value, dict):
-        return (
-            _normalized_number_text(value.get("real", "")),
-            _normalized_number_text(value.get("imag", ""))
-        )
+        def component(key):
+            raw = value.get(key, "")
+            return "x" if npy_data and raw == "x" else _normalized_number_text(raw)
+        return (component("real"), component("imag"))
     raw = str(value).strip()
     pair_match = _PAIR_PATTERN.match(raw)
     if pair_match:
@@ -647,13 +660,15 @@ def _complex_components(value):
     ):
         return None
     try:
-        number = complex(normalized)
+        complex(normalized)
     except (TypeError, ValueError):
         raise FileProcError("invalid complex value: %s" % raw)
-    return (
-        _normalized_number_text(number.real),
-        _normalized_number_text(number.imag)
-    )
+    # Split the source, not the rounded components of Python's complex().
+    split = re.search(r"(?<=[0-9.])[+-]", normalized)
+    real, imag = (normalized[:split.start()], normalized[split.start():-1]) if split else ("0", normalized[:-1])
+    if imag in ("", "+", "-"):
+        imag += "1"
+    return (_normalized_number_text(real), _normalized_number_text(imag))
 
 
 def _complete_scalar_signal(parsed_signal, points, options):
@@ -703,13 +718,8 @@ def _complete_scalar_signal(parsed_signal, points, options):
         try:
             if opts.get("npyData") and re.match(r"^[+-]?\d+$", str(point["value"])) and abs(int(point["value"])) > 9007199254740991:
                 raise ValueError("retain large NPY integers as exact data labels")
-            number = float(point["value"])
-            if number != number or number in (float("inf"), float("-inf")):
-                raise ValueError("non-finite number")
-            if number.is_integer():
-                number = int(number)
-            numeric_values.append(number)
-        except (TypeError, ValueError):
+            numeric_values.append(_numeric_sample(point["value"]))
+        except (TypeError, ValueError, OverflowError, InvalidOperation):
             all_numeric = False
             numeric_values = []
             break
@@ -874,7 +884,7 @@ def complete_previous_value(parsed_signal, options=None, force_complex=False):
     detected_components = []
     complex_detected = force_complex
     for point in points:
-        components = _complex_components(point["value"])
+        components = _complex_components(point["value"], opts.get("npyData"))
         detected_components.append(components)
         if components is not None:
             complex_detected = True
@@ -1144,7 +1154,8 @@ def main(argv=None):
         return _run_parser_session()
     if args.mode == "regex-search":
         try:
-            payload = json.load(sys.stdin)
+            # Service pipes carry UTF-8 JSON regardless of the Windows code page.
+            payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         except (TypeError, ValueError) as error:
             raise FileProcError("regex search input is invalid JSON: %s" % error)
         result = _search_python_regex(payload)
@@ -1154,8 +1165,8 @@ def main(argv=None):
         except (TypeError, ValueError) as error:
             raise FileProcError("options-json is invalid: %s" % error)
         result = _run_file_parser(args.parser or args.legacy_parser, args.file, options)
-    sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    sys.stdout.write("\n")
+    response = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    sys.stdout.buffer.write((response + "\n").encode("utf-8"))
     return 0
 
 
@@ -1163,8 +1174,8 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except FileProcError as error:
-        sys.stderr.write("fileProc: %s\n" % error)
+        sys.stderr.buffer.write(("fileProc: %s\n" % error).encode("utf-8", "replace"))
         sys.exit(2)
     except Exception as error:
-        sys.stderr.write("fileProc: unexpected error: %s\n" % error)
+        sys.stderr.buffer.write(("fileProc: unexpected error: %s\n" % error).encode("utf-8", "replace"))
         sys.exit(3)

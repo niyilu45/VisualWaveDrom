@@ -28,6 +28,8 @@ n.save(os.path.join(p,'real.npy'),n.array([0,1,2,2,9],dtype='>i4'))
 n.save(os.path.join(p,'array.npy'),n.asfortranarray([[1.,2.],[3.,4.]]))
 n.save(os.path.join(p,'complex.npy'),n.array([1+2j,3-4j]))
 n.save(os.path.join(p,'indexed.npy'),n.array([[100000,2],[100002,4]]))
+n.save(os.path.join(p,'grouped.npy'),n.array([[1,2],[1,3],[3,4],[3,5]],dtype='>i4'))
+n.save(os.path.join(p,'partial.npy'),n.array([complex(n.nan,3),complex(7,n.inf)]))
 n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 `
 	command := exec.Command(python.Command, append(python.PrefixArgs, "-c", script, folder)...)
@@ -40,6 +42,7 @@ n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 		signals  int
 	}{
 		{"real", false, 1}, {"array", false, 2}, {"complex", false, 2}, {"indexed", true, 1},
+		{"grouped", true, 2}, {"partial", false, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			preset, err := normalizeCollectionPreset(map[string]any{"paths": []any{map[string]any{"usrGen": map[string]any{
@@ -75,6 +78,9 @@ n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 			}
 			if test.name == "indexed" && parsed.updates[0]["changePoints"] == nil {
 				t.Fatal("large leading unknown span was materialized")
+			}
+			if test.name == "partial" && (parsed.updates[0]["wave"] != "x=" || parsed.updates[1]["wave"] != "=x") {
+				t.Fatalf("valid complex components lost: %#v", parsed.updates)
 			}
 		})
 	}

@@ -62,9 +62,7 @@ def open_array(file_path):
 
 def scalar_value(value):
     if value.dtype.kind == "c":
-        if not math.isfinite(float(value.real)) or not math.isfinite(float(value.imag)):
-            return "x"
-        return {"real": str(value.real), "imag": str(value.imag)}
+        return {"real": scalar_value(value.real), "imag": scalar_value(value.imag)}
     if value.dtype.kind == "f" and not math.isfinite(float(value)):
         return "x"
     if value.dtype.kind == "b":
@@ -82,11 +80,18 @@ def array_info(array, has_index):
         width *= size
     if has_index and (array.ndim < 2 or width < 2):
         raise ValueError("NPY first-column sequence requires at least two columns")
-    if width > 10000:
-        raise ValueError("NPY has %d elements per time point; maximum is 10000 (check the time axis)" % width)
+    # One preview can be shared by indexed and unindexed rules for this file.
+    first_rows = 1
+    if width > 1 and array.shape[0] > 1:
+        indices = array[(slice(0, 10001),) + (0,) * (array.ndim - 1)]
+        while first_rows < len(indices) and indices[first_rows] == indices[0]:
+            first_rows += 1
+    length = (width - 1) * first_rows if has_index else width
+    if width > 10000 or length > 10000:
+        raise ValueError("NPY has %d elements per time point; maximum is 10000 (check the time axis)" % max(width, length))
     return {"dtype": str(array.dtype), "shape": list(array.shape),
             "rowCount": int(array.shape[0]) if array.ndim else 1,
-            "arrayLength": width - int(has_index),
+            "arrayLength": length, "firstIndexRows": first_rows,
             "complexDetected": array.dtype.kind == "c"}
 
 

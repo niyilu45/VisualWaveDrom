@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -184,6 +186,7 @@ type collectionSearchEntry struct {
 	Columns          []collectionColumnConfig `json:"columns,omitempty"`
 	SchemaHash       string                   `json:"schemaHash,omitempty"`
 	OutputNames      []string                 `json:"outputNames,omitempty"`
+	SingleLayouts    *collectionSingleLayouts `json:"singleLayouts,omitempty"`
 	ComplexDetected  bool                     `json:"complexDetected,omitempty"`
 	ComplexSources   []string                 `json:"complexSources,omitempty"`
 	PreviewColumns   []string                 `json:"previewColumns,omitempty"`
@@ -235,7 +238,7 @@ func collectionTableComplexSources(
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
-		values := collectionSplitColumns(line, delimiter)
+		values := collectionSplitColumns(lines[index], delimiter)
 		matches := true
 		for _, filter := range filters {
 			value := ""
@@ -1602,22 +1605,72 @@ type collectionHeaderCandidate struct {
 	Score     int
 }
 
-func readCollectionPreviewLines(sourcePath string) ([]string, error) {
+type collectionTextPreview struct {
+	lines          []string
+	firstIndexRows int
+	headerStart    int
+	headerLines    []string
+}
+
+const collectionPreviewLines = 256
+
+func readCollectionPreviewLines(sourcePath string, headerRow int) (collectionTextPreview, error) {
+	var preview collectionTextPreview
+	if headerRow > 1000000 {
+		return preview, errors.New("标题行不能超过 1000000")
+	}
+	if headerRow >= collectionPreviewLines {
+		preview.headerStart = headerRow
+	}
 	file, err := os.Open(sourcePath)
 	if err != nil {
-		return nil, err
+		return preview, err
 	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
+	scanner.Split(splitImportLines)
 	scanner.Buffer(make([]byte, 64*1024), 512*1024)
-	lines := make([]string, 0, 32)
-	for scanner.Scan() && len(lines) < 256 {
-		lines = append(lines, strings.TrimSuffix(scanner.Text(), "\r"))
+	// The first indexed group can exceed the table preview. Count it in the
+	// same scan, retaining only the bounded preview, even for shared files.
+	firstIndex, counting := -1, true
+	limit := collectionPreviewLines
+	if preview.headerStart > 0 {
+		// Retain the head for automatic detection and a bounded window at the requested row.
+		limit = preview.headerStart + collectionPreviewLines - 1
 	}
-	if err = scanner.Err(); err != nil {
-		return nil, err
+	for n := 1; (n <= limit || counting) && scanner.Scan(); n++ {
+		if !counting && n > collectionPreviewLines && n < preview.headerStart {
+			continue
+		}
+		line := strings.TrimPrefix(scanner.Text(), "\uFEFF")
+		if n <= collectionPreviewLines {
+			preview.lines = append(preview.lines, line)
+		}
+		if preview.headerStart > 0 && n >= preview.headerStart && n <= limit {
+			preview.headerLines = append(preview.headerLines, line)
+		}
+		if !counting {
+			continue
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		end := strings.IndexAny(line, " \t,;")
+		if end < 1 {
+			counting = false
+			continue
+		}
+		index, err := strconv.Atoi(line[:end])
+		if err != nil || index < 0 || (firstIndex >= 0 && index != firstIndex) {
+			counting = false
+			continue
+		}
+		firstIndex = index
+		preview.firstIndexRows++
+		counting = preview.firstIndexRows <= 10000
 	}
-	return lines, nil
+	return preview, scanner.Err()
 }
 
 func collectionSinglePreviewCacheKey(match collectionFileMatch) string {
@@ -1955,20 +2008,29 @@ func collectionSplitColumns(line, delimiter string) []string {
 	return splitSampleColumns(line, delimiter)
 }
 
-func collectionHeaderCellsValid(headers []string) bool {
+func collectionHeaderNameError(headers []string, row int) error {
+	seen := make(map[string]bool, len(headers))
+	for column, name := range headers {
+		if name == "" {
+			return fmt.Errorf("第 %d 行第 %d 列缺少信号名，请修改标题行", row, column+1)
+		}
+		if seen[name] {
+			return fmt.Errorf("第 %d 行信号名重复：%s，请修改标题行", row, name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// Identify the header before rejecting malformed names. Otherwise the first
+// textual sample can silently become the header and overwrite unrelated signals.
+func collectionLooksLikeHeader(headers []string) bool {
 	if len(headers) < 2 {
 		return false
 	}
-	seen := make(map[string]bool, len(headers))
 	textual := 0
-	numberPattern := regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$`)
-	for _, rawHeader := range headers {
-		header := strings.TrimSpace(rawHeader)
-		if header == "" || seen[header] {
-			return false
-		}
-		seen[header] = true
-		if !numberPattern.MatchString(header) && !looksComplexLiteral(header) {
+	for _, header := range headers {
+		if header != "" && !importNumber.MatchString(header) && (len(header) == 1 || !looksComplexLiteral(header)) {
 			textual++
 		}
 	}
@@ -1984,8 +2046,9 @@ func collectionHeaderAt(
 	if headerRow < 1 || headerRow > len(lines) {
 		return collectionHeaderCandidate{}, false
 	}
-	line := strings.TrimSpace(lines[headerRow-1])
-	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+	line := lines[headerRow-1]
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
 		return collectionHeaderCandidate{}, false
 	}
 	if delimiter == "" || delimiter == "auto" {
@@ -1995,7 +2058,7 @@ func collectionHeaderAt(
 		return collectionHeaderCandidate{}, false
 	}
 	headers := collectionSplitColumns(line, delimiter)
-	if !collectionHeaderCellsValid(headers) {
+	if !collectionLooksLikeHeader(headers) {
 		return collectionHeaderCandidate{}, false
 	}
 	matchingRows := 0
@@ -2005,7 +2068,7 @@ func collectionHeaderAt(
 			strings.HasPrefix(candidate, "//") {
 			continue
 		}
-		if len(collectionSplitColumns(candidate, delimiter)) == len(headers) {
+		if len(collectionSplitColumns(lines[index], delimiter)) == len(headers) {
 			matchingRows++
 		}
 	}
@@ -2070,6 +2133,7 @@ func collectionSchemaHash(mode, delimiter string, headers []string) string {
 func mergeCollectionColumns(
 	headers []string,
 	existing []collectionColumnConfig,
+	enableNew bool,
 ) []collectionColumnConfig {
 	bySource := make(map[string]collectionColumnConfig, len(existing))
 	for _, column := range existing {
@@ -2079,7 +2143,7 @@ func mergeCollectionColumns(
 	for _, source := range headers {
 		column, found := bySource[source]
 		if !found {
-			column = collectionColumnConfig{Source: source, Enabled: true, Name: source}
+			column = collectionColumnConfig{Source: source, Enabled: enableNew, Name: source}
 		}
 		column.Source = source
 		if strings.TrimSpace(column.Name) == "" {
@@ -2120,8 +2184,21 @@ type collectionPreviewFilter struct {
 }
 
 func collectionFilterNumber(value string) (float64, bool) {
-	number, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	text := strings.TrimSpace(value)
+	number, err := strconv.ParseFloat(text, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		return number, collectionFilterDecimal(text) != nil
+	}
 	return number, err == nil && !math.IsNaN(number) && !math.IsInf(number, 0)
+}
+
+func collectionFilterDecimal(text string) *big.Rat {
+	// Rat otherwise treats a leading zero on an integer as octal.
+	if !strings.ContainsAny(text, ".eE") {
+		text += ".0"
+	}
+	value, _ := new(big.Rat).SetString(strings.ReplaceAll(text, "_", ""))
+	return value
 }
 
 func collectionFilterOperand(value string) (string, error) {
@@ -2200,28 +2277,39 @@ func collectionPreviewFilterClauseMatches(
 ) bool {
 	valueText := strings.TrimSpace(value)
 	valueNumber, valueNumeric := collectionFilterNumber(valueText)
+	numeric := valueNumeric && clause.operandNumeric
+	order := cmp.Compare(valueNumber, clause.operandNumber)
+	// Distinct decimal values can round to the same float64. Resolve only
+	// ties in exact arithmetic to match the Python import filter.
+	if numeric && order == 0 && valueText != clause.operand &&
+		(len(valueText) > 15 || len(clause.operand) > 15 || math.Abs(valueNumber) < 1e-307) {
+		left, right := collectionFilterDecimal(valueText), collectionFilterDecimal(clause.operand)
+		if left != nil && right != nil {
+			order = left.Cmp(right)
+		}
+	}
 	if clause.operator == "=" || clause.operator == "==" || clause.operator == "!=" {
 		matched := valueText == clause.operand
-		if valueNumeric && clause.operandNumeric {
-			matched = valueNumber == clause.operandNumber
+		if numeric {
+			matched = order == 0
 		}
 		if clause.operator == "!=" {
 			return !matched
 		}
 		return matched
 	}
-	if !valueNumeric {
+	if !numeric {
 		return false
 	}
 	switch clause.operator {
 	case ">":
-		return valueNumber > clause.operandNumber
+		return order > 0
 	case ">=":
-		return valueNumber >= clause.operandNumber
+		return order >= 0
 	case "<":
-		return valueNumber < clause.operandNumber
+		return order < 0
 	default:
-		return valueNumber <= clause.operandNumber
+		return order <= 0
 	}
 }
 
@@ -2286,7 +2374,7 @@ func collectionTablePreview(
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
-		values := collectionSplitColumns(line, delimiter)
+		values := collectionSplitColumns(lines[index], delimiter)
 		matches := true
 		for _, filter := range filters {
 			value := ""
@@ -2323,14 +2411,55 @@ func prepareCollectionEntry(
 		}
 		return prepareNPYCollectionEntry(rule, match, manager)
 	}
-	lines, err := readCollectionPreviewLines(match.Path)
+	headerRow := rule.HeaderRow
+	if forcedHeaderRow > 0 {
+		headerRow = forcedHeaderRow
+	}
+	lines, err := readCollectionPreviewLines(match.Path, headerRow)
 	if err != nil {
 		return rule, collectionSearchEntry{}, err
 	}
 	return prepareCollectionTextEntry(rule, match, forcedHeaderRow, lines)
 }
 
-func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileMatch, forcedHeaderRow int, lines []string) (collectionPresetPath, collectionSearchEntry, error) {
+type collectionSingleLayout struct {
+	Width   int  `json:"width"`
+	Complex bool `json:"complex"`
+}
+
+type collectionSingleLayouts struct {
+	Automatic collectionSingleLayout `json:"automatic"`
+	Indexed   collectionSingleLayout `json:"indexed"`
+}
+
+func (entry *collectionSearchEntry) setSingleOutputs(layouts collectionSingleLayouts) error {
+	entry.SingleLayouts = &layouts
+	layout := layouts.Automatic
+	if entry.HasSeq {
+		layout = layouts.Indexed
+	}
+	if layout.Width < 1 || layout.Width > 10000 {
+		return fmt.Errorf("invalid array length %d; expected 1 to 10000 elements per time point", layout.Width)
+	}
+	entry.ComplexDetected = layout.Complex
+	names := []string{entry.Name}
+	if layout.Complex {
+		names = []string{entry.Name + "_I", entry.Name + "_Q"}
+	}
+	entry.OutputNames = make([]string, 0, layout.Width*len(names))
+	for index := 0; index < layout.Width; index++ {
+		for _, name := range names {
+			if layout.Width > 1 {
+				name += "_" + strconv.Itoa(index)
+			}
+			entry.OutputNames = append(entry.OutputNames, name)
+		}
+	}
+	return nil
+}
+
+func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileMatch, forcedHeaderRow int, preview collectionTextPreview) (collectionPresetPath, collectionSearchEntry, error) {
+	lines := preview.lines
 	prepared := rule
 	entry := collectionSearchEntry{
 		Index: -1, Name: rule.Name, HasSeq: rule.HasSeq,
@@ -2343,9 +2472,20 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 	}
 	header, tableDetected := detectCollectionHeader(
 		lines, match.FileName, preferredRow, rule.Delimiter)
+	previewRow := header.HeaderRow
+	if preferredRow > 0 && preferredRow == preview.headerStart {
+		if late, ok := collectionHeaderAt(preview.headerLines, match.FileName, 1, rule.Delimiter); ok {
+			lines, header, tableDetected = preview.headerLines, late, true
+			previewRow, header.HeaderRow = 1, preferredRow
+		}
+	}
 	mode := rule.UsrGen.ImportMode
-	if forcedHeaderRow > 0 {
+	if forcedHeaderRow > 0 || (rule.UsrGen.HeaderRow > 0 && mode != "single") {
 		mode = "table"
+		entry.ImportMode, entry.HeaderRow = mode, preferredRow
+		if !tableDetected || header.HeaderRow != preferredRow {
+			return rule, entry, fmt.Errorf("第 %d 行不是有效标题行或下方无匹配数据，请修改标题行", preferredRow)
+		}
 	} else if mode == "" {
 		if tableDetected {
 			mode = "table"
@@ -2354,10 +2494,15 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 		}
 	}
 	if mode == "table" {
+		entry.ImportMode, entry.HeaderRow = mode, header.HeaderRow
 		if !tableDetected {
 			return rule, entry, errors.New("无法识别表格标题行，请修改标题行")
 		}
-		columns := mergeCollectionColumns(header.Headers, rule.Columns)
+		if err := collectionHeaderNameError(header.Headers, header.HeaderRow); err != nil {
+			return rule, entry, err
+		}
+		// A hand-written columns list selects a subset; autoGen is a remembered schema.
+		columns := mergeCollectionColumns(header.Headers, rule.Columns, len(rule.UsrGen.Columns) == 0)
 		indexColumn := strings.TrimSpace(rule.IndexColumn)
 		if indexColumn != "" {
 			found := false
@@ -2385,6 +2530,7 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 		autoGen.SchemaHash = collectionSchemaHash("table", header.Delimiter, header.Headers)
 		autoGen.HasSeq = nil
 		prepared = effectiveCollectionPresetPath(rule.UsrGen, autoGen)
+		prepared.Columns = columns
 		entry.Name = rule.Name
 		if entry.Name == "" {
 			entry.Name = collectionDefaultSignalName(match.FileName)
@@ -2397,7 +2543,7 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 		entry.Columns = columns
 		entry.SchemaHash = autoGen.SchemaHash
 		previewColumns, previewRows, previewTruncated, previewErr := collectionTablePreview(
-			lines, header.HeaderRow, header.Delimiter, header.Headers, columns)
+			lines, previewRow, header.Delimiter, header.Headers, columns)
 		if previewErr != nil {
 			return rule, entry, previewErr
 		}
@@ -2405,7 +2551,7 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 		entry.PreviewRows = previewRows
 		entry.PreviewTruncated = previewTruncated
 		complexSources, complexErr := collectionTableComplexSources(
-			lines, header.HeaderRow, header.Delimiter, header.Headers, columns, indexColumn)
+			lines, previewRow, header.Delimiter, header.Headers, columns, indexColumn)
 		if complexErr != nil {
 			return rule, entry, complexErr
 		}
@@ -2469,11 +2615,15 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 		entry.Delimiter = autoGen.Delimiter
 		entry.Parser = autoGen.Parser
 		entry.SchemaHash = autoGen.SchemaHash
-		entry.ComplexDetected = boolValue(analysis["complexDetected"], false)
-		if entry.ComplexDetected {
-			entry.OutputNames = []string{entry.Name + "_I", entry.Name + "_Q"}
-		} else {
-			entry.OutputNames = []string{entry.Name}
+		automatic, indexed := analysis, analyzeImportSample(match.FileName, lines, !hasSeq)
+		if hasSeq {
+			automatic, indexed = indexed, automatic
+		}
+		if err := entry.setSingleOutputs(collectionSingleLayouts{
+			Automatic: collectionSingleLayout{1, boolValue(automatic["complexDetected"], false)},
+			Indexed:   collectionSingleLayout{max(1, preview.firstIndexRows), boolValue(indexed["complexDetected"], false)},
+		}); err != nil {
+			return rule, entry, err
 		}
 	}
 	before, _ := json.Marshal(rule.AutoGen)
@@ -2668,6 +2818,10 @@ func searchCollectionFiles(
 			entry.Message = prepareErr.Error()
 			entry.ImportMode = runtimeRule.ImportMode
 			entry.HeaderRow = runtimeRule.HeaderRow
+			if preparedEntry.ImportMode == "table" {
+				entry.ImportMode = "table"
+				entry.HeaderRow = preparedEntry.HeaderRow
+			}
 			entry.IndexColumn = runtimeRule.IndexColumn
 			entry.Delimiter = runtimeRule.Delimiter
 			entry.Parser = runtimeRule.Parser
@@ -2688,6 +2842,7 @@ func searchCollectionFiles(
 		entry.Columns = preparedEntry.Columns
 		entry.SchemaHash = preparedEntry.SchemaHash
 		entry.OutputNames = preparedEntry.OutputNames
+		entry.SingleLayouts = preparedEntry.SingleLayouts
 		suffixCollectionTableNames(entry)
 		entry.ComplexDetected = preparedEntry.ComplexDetected
 		entry.ComplexSources = preparedEntry.ComplexSources
@@ -3384,8 +3539,12 @@ func (s *service) previewCollectionEntry(
 	if err != nil {
 		return nil, err
 	}
+	userConfig := preset.Paths[sourceIndex].UsrGen
+	if userConfig.HeaderRow > 0 {
+		userConfig.HeaderRow = preparedRule.AutoGen.HeaderRow
+	}
 	preset.Paths[sourceIndex] = effectiveCollectionPresetPath(
-		preset.Paths[sourceIndex].UsrGen,
+		userConfig,
 		preparedRule.AutoGen,
 	)
 	entry := *cachedEntry
@@ -3399,6 +3558,9 @@ func (s *service) previewCollectionEntry(
 	entry.Columns = preparedEntry.Columns
 	entry.SchemaHash = preparedEntry.SchemaHash
 	entry.OutputNames = preparedEntry.OutputNames
+	entry.SingleLayouts = preparedEntry.SingleLayouts
+	entry.ComplexDetected = preparedEntry.ComplexDetected
+	entry.ComplexSources = preparedEntry.ComplexSources
 	suffixCollectionTableNames(&entry)
 	entry.PreviewColumns = preparedEntry.PreviewColumns
 	entry.PreviewRows = preparedEntry.PreviewRows

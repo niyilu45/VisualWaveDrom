@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -90,6 +91,52 @@ func TestSharedTextFileDifferentSequenceModes(t *testing.T) {
 	second := sharedImportRun(t, manager, folder, paths)["updates"].([]map[string]any)
 	if second[0]["samples"].([]any)[0] != float64(100) {
 		t.Fatal("a later import reused stale file contents")
+	}
+}
+
+func TestCollectionFirstArrayLongerThanPreview(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, "array.txt")
+	input := "\uFEFF# samples\n" + strings.Repeat("2 10\n", 300) + strings.Repeat("3 20\n", 300)
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scope := newCollectionReadScope()
+	match := collectionFileMatch{Path: path, FileName: "array.txt"}
+	for _, indexed := range []bool{true, false} {
+		rule := effectiveCollectionPresetPath(collectionRuleConfig{Name: "arr", HasSeq: &indexed}, collectionRuleConfig{})
+		_, entry, err := scope.prepare(rule, match, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if indexed && (len(entry.OutputNames) != 300 || entry.OutputNames[299] != "arr_299") {
+			t.Fatal(entry.OutputNames)
+		}
+		if !indexed && !reflect.DeepEqual(entry.OutputNames, []string{"arr_I", "arr_Q"}) {
+			t.Fatal(entry.OutputNames)
+		}
+	}
+}
+
+func TestCollectionRegexSearchUTF8(t *testing.T) {
+	t.Setenv("PYTHONIOENCODING", "gbk")
+	manager := sharedImportTestManager(t)
+	folder := filepath.Join(t.TempDir(), "数据 目录")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := "信号.txt"
+	if err := os.WriteFile(filepath.Join(folder, name), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := manager.runCollectionRegexSearch(collectionRegexSearchRequest{
+		RootPath: folder, ScanRoots: []string{folder},
+		Rules:           []collectionRegexSearchRule{{SearchPath: folder, Pattern: `^信号\.txt$`}},
+		MaxVisitedFiles: 10, MaxMatchesPerRule: 10,
+	})
+	if err != nil || len(result.Matches) != 1 || len(result.Matches[0].Paths) != 1 ||
+		filepath.Base(result.Matches[0].Paths[0]) != name {
+		t.Fatalf("Unicode regex search: %#v, %v", result, err)
 	}
 }
 

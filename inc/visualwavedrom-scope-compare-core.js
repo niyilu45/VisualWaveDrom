@@ -1,23 +1,47 @@
 (function (global) {
   'use strict';
 
-  function namesFor(rows) {
-    const reserved = new Set(rows.map((row) => String(row.name || '')));
-    const used = new Set();
+  function namesFor(rows, reserved = new Set(rows.map(row => String(row.name || '')))) {
+    const nextSuffix = new Map();
     return rows.map((row) => {
       const base = String(row.name || '');
-      let name = base;
-      let suffix = 1;
-      while (used.has(name)) {
-        name = base + '_' + suffix++;
-        if (reserved.has(name)) continue;
-        break;
-      }
-      // Keep explicitly named signals (e.g. sig_1) distinct from generated names.
-      while (used.has(name) || (name !== base && reserved.has(name))) name = base + '_' + suffix++;
-      used.add(name);
-      return name;
+      let suffix = nextSuffix.get(base) || 0;
+      while (suffix && reserved.has(base + '_' + suffix)) suffix++;
+      nextSuffix.set(base, suffix + 1);
+      return suffix ? base + '_' + suffix : base;
     });
+  }
+
+  // Compare decimal text without rounding through Number or expanding a huge exponent.
+  function decimalParts(negative, digits, exponent) {
+    let start = 0, end = digits.length;
+    while (start < end && digits[start] === '0') start++;
+    if (start === end) return { sign: 0, digits: '0', position: 0n };
+    while (digits[end - 1] === '0') end--;
+    return { sign: negative ? -1 : 1, digits: digits.slice(start, end),
+      position: exponent + BigInt(digits.length - start) };
+  }
+
+  function numericParts(text) {
+    // Match the bus formatter's integer separators, not arbitrary text labels.
+    const token = text.includes('_') && /^[+-]?\d/.test(text) ? text.replace(/_/g, '') : text;
+    if (/^[+-]?(?:\d+|0x[\da-f]+|0b[01]+|0o[0-7]+)$/i.test(token)) {
+      const magnitude = BigInt(token.replace(/^[+-]/, ''));
+      return decimalParts(token[0] === '-', magnitude.toString(), 0n);
+    }
+    const decimal = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+    if (decimal && (decimal[2] || decimal[3])) {
+      const fraction = decimal[3] || '';
+      return decimalParts(decimal[1] === '-', decimal[2] + fraction,
+        BigInt(decimal[4] || '0') - BigInt(fraction.length));
+    }
+    return null;
+  }
+
+  function compareNumbers(a, b) {
+    if (a.sign !== b.sign) return a.sign - b.sign;
+    if (a.position !== b.position) return a.sign * (a.position < b.position ? -1 : 1);
+    return a.digits === b.digits ? 0 : a.sign * (a.digits < b.digits ? -1 : 1);
   }
 
   function valueKey(value) {
@@ -30,11 +54,11 @@
     }
     const text = String(value).trim();
     if (/^x$/i.test(text)) return 'x';
-    if (/^[+-]?\d+$/.test(text)) {
-      try { return 'n:' + BigInt(text).toString(); } catch (_error) { /* numeric fallback */ }
-    }
-    if (text && Number.isFinite(Number(text))) return 'n:' + Number(text);
-    return 's:' + text;
+    const number = numericParts(text);
+    if (!number) return 's:' + text;
+    if (!number.sign) return 'n:0';
+    const exponent = number.position - BigInt(number.digits.length);
+    return 'n:' + (number.sign < 0 ? '-' : '') + number.digits + (exponent ? 'e' + exponent : '');
   }
 
   function equalValues(a, b) {
@@ -45,13 +69,32 @@
     return valueKey(a) === valueKey(b);
   }
 
+  // Signal tables are replaced on edits. Index aliases once per table, without
+  // rounding a decimal to a different key (e.g. 1e-400 to 0).
+  const numericTableKeys = new WeakMap();
+  function valueTableKey(table, text) {
+    if (Object.prototype.hasOwnProperty.call(table, text)) return text;
+    let keys = numericTableKeys.get(table);
+    if (!keys) {
+      keys = new Map();
+      for (const key of Object.keys(table)) {
+        const normalized = valueKey(key);
+        if (normalized.startsWith('n:') && !keys.has(normalized)) keys.set(normalized, key);
+      }
+      numericTableKeys.set(table, keys);
+    }
+    if (keys.size) return keys.get(valueKey(text));
+  }
+
   async function compare(left, right, api) {
     const rows = (session) => session.rows.map((row, index) => ({ row, index }))
       .filter(({ row }) => !(row.arrayGroup?.index < 0));
     const leftRows = rows(left);
     const rightRows = rows(right);
-    const leftNames = namesFor(leftRows.map(({ row }) => row));
-    const rightNames = namesFor(rightRows.map(({ row }) => row));
+    // A suffix generated on one side must never match an explicit name on the other.
+    const reserved = new Set(leftRows.concat(rightRows).map(({ row }) => String(row.name || '')));
+    const leftNames = namesFor(leftRows.map(({ row }) => row), reserved);
+    const rightNames = namesFor(rightRows.map(({ row }) => row), reserved);
     const rightMap = new Map(rightNames.map((name, index) => [name, rightRows[index].index]));
     const pairs = leftNames.map((name, index) => ({ name, left: leftRows[index].index, right: rightMap.get(name) ?? -1 }));
     const leftSet = new Set(leftNames);
@@ -87,15 +130,22 @@
       pair.diagnostics = diagnostics;
       const fullReason = diagnostics.some(Boolean) ? '公式错误' : !a || !b ? '缺少信号' : '';
       const nextBoundary = !fullReason && api.next && (!api.useBoundaries || api.useBoundaries(a, b)) ? api.next : null;
-      const first = !fullReason && api.start
-        ? Math.max(0, Math.min(api.start(a, left), api.start(b, right))) : 0;
+      const aStart = !fullReason && api.start ? api.start(a, left) : 0;
+      const bStart = !fullReason && api.start ? api.start(b, right) : 0;
+      const first = Math.max(0, Math.min(aStart, bStart));
       const limit = Math.ceil(end / step);
+      // Two dense signals can be separated by millions of empty cycles after a delay.
+      // Visit the empty interval once, so it still separates the two error runs.
+      const gapStart = padded ? Math.ceil(Math.min(aLength, bLength) / step) : limit;
+      const gapEnd = Math.ceil(Math.max(aStart, bStart) / step);
       for (let index = Math.floor(first / step); index < limit;) {
         const start = index * step;
         const av = api.value(a, start, left);
         const bv = api.value(b, start, right);
         let next = fullReason ? limit : index + 1;
-        if (nextBoundary) {
+        if (index === gapStart && gapEnd > index && av == null && bv == null) {
+          next = Math.min(limit, gapEnd);
+        } else if (nextBoundary) {
           const boundary = Math.min(nextBoundary(a, start, left), nextBoundary(b, start, right));
           next = Math.min(limit, Math.max(next, Math.ceil(boundary / step - 1e-9)));
         }
@@ -128,5 +178,5 @@
     return { pairs, errors, total };
   }
 
-  global.VisualWaveDromScopeCompareCore = { compare, namesFor, valueKey };
+  global.VisualWaveDromScopeCompareCore = { compare, namesFor, valueKey, numericParts, compareNumbers, valueTableKey };
 })(typeof self !== 'undefined' ? self : globalThis);

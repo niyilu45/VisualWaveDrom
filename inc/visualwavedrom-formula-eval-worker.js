@@ -2,10 +2,10 @@
 'use strict';
 
 if (!global.VisualWaveDromFormula && typeof global.importScripts === 'function') {
-  global.importScripts('visualwavedrom-formula.js?v=20261031-formula-phases-v1');
+  global.importScripts('visualwavedrom-formula.js?v=formula-samples-v3');
 }
 
-let sources = Object.create(null);
+const sources = Object.create(null);
 
 function response(requestId, ok, result, error) {
   global.postMessage({
@@ -20,17 +20,8 @@ global.addEventListener('message', (event) => {
   const request = event.data || {};
   const requestId = request.requestId;
   try {
-    if (request.type === 'reset') {
-      sources = Object.assign(Object.create(null), request.sources || {});
-      response(requestId, true, { sourceCount: Object.keys(sources).length });
-      return;
-    }
-    if (request.type === 'update') {
-      Object.assign(sources, request.sources || {});
-      response(requestId, true, { sourceCount: Object.keys(sources).length });
-      return;
-    }
-    if (request.type !== 'evaluate') return;
+    if (request.type !== 'evaluate') throw new Error('Incompatible formula worker request');
+    Object.assign(sources, request.sources || {});
     const engine = global.VisualWaveDromFormula;
     if (!engine) throw new Error('Formula engine is unavailable');
     const definition = request.definition || {};
@@ -46,6 +37,7 @@ global.addEventListener('message', (event) => {
       }
     );
     response(requestId, true, {
+      protocol: engine.DERIVED_CACHE_PROTOCOL,
       values: evaluated.outputs[name] || [],
       knownCount: Number(evaluated.knownCounts[name] || 0),
       evaluationMode: evaluated.evaluationModes[name] || 'scalar'

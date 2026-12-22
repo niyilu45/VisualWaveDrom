@@ -146,16 +146,22 @@
         const values = candidate[item.id];
         if (!Array.isArray(values) || values.length > 2) return { error: item.label + '：快捷键格式无效', id: item.id };
         normalized[item.id] = [];
-        for (const value of values) {
+        for (const [index, value] of values.entries()) {
           const key = normalize(value);
-          if (key === null) return { error: item.label + '：无法识别快捷键 ' + value, id: item.id };
+          if (key === null) return { error: item.label + '：无法识别快捷键 ' + value, id: item.id, index };
           if (!key) { normalized[item.id].push(''); continue; }
           if (key === 'Escape' || key === 'Enter' || ((key === 'Tab' || key === 'Shift+Tab')
               && item.id !== 'indent' && item.id !== 'outdent') || key === 'Ctrl+Alt+Delete') {
-            return { error: item.label + '：该按键保留给输入、导航或系统操作', id: item.id };
+            return { error: item.label + '：该按键保留给输入、导航或系统操作', id: item.id, index };
           }
-          if (used.has(key)) return { error: display(key) + ' 与“' + used.get(key) + '”重复', id: item.id };
-          used.set(key, item.label);
+          const previous = used.get(key);
+          if (previous) {
+            const keepExisting = bindings[item.id][index] === key && bindings[previous.id][previous.index] !== key;
+            const other = keepExisting ? item : previous;
+            return { error: display(key) + ' 与“' + other.label + '”重复',
+              id: keepExisting ? previous.id : item.id, index: keepExisting ? previous.index : index };
+          }
+          used.set(key, { id: item.id, index, label: item.label });
           normalized[item.id].push(key);
         }
       }
@@ -261,7 +267,8 @@
           input.title = '输入键名，例如 T、Ctrl+G、Shift+Tab；留空取消绑定';
           input.addEventListener('input', () => {
             draft[item.id][index] = input.value;
-            input.removeAttribute('aria-invalid');
+            modal.querySelector('input[aria-invalid="true"]')?.removeAttribute('aria-invalid');
+            modal.querySelector('#wave-shortcut-status').textContent = '';
             updateWarnings();
           });
           row.appendChild(input);
@@ -295,7 +302,7 @@
           if (result.error) {
             status.textContent = result.error;
             const row = Array.from(modal.querySelectorAll('[data-shortcut-id]')).find(el => el.dataset.shortcutId === result.id);
-            const input = row.querySelector('input');
+            const input = row.querySelectorAll('input')[result.index || 0];
             input.setAttribute('aria-invalid', 'true');
             input.focus();
           } else if (!result.persisted) {

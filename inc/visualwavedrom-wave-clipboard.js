@@ -57,6 +57,11 @@
   }
 
   function repeatConnections(connections, columns, count, rowCount) {
+    if (!connections || !connections.length) return [];
+    // Each tile needs at least one distinct starting endpoint.
+    if (count * (rowCount || 1) > nodeIds.length) {
+      throw new Error('连接端点标识已用完，未粘贴波形或连接线');
+    }
     const repeated = [];
     for (let row = 0; row < (rowCount || 1); row++) for (let index = 0; index < count; index++) {
       cloneConnections(connections).forEach(connection => {
@@ -133,7 +138,23 @@
         if (!slot || !Number.isSafeInteger(slot.offset) || slot.offset < 0 || slot.offset >= value.columns
             || offsets.has(slot.offset) || !/[2-9=]/.test(row.text[slot.offset])) return null;
         offsets.add(slot.offset);
-        try { dataSlots.push({ offset: slot.offset, value: JSON.parse(JSON.stringify(slot.value == null ? '' : slot.value)) }); }
+        // Only explicitly marked numeric literals regain number type on paste.
+        // Old clients can still display the exact digits as an ordinary label.
+        if (slot.numeric === true) {
+          if (typeof slot.value !== 'string' || !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(slot.value)) return null;
+          dataSlots.push({ offset: slot.offset, value: slot.value, numeric: true });
+          continue;
+        }
+        try {
+          const encoded = JSON.stringify(slot.value ?? '');
+          const copy = { offset: slot.offset, value: JSON.parse(encoded) };
+          if (slot.labelJson != null) {
+            if (!Array.isArray(copy.value) || typeof slot.labelJson !== 'string'
+                || JSON.stringify(JSON.parse(slot.labelJson)) !== encoded) return null;
+            copy.labelJson = slot.labelJson;
+          }
+          dataSlots.push(copy);
+        }
         catch (_error) { return null; }
       }
       rows.push({ text: row.text, dataSlots });

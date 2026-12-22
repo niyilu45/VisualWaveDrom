@@ -15,6 +15,18 @@ import (
 	"time"
 )
 
+func TestOfficeWaveLinkWithNormalizedPath(t *testing.T) {
+	s := service{activeScheme: "visualwavedrom-library-quickstart-guide-shot-office"}
+	const query = "?waveId=wave-guide-0&view=single&libraryId=library-quickstart-guide-shot-office"
+	const want = "/open?libraryId=library-quickstart-guide-shot-office&view=single&waveId=wave-guide-0"
+	// Word may insert a slash between the host and the query during paste.
+	for _, path := range []string{"open", "open/"} {
+		if got := s.requestedPagePath(s.activeScheme + "://" + path + query); got != want {
+			t.Errorf("office link %s: got %q, want %q", path, got, want)
+		}
+	}
+}
+
 func TestBrowserSelectionCommands(t *testing.T) {
 	address := "http://127.0.0.1:4173/VisualWaveDrom.html?libraryId=a&waveId=b"
 	for _, test := range []struct {

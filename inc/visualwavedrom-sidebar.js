@@ -21,12 +21,33 @@
     } catch (_error) { /* The old checkbox preferences do not hide either docked menu. */ }
 
     let drag = null;
-    let blockClickUntil = 0;
+    let draggedControl = null;
     const panels = new Map();
     const grip = '<svg class="lucide lucide-grip-vertical" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">'
       + '<circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/>'
       + '<circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>';
     const parameterPage = () => document.body.classList.contains('parameter-page-active');
+    let narrow = window.innerWidth <= 1040;
+    const app = document.getElementById('app');
+    const shade = app.querySelector('.compact-panel-shade');
+    const toggles = app.querySelectorAll('.compact-panels button');
+    function showPanel(id) {
+      if (id) app.dataset.panel = id;
+      else delete app.dataset.panel;
+      shade.hidden = !id;
+      toggles.forEach(button => button.setAttribute('aria-expanded', String(button.getAttribute('aria-controls') === id)));
+    }
+    toggles.forEach(button => button.addEventListener('click', () => {
+      const id = button.getAttribute('aria-controls');
+      showPanel(app.dataset.panel === id ? null : id);
+    }));
+    shade.addEventListener('click', () => showPanel(null));
+    window.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !app.dataset.panel || drag || event.defaultPrevented) return;
+      const button = Array.from(toggles).find(b => b.getAttribute('aria-expanded') === 'true');
+      showPanel(null);
+      if (button) button.focus({ preventScroll: true });
+    });
     const persist = () => {
       try { localStorage.setItem(storageKey, JSON.stringify(state)); }
       catch (_error) { /* Layout changes remain usable without persistent storage. */ }
@@ -50,15 +71,23 @@
     });
     dock.appendChild(targets);
 
+    function focusTitle(name) {
+      const control = sidebar.dataset.layout === 'tabs' ? panels.get(name).tab : panels.get(name).handle;
+      if (control.getClientRects().length) control.focus({ preventScroll: true });
+    }
+
     function render() {
       const single = parameterPage();
-      const mode = single ? 'single' : state.mode;
+      // A temporary tab layout must not replace the user's saved desktop layout.
+      const mode = single ? 'single' : narrow && state.mode === 'horizontal' ? 'tabs' : state.mode;
+      panels.forEach(panel => {
+        if (panel.content.getClientRects().length) panel.scrollTop = panel.content.scrollTop;
+      });
       sidebar.dataset.layout = mode;
       sidebar.style.setProperty('--sidebar-menu-count', mode === 'horizontal' ? 2 : 1);
       tabs.hidden = mode !== 'tabs';
       state.order.forEach((name, index) => {
         const panel = panels.get(name);
-        const scroll = panel.content.scrollTop;
         if (menus.children[index] !== panel.element) menus.insertBefore(panel.element, menus.children[index] || null);
         if (tabs.children[index] !== panel.tab) tabs.insertBefore(panel.tab, tabs.children[index] || null);
         panel.element.hidden = single ? name !== 'functions' : mode === 'tabs' && name !== state.active;
@@ -67,7 +96,10 @@
         panel.handle.disabled = single;
         panel.tab.setAttribute('aria-selected', String(name === state.active));
         panel.tab.tabIndex = name === state.active ? 0 : -1;
-        if (!panel.element.hidden) panel.content.scrollTop = panel.scrollTop ?? scroll;
+      });
+      // Restoring while both tabs are visible can anchor the first one at half width.
+      panels.forEach(panel => {
+        if (!panel.element.hidden) panel.content.scrollTop = panel.scrollTop;
       });
     }
 
@@ -78,14 +110,15 @@
     }
 
     function zoneAt(x, y) {
-      const rect = drag.bounds;
-      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
-      const relativeX = (x - rect.left) / rect.width;
-      const relativeY = (y - rect.top) / rect.height;
-      if (relativeY < 0.22) return 'top';
-      if (relativeY > 0.78) return 'bottom';
-      if (relativeX < 0.25) return 'left';
-      if (relativeX > 0.75) return 'right';
+      const hit = document.elementFromPoint(x, y);
+      if (hit && hit.parentElement === targets) return hit.dataset.zone;
+      if (hit !== targets) return null;
+      // The overlay padding belongs to the nearest outer target.
+      const center = zones.get('tabs').getBoundingClientRect();
+      if (y < center.top) return 'top';
+      if (y >= center.bottom) return 'bottom';
+      if (x < center.left) return 'left';
+      if (x >= center.right) return 'right';
       return 'tabs';
     }
 
@@ -103,9 +136,9 @@
       sidebar.classList.remove('is-docking');
       zones.forEach(button => { delete button.dataset.active; });
       if (completed.pointerId !== null) {
+        if (completed.moved) draggedControl = completed.handle;
         try { completed.handle.releasePointerCapture(completed.pointerId); } catch (_error) { /* Already released. */ }
       }
-      if (completed.moved) blockClickUntil = performance.now() + 200;
       if (zone && !parameterPage()) {
         state.active = completed.source;
         if (zone === 'tabs') state.mode = 'tabs';
@@ -117,17 +150,13 @@
         render();
         persist();
       }
-      if (completed.moved) {
-        const panel = panels.get(completed.source);
-        const control = state.mode === 'tabs' ? panel.tab : panel.handle;
-        if (control.getClientRects().length) control.focus({ preventScroll: true });
-      }
+      if (completed.moved) focusTitle(completed.source);
     }
 
     function chooseLayout(name, handle) {
       if (parameterPage()) return;
       finish(null);
-      drag = { source: name, handle, pointerId: null, moved: true, zone: null, bounds: dock.getBoundingClientRect() };
+      drag = { source: name, handle, pointerId: null, moved: true, zone: null };
       showTargets();
       highlight('tabs');
       zones.get('tabs').focus({ preventScroll: true });
@@ -159,20 +188,25 @@
       tabs.appendChild(tab);
       const panel = { element, label, handle, tab, content, scrollTop: 0 };
       panels.set(name, panel);
-      content.addEventListener('scroll', () => { if (!element.hidden) panel.scrollTop = content.scrollTop; }, { passive: true });
       [handle, tab].forEach(control => {
         control.addEventListener('pointerdown', event => {
           if (event.button !== 0 || !event.isPrimary || parameterPage()) return;
           finish(null);
+          draggedControl = null;
           drag = { source: name, handle: control, pointerId: event.pointerId, moved: false, zone: null,
-            x: event.clientX, y: event.clientY, bounds: dock.getBoundingClientRect() };
+            x: event.clientX, y: event.clientY };
           control.setPointerCapture(event.pointerId);
         });
         control.addEventListener('lostpointercapture', event => {
           if (drag && drag.pointerId === event.pointerId) finish(null);
         });
         control.addEventListener('click', event => {
-          if (performance.now() < blockClickUntil) { event.preventDefault(); return; }
+          // Suppress only the click generated by releasing this drag, never a new press.
+          if (draggedControl === control && event.detail > 0) {
+            draggedControl = null;
+            event.preventDefault();
+            return;
+          }
           if (control === tab) { state.active = name; render(); persist(); }
           else chooseLayout(name, control);
         });
@@ -220,8 +254,19 @@
       if (drag && drag.pointerId === null && !targets.contains(event.target)) finish(null);
     }, true);
     window.addEventListener('blur', () => finish(null));
-    window.addEventListener('resize', () => finish(null));
-    window.addEventListener('vwd-directory-page-change', () => { finish(null); render(); });
+    window.addEventListener('resize', () => {
+      finish(null);
+      if (app.dataset.panel && window.innerWidth > 700) showPanel(null);
+      const next = window.innerWidth <= 1040;
+      if (next !== narrow) {
+        const focused = document.activeElement;
+        const title = focused && focused.matches('.sidebar-panel-handle, .sidebar-dock-tab');
+        narrow = next;
+        render();
+        if (title && !focused.getClientRects().length) focusTitle(state.active);
+      }
+    });
+    window.addEventListener('vwd-directory-page-change', () => { finish(null); showPanel(null); render(); });
     render();
   }
 
