@@ -15,9 +15,9 @@ func emptyParameters() map[string]any {
 	return map[string]any{"revision": 0, "directories": []any{}, "tables": []any{}, "presets": []any{}}
 }
 
-func readParameters(db *libraryDB) (map[string]any, error) {
+func readParameters(db libraryRowReader) (map[string]any, error) {
 	var exists int
-	err := db.DB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", db.prefix+"vwd_parameters").Scan(&exists)
+	err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vwd_parameters'").Scan(&exists)
 	if err != nil || exists == 0 {
 		return emptyParameters(), err
 	}

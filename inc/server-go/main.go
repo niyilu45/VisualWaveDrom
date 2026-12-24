@@ -1623,39 +1623,78 @@ func (s *service) handleLibraryCommit(writer http.ResponseWriter, request *http.
 	})
 }
 
+const waveDocumentMediaType = "application/vnd.visualwavedrom.document-v1"
+
+func sendWaveDocument(writer http.ResponseWriter, request *http.Request, libraryID, file string, document map[string]any) {
+	payload := map[string]any{"libraryId": libraryID, "file": file, "document": document}
+	content, _ := document["content"].(string)
+	writer.Header().Add("Vary", "Accept")
+	if len(content) < documentChunkThreshold || request.Header.Get("Accept") != waveDocumentMediaType {
+		sendJSON(writer, http.StatusOK, payload)
+		return
+	}
+
+	// One JSON line followed by the exact UTF-8 editor text, including any
+	// whitespace or unfinished edits. Avoid quoting and buffering it twice.
+	metadata := make(map[string]any, len(document))
+	for key, value := range document {
+		if key != "content" {
+			metadata[key] = value
+		}
+	}
+	payload["document"] = metadata
+	payload["contentBytes"] = len(content)
+	header, err := json.Marshal(payload)
+	if err != nil {
+		sendJSON(writer, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	header = append(header, '\n')
+	writer.Header().Set("Content-Type", waveDocumentMediaType)
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	writer.Header().Set("Content-Length", strconv.Itoa(len(header)+len(content)))
+	if _, err := writer.Write(header); err != nil {
+		return
+	}
+	// WriteString can turn a large string into thousands of small HTTP
+	// writes. Bound the conversion buffer instead of copying the whole body.
+	block := make([]byte, 256*1024)
+	for len(content) > 0 {
+		n := copy(block, content)
+		if _, err := writer.Write(block[:n]); err != nil {
+			return
+		}
+		content = content[n:]
+	}
+}
+
 func (s *service) handleWaveDocument(writer http.ResponseWriter, request *http.Request) {
 	switch request.Method {
 	case http.MethodGet:
 		sourcePath := s.resolveRequestSourceLibrary(request.URL, false)
-		filePath := s.resolveRequestLibrary(request.URL, false)
+		filePath, err := s.ensureWorkingLibrary(sourcePath)
 		waveID := request.URL.Query().Get("waveId")
-		if filePath == "" || waveID == "" || !s.store.isLibraryFile(filePath) {
+		if err != nil || filePath == "" || waveID == "" {
 			sendJSON(writer, 404, map[string]any{"error": "Wave document not found"})
 			return
 		}
-		library, err := s.store.readLibrary(filePath, true)
+		// Reading a preview should not load all other summaries and parameter tables.
+		db, libraryID := s.store.openLibraryFile(filePath)
+		if db == nil {
+			sendJSON(writer, 404, map[string]any{"error": "Wave document not found"})
+			return
+		}
+		document, err := readStoredDocument(db, waveID, request.URL.Query().Get("summary") == "1")
+		db.Close()
 		if err != nil {
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
-		}
-		var document map[string]any
-		if request.URL.Query().Get("summary") == "1" {
-			document = documentsByName(library.Documents)[waveID]
-		} else {
-			document, err = s.store.readDocument(filePath, waveID)
-			if err != nil {
-				sendJSON(writer, 400, map[string]any{"error": err.Error()})
-				return
-			}
 		}
 		if document == nil {
 			sendJSON(writer, 404, map[string]any{"error": "Wave document not found"})
 			return
 		}
-		sendJSON(writer, 200, map[string]any{
-			"libraryId": library.LibraryID, "file": s.libraryNameFromPath(sourcePath),
-			"document": document,
-		})
+		sendWaveDocument(writer, request, libraryID, s.libraryNameFromPath(sourcePath), document)
 	case http.MethodPatch:
 		payload := make(map[string]any)
 		if err := decodeJSONBody(writer, request, maxWaveLibraryRequestBytes, &payload); err != nil {

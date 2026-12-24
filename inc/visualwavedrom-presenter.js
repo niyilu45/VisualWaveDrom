@@ -13,6 +13,9 @@
   const LARGE_WINDOW_COLUMNS = 320;
   const MIN_SCALE = 0.05;
   const MAX_SCALE = 3;
+  // Windows Chromium benefits from reusing the SVG raster during zoom.
+  // On software compositors (notably Linux) forcing layers can be slower.
+  const USE_WHEEL_ZOOM_LAYER = root.navigator?.userAgentData?.platform === 'Windows';
   const HISTORY_LIMIT = 100;
   const DEFAULT_STEP_TITLE = '演讲步骤';
   const POINTER_CLEAR_STORAGE_KEY = 'visualwavedrom.presenter.pointerClearMode.v1';
@@ -225,6 +228,184 @@
     return geometry.alignDataTransitions(svg, source);
   }
 
+  // The default skin uses local polylines, sometimes ending in a cubic.
+  // Compile just this subset once per glyph. Leave other skins untouched.
+  function waveStrokeTemplate(group) {
+    if (!group || group.localName !== 'g' || group.attributes.length !== 1 || !group.childElementCount) return null;
+    const stable = /^vvv-[2-9]$/.test(group.id);
+    const crossing = /^vmv-[2-9]-[2-9]$/.test(group.id);
+    const strokes = [];
+    for (const path of group.children) {
+      const style = path.getAttribute('class');
+      const d = path.getAttribute('d');
+      // Multiline data stretches the band but keeps the original stroke width.
+      const fixed = path.style.vectorEffect === 'non-scaling-stroke' && path.style.length === 1;
+      const fill = (stable || crossing) && /^s(?:[7-9]|1[0-4])$/.test(style);
+      if (path.localName !== 'path' || (!fill && !/^s(?:[1-4]|6)$/.test(style)) || path.attributes.length !== (fixed ? 3 : 2)
+          || !/^[Mm]-?[\d.]+,-?[\d.]+(?: -?[\d.]+,-?[\d.]+)+(?: [Cc](?: -?[\d.]+,-?[\d.]+){3})?(?: z)?$/.test(d)) return null;
+      // The stock X contains its right fill before its left. Visit them in
+      // spatial order so two adjacent cells of the same color stay distinct.
+      if (fill) {
+        const piece = stable && d === 'M20,20 0,20 0,0 20,0' ? 'flat'
+          : crossing && d === 'M3,0 0,0 0,20 3,20 6,10 z' ? 'left'
+          : crossing && d === 'M9,0 20,0 20,20 9,20 6,10 z' ? 'right' : '';
+        if (piece) {
+          const stroke = { key: 'fill:' + style + (fixed ? ':fixed' : ''), layer: 0, path, piece };
+          if (piece === 'left') strokes.unshift(stroke);
+          else strokes.push(stroke);
+          continue;
+        }
+      }
+      let relative = d[0] === 'm';
+      const parts = d.slice(1).split(' ').map((token, index) => {
+        if (token === 'C' || token === 'c') relative = token === 'c';
+        if (!token.includes(',') || (index && relative)) return token;
+        const comma = token.indexOf(',');
+        return { x: Number(token.slice(0, comma)), tail: token.slice(comma) };
+      });
+      if (d[0] === 'm') parts.splice(1, 0, 'l');
+      // The crossing overlaps the preceding block with the opposite winding.
+      // Keep these fills separate so a nonzero fill can't cut holes in the bus.
+      const layer = fill ? (crossing ? 1 : 0) : 2;
+      strokes.push({ key: layer + ':' + style + (fixed ? ':fixed' : ''), layer, path, parts });
+    }
+    // Only join the two standard outlines. Keep custom glyphs and fills intact.
+    if ((stable || crossing) && strokes.length >= 2) {
+      const a = strokes[strokes.length - 2], b = strokes[strokes.length - 1];
+      if (a.key === b.key && a.path.getAttribute('class') === 's1'
+          && a.path.getAttribute('d') === (stable ? 'm0,20 20,0' : 'm0,0 3,0 6,20 11,0')
+          && b.path.getAttribute('d') === (stable ? 'M0,0 20,0' : 'M0,20 3,20 9,0 20,0')) {
+        a.key += ':bus';
+        a.bus = true;
+        a.crossing = crossing;
+        strokes.pop();
+      }
+    }
+    return strokes;
+  }
+
+  // Trace both rails through consecutive 20-unit glyphs. At a crossing the
+  // upper rail becomes the lower one. Never connect across a gap.
+  function busOutline(segments) {
+    const paths = [];
+    let top, bottom, end;
+    for (const { x, crossing } of segments) {
+      if (x !== end) {
+        if (top) paths.push(top, 'H' + end, bottom, 'H' + end);
+        top = 'M' + x + ',0';
+        bottom = 'M' + x + ',20';
+      }
+      if (crossing) {
+        const turn = 'H' + (x + 3) + 'l6,';
+        [top, bottom] = [bottom + turn + '-20', top + turn + '20'];
+      }
+      end = x + 20;
+    }
+    paths.push(top, 'H' + end, bottom, 'H' + end);
+    return paths.join('');
+  }
+
+  // Merge only flat seams, never the two pointed ends of a bus crossing.
+  // The shifted last flat glyph can overlap the preceding flat by 6 units.
+  function addBusFill(segments, x, piece) {
+    const leftTip = piece === 'right';
+    const rightTip = piece === 'left';
+    const start = x + (leftTip ? 6 : 0);
+    const end = x + (rightTip ? 6 : 20);
+    const prev = segments[segments.length - 1];
+    if (prev && !prev.rightTip && !leftTip && start <= prev.end && start >= prev.start && end >= prev.end) {
+      prev.end = end;
+      prev.rightTip = rightTip;
+    } else {
+      segments.push({ start, end, leftTip, rightTip });
+    }
+  }
+
+  function busFill({ start, end, leftTip, rightTip }) {
+    const left = leftTip ? start + 3 : start;
+    const right = rightTip ? end - 3 : end;
+    return 'M' + left + ',0H' + right + (rightTip ? 'l3,10 -3,10' : 'V20')
+      + 'H' + left + (leftTip ? 'l-3,-10Z' : 'Z');
+  }
+
+  function waveGlyph(node, next) {
+    const transform = node.getAttribute('transform') || '';
+    if (node.localName === 'use' && node.attributes.length === (transform ? 2 : 1)) {
+      const id = node.href.baseVal;
+      if (!transform) return { id, offset: 0 };
+      const pos = /^translate\((\d+)\)( translate\(-6 0\))?$/.exec(transform);
+      if (pos && !pos[2]) return { id, offset: Number(pos[1]) };
+      if (pos && /^#(?:vmv-[2-9]-|vvv-)[2-9]$/.test(id)) return { id, offset: Number(pos[1]) - 6 };
+    }
+    // alignDataTransitions fills the 6-unit gap with a clipped stable glyph.
+    // Its clipped part lies entirely inside the next identical 20-unit block.
+    if (node.localName === 'g' && node.classList.contains('vwd-data-transition-tail')
+        && node.childElementCount === 1 && next?.localName === 'use') {
+      const part = node.firstElementChild;
+      const x = Number(/^translate\((\d+)\)$/.exec(transform)?.[1]);
+      const id = next.href.baseVal;
+      if (part.localName === 'use' && part.href.baseVal === id && /^#vvv-[2-9]$/.test(id)
+          && part.getAttribute('transform') === 'translate(14 0)' && next.getAttribute('transform') === 'translate(' + (x + 20) + ')') {
+        return { id, offset: x + 14 };
+      }
+    }
+    return null;
+  }
+
+  // A large read-only presentation can otherwise repaint tens of thousands
+  // of SVG instances per pane. Batch the paths without rasterizing the text.
+  function batchWaveStrokes(svg) {
+    const templates = new Map();
+    for (const draw of svg.querySelectorAll('g[id^="wavelane_draw_"]')) {
+      if (draw.childElementCount < 32) continue;
+      const children = Array.from(draw.children);
+      const output = [];
+      const paths = new Map();
+      let start = 0;
+      function flush(end) {
+        if (end - start < 16) {
+          for (let i = start; i < end; i++) output.push(children[i]);
+        } else {
+          for (const { path, segments, bus, piece } of Array.from(paths.values()).sort((a, b) => a.layer - b.layer)) {
+            const combined = path.cloneNode(false);
+            combined.setAttribute('d', bus ? busOutline(segments) : piece ? segments.map(busFill).join('') : segments.join(''));
+            output.push(combined);
+          }
+        }
+        paths.clear();
+      }
+      children.forEach((node, index) => {
+        const glyph = waveGlyph(node, children[index + 1]);
+        const id = glyph?.id || '';
+        if (id.startsWith('#') && !templates.has(id)) templates.set(id, waveStrokeTemplate(svg.getElementById(id.slice(1))));
+        const strokes = templates.get(id);
+        if (!strokes) {
+          flush(index);
+          output.push(node);
+          start = index + 1;
+          return;
+        }
+        const offset = glyph.offset;
+        for (const { key, layer, path, parts, bus, crossing, piece } of strokes) {
+          if (!paths.has(key)) paths.set(key, { layer, path, bus, piece, segments: [] });
+          if (piece) {
+            addBusFill(paths.get(key).segments, offset, piece);
+            continue;
+          }
+          if (bus) {
+            paths.get(key).segments.push({ x: offset, crossing });
+            continue;
+          }
+          let data = 'M';
+          for (const part of parts) data += (typeof part === 'string' ? part : (offset + part.x) + part.tail) + ' ';
+          paths.get(key).segments.push(data);
+        }
+      });
+      flush(children.length);
+      if (output.length < children.length) draw.replaceChildren(...output);
+    }
+  }
+
   function getSvgMetrics(svg) {
     const viewBox = svg && svg.viewBox && svg.viewBox.baseVal;
     let width = viewBox && viewBox.width > 0 ? viewBox.width : parseFloat(svg && svg.getAttribute('width'));
@@ -323,6 +504,7 @@
       this.viewportFrame = 0;
       this.wheelZoomFrame = 0;
       this.pendingWheelZoom = null;
+      this.wheelZoomTimer = 0;
       this.split = null;
       this.tool = '';
       this.activeCursor = 'A';
@@ -1278,6 +1460,7 @@
         if (root.VisualWaveDromParameters) {
           root.VisualWaveDromParameters.decorate(this.display, this.source, this.renderWindow);
         }
+        batchWaveStrokes(svg);
         this.svg = svg;
         this.svgMetrics = getSvgMetrics(svg);
         svg.style.width = this.svgMetrics.width + 'px';
@@ -1355,13 +1538,22 @@
 
     buildFrozenLabels() {
       const labels = [];
-      const infoTexts = this.svg ? Array.prototype.slice.call(this.svg.querySelectorAll('text.info')) : [];
+      // Group captions can share the center of a signal row. They belong to a
+      // separate column and must not participate in signal pitch calculations.
+      const groups = this.svg?.querySelector('g[id^="groups_"]');
+      const bounds = groups?.querySelector('path') && getElementBounds(groups);
+      this.frozenGroup = bounds ? { id: groups.id, width: bounds.x + bounds.width - this.svgMetrics.x + 4 } : null;
+      const infoTexts = this.svg ? this.svg.querySelectorAll('g[id^="wavelane_"] text.info') : [];
       infoTexts.forEach((text) => {
         const bounds = getElementBounds(text);
         if (!bounds || !String(text.textContent || '').trim()) return;
         labels.push({ text: text.textContent, y: bounds.y + bounds.height / 2 });
       });
       this.frozenLabelData = labels.sort((left, right) => left.y - right.y);
+      labels.forEach((label, index) => {
+        label.pitch = Math.min(index ? label.y - labels[index - 1].y : Infinity,
+          index + 1 < labels.length ? labels[index + 1].y - label.y : Infinity);
+      });
       this.forEachPane(() => {
         this.frozenLabelNodes = [];
         this.frozenLabelView = null;
@@ -1395,21 +1587,37 @@
       const scrollLeft = this.viewport.scrollLeft;
       const scrollTop = this.viewport.scrollTop;
       const labels = this.frozenLabelData;
-      const active = scrollWidth > viewportWidth + 4 && scrollLeft > 4 && labels.length > 0;
+      const active = scrollWidth > viewportWidth + 4 && scrollLeft > 4 && (labels.length > 0 || !!this.frozenGroup);
       if (active !== this.frozenLabelsActive) {
         this.frozenLabels.classList.toggle('active', active);
         this.frozenLabelsActive = active;
       }
       if (!active) return;
-      const offsetY = parseFloat(this.surface.style.top) || 0;
+      const offsetY = this.surfaceOrigin?.top || 0;
       const scale = this.scale;
       const originY = this.svgMetrics.y;
-      const width = clamp((this.plotBounds.x - this.svgMetrics.x) * scale + 4, 84, 230);
+      const groupWidth = this.frozenGroup ? Math.min(144, this.frozenGroup.width * scale) : 0;
+      const width = clamp((this.plotBounds.x - this.svgMetrics.x) * scale + 4, Math.max(84, groupWidth + 60), 230);
       const previous = this.frozenLabelView;
       if (!previous || previous.width !== width) this.frozenLabels.style.width = width + 'px';
       if (!previous || previous.height !== height) this.frozenLabels.style.height = height + 'px';
       if (previous && previous.scrollTop === scrollTop && previous.offsetY === offsetY
           && previous.scale === scale && previous.originY === originY && previous.height === height) return;
+
+      let groups = previous?.groups;
+      if (this.frozenGroup) {
+        if (!groups) {
+          groups = createSvgElement('svg', { class: 'presenter-frozen-groups', height: '100%', preserveAspectRatio: 'none' });
+          groups.appendChild(createSvgElement('use', { href: '#' + this.frozenGroup.id }));
+          this.frozenLabels.appendChild(groups);
+        }
+        if (!previous || previous.scale !== scale) {
+          groups.setAttribute('width', groupWidth);
+          this.frozenLabels.style.setProperty('--presenter-group-width', groupWidth + 'px');
+        }
+        groups.setAttribute('viewBox', [this.svgMetrics.x, originY + (scrollTop - offsetY) / scale,
+          this.frozenGroup.width, height / scale].join(' '));
+      } else if (!previous) this.frozenLabels.style.removeProperty('--presenter-group-width');
 
       // Only materialize visible names. Horizontal pan reuses the existing layout entirely.
       const minimumY = originY + (scrollTop - offsetY - 18) / scale;
@@ -1432,12 +1640,15 @@
           this.frozenLabelNodes.push(label);
         }
         if (label.textContent !== entry.text) label.textContent = entry.text;
+        const pitch = entry.pitch * scale;
+        const size = pitch < 14 ? Math.max(1, Math.floor(pitch * 0.9)) + 'px' : '';
+        if (label.style.fontSize !== size) label.style.fontSize = size;
         const top = (offsetY + (entry.y - originY) * scale - scrollTop - 9) + 'px';
         if (label.style.top !== top) label.style.top = top;
         count++;
       }
       while (this.frozenLabelNodes.length > count) this.frozenLabelNodes.pop().remove();
-      this.frozenLabelView = { scrollTop: scrollTop, offsetY: offsetY, scale: scale,
+      this.frozenLabelView = { scrollTop: scrollTop, offsetY: offsetY, scale: scale, groups,
         originY: originY, height: height, width: width };
     }
 
@@ -1449,20 +1660,29 @@
       if (!settings.deferViewportSync) {
         if (this.split) this.split.syncScroll(this.viewport, true);
         this.updateFrozenLabels();
+        if (this.textEdit) this.positionTextEditor();
       }
-      if (this.textEdit) this.positionTextEditor();
     }
 
     setPaneScale(centerContent) {
       const scaledWidth = this.svgMetrics.width * this.scale;
       const scaledHeight = this.svgMetrics.height * this.scale;
-      const left = Math.max(24, (this.viewport.clientWidth - scaledWidth) / 2);
-      const top = Math.max(20, (this.viewport.clientHeight - scaledHeight) / 2);
-      this.surface.style.left = left + 'px';
-      this.surface.style.top = top + 'px';
-      this.surface.style.transform = 'scale(' + this.scale + ')';
-      this.stageContent.style.width = Math.max(this.viewport.clientWidth, scaledWidth + left + 24) + 'px';
-      this.stageContent.style.height = Math.max(this.viewport.clientHeight, scaledHeight + top + 20) + 'px';
+      const width = this.viewport.clientWidth;
+      const height = this.viewport.clientHeight;
+      const marginX = 24, marginY = 20;
+      // Keep a fixed layout origin: Chromium can round rotated group labels
+      // differently in the SVG mirror when the entire margin is transformed.
+      if (!this.surfaceOrigin) {
+        this.surface.style.left = marginX + 'px';
+        this.surface.style.top = marginY + 'px';
+      }
+      const left = Math.max(marginX, (width - scaledWidth) / 2);
+      const top = Math.max(marginY, (height - scaledHeight) / 2);
+      // Only the extra centering space moves during zoom.
+      this.surfaceOrigin = { left, top };
+      this.surface.style.transform = 'translate(' + (left - marginX) + 'px,' + (top - marginY) + 'px) scale(' + this.scale + ')';
+      this.stageContent.style.width = Math.max(width, scaledWidth + left + marginX) + 'px';
+      this.stageContent.style.height = Math.max(height, scaledHeight + top + marginY) + 'px';
       if (centerContent) {
         this.viewport.scrollLeft = Math.max(0, (this.stageContent.scrollWidth - this.viewport.clientWidth) / 2);
         this.viewport.scrollTop = Math.max(0, (this.stageContent.scrollHeight - this.viewport.clientHeight) / 2);
@@ -1483,39 +1703,79 @@
       if (!event.ctrlKey || !this.svg) return;
       event.preventDefault();
       const viewport = event.currentTarget || this.viewport;
-      const factor = Math.exp(-event.deltaY * 0.0016);
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
+      const pixels = event.deltaY * unit;
+      if (!pixels || !Number.isFinite(pixels)) return;
       this.fitMode = false;
-      if (!this.pendingWheelZoom || this.pendingWheelZoom.viewport !== viewport) {
-        this.pendingWheelZoom = {
-          viewport,
-          factor: 1,
-          clientX: event.clientX,
-          clientY: event.clientY
-        };
-      }
-      this.pendingWheelZoom.factor *= factor;
-      this.pendingWheelZoom.clientX = event.clientX;
-      this.pendingWheelZoom.clientY = event.clientY;
+      this.pendingWheelZoom = {
+        viewport, clientX: event.clientX, clientY: event.clientY,
+        pixels: pixels + (this.pendingWheelZoom?.pixels || 0)
+      };
       if (this.wheelZoomFrame) return;
       this.wheelZoomFrame = requestAnimationFrame(() => {
         this.wheelZoomFrame = 0;
         const pending = this.pendingWheelZoom;
         this.pendingWheelZoom = null;
         if (!pending || this.destroyed || !this.svg) return;
-        const activeViewport = pending.viewport;
-        const rect = activeViewport.getBoundingClientRect();
-        const anchorX = pending.clientX - rect.left;
-        const anchorY = pending.clientY - rect.top;
-        const contentX = activeViewport.scrollLeft + anchorX;
-        const contentY = activeViewport.scrollTop + anchorY;
-        const previousScale = this.scale;
-        this.setScale(previousScale * pending.factor, false, { deferViewportSync: true });
-        const ratio = this.scale / previousScale;
-        activeViewport.scrollLeft = Math.max(0, contentX * ratio - anchorX);
-        activeViewport.scrollTop = Math.max(0, contentY * ratio - anchorY);
-        if (this.split) this.split.syncScroll(activeViewport, true);
-        this.scheduleViewportUpdate();
+        this.applyWheelZoom(pending);
       });
+    }
+
+    applyWheelZoom(pending) {
+      const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.scale * Math.exp(-pending.pixels * 0.0016)));
+      if (scale === this.scale) return;
+      const panes = this.split ? this.split.visiblePanes() : [this];
+      const source = panes.find(pane => pane.viewport === pending.viewport);
+      if (!source) return;
+      if (USE_WHEEL_ZOOM_LAYER) {
+        if (!this.wheelZoomTimer) this.app.classList.add('is-wheel-zooming');
+        clearTimeout(this.wheelZoomTimer);
+        this.wheelZoomTimer = setTimeout(() => {
+          this.wheelZoomTimer = 0;
+          this.app.classList.remove('is-wheel-zooming');
+        }, 200);
+      }
+      const ratio = scale / this.scale;
+      const rect = pending.viewport.getBoundingClientRect();
+      // Scale the wave, not its centered margins. Keep the other pane centered
+      // on its independent axis, even when both panes were showing different rows.
+      const anchors = panes.map(pane => {
+        const { viewport, surfaceOrigin, zoomOffset } = pane;
+        const x = pane === source ? pending.clientX - rect.left : viewport.clientWidth / 2;
+        const y = pane === source ? pending.clientY - rect.top : viewport.clientHeight / 2;
+        const left = viewport.scrollLeft;
+        const top = viewport.scrollTop;
+        const previous = zoomOffset?.scale === this.scale && zoomOffset.sequence === this.renderSequence ? zoomOffset : null;
+        const dx = previous?.left === left ? previous.dx : 0;
+        const dy = previous?.top === top ? previous.dy : 0;
+        return {
+          pane,
+          left: (left + x - surfaceOrigin.left) * ratio - x + clamp(dx * ratio, -0.5, 0.5),
+          top: (top + y - surfaceOrigin.top) * ratio - y + clamp(dy * ratio, -0.5, 0.5)
+        };
+      });
+      this.setScale(scale, false, { deferViewportSync: true });
+      for (const anchor of anchors) {
+        const { viewport, surfaceOrigin } = anchor.pane;
+        anchor.left += surfaceOrigin.left;
+        anchor.top += surfaceOrigin.top;
+        if (anchor.pane === source || this.split.mode !== 'rows') viewport.scrollLeft = Math.round(anchor.left);
+        if (anchor.pane === source || this.split.mode !== 'columns') viewport.scrollTop = Math.round(anchor.top);
+      }
+      if (this.split) this.split.syncScroll(pending.viewport, true);
+      // WebKit truncates scroll positions. Carry only subpixel rounding forward,
+      // never the distance lost to a scroll limit or a subsequent manual pan.
+      const target = anchors.find(anchor => anchor.pane === source);
+      for (const { pane, left, top } of anchors) {
+        const x = pane.viewport.scrollLeft;
+        const y = pane.viewport.scrollTop;
+        const dx = (this.split?.mode === 'rows' ? target.left : left) - x;
+        const dy = (this.split?.mode === 'columns' ? target.top : top) - y;
+        pane.zoomOffset = { scale, sequence: this.renderSequence, left: x, top: y,
+          dx: Math.abs(dx) < 1 ? dx : 0, dy: Math.abs(dy) < 1 ? dy : 0 };
+      }
+      this.updateFrozenLabels();
+      if (this.textEdit) this.positionTextEditor();
     }
 
     updateWindowControls() {
@@ -2165,7 +2425,7 @@
 
     handleShapeWheel(event) {
       const context = this.shapeContext();
-      if (!context || !isShapeKind(context.kind) || !event.deltaY || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+      if (!context || !isShapeKind(context.kind) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !event.deltaY) return false;
       event.preventDefault();
       event.stopPropagation();
       this.noteActivity();
@@ -3656,6 +3916,9 @@
       cancelAnimationFrame(this.viewportFrame);
       cancelAnimationFrame(this.resizeFrame);
       cancelAnimationFrame(this.wheelZoomFrame);
+      clearTimeout(this.wheelZoomTimer);
+      this.wheelZoomTimer = 0;
+      this.app?.classList.remove('is-wheel-zooming');
       this.viewportFrame = 0;
       this.wheelZoomFrame = 0;
       this.pendingWheelZoom = null;

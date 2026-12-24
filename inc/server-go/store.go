@@ -255,18 +255,31 @@ func hasSQLiteHeader(filePath string) bool {
 }
 
 func (s *sqliteStore) isLibraryFile(filePath string) bool {
+	db, _ := s.openLibraryFile(filePath)
+	if db == nil {
+		return false
+	}
+	db.Close()
+	return true
+}
+
+// The caller can read a single document on the same validated connection.
+func (s *sqliteStore) openLibraryFile(filePath string) (*libraryDB, string) {
 	physicalPath, _ := libraryLocation(filePath)
 	if !hasSQLiteHeader(physicalPath) {
-		return false
+		return nil, ""
 	}
 	db, err := s.open(filePath, false)
 	if err != nil {
-		return false
+		return nil, ""
 	}
-	defer db.Close()
 	var kind, id string
 	err = db.QueryRow("SELECT kind, library_id FROM vwd_library WHERE singleton=1 LIMIT 1").Scan(&kind, &id)
-	return err == nil && kind == libraryKind && id != ""
+	if err != nil || kind != libraryKind || id == "" {
+		db.Close()
+		return nil, ""
+	}
+	return db, id
 }
 
 func utf16Length(text string) int {
@@ -637,9 +650,13 @@ func (s *sqliteStore) readLibraryRow(filePath string) (waveLibrary, error) {
 		return waveLibrary{}, err
 	}
 	defer db.Close()
+	return readLibraryHeader(db)
+}
+
+func readLibraryHeader(db libraryRowReader) (waveLibrary, error) {
 	var library waveLibrary
 	var directoriesJSON, rootDocumentsJSON string
-	err = db.QueryRow(`SELECT kind, version, library_id, updated_at, directories_json,
+	err := db.QueryRow(`SELECT kind, version, library_id, updated_at, directories_json,
 		root_documents_json, active_document_name, selected_directory_id
 		FROM vwd_library WHERE singleton=1 LIMIT 1`).Scan(
 		&library.Kind, &library.Version, &library.LibraryID, &library.UpdatedAt,
@@ -701,7 +718,7 @@ func scanDocument(scanner interface{ Scan(...any) error }, withContent bool) (do
 
 // A legacy document stores the entire JSON inline. Only an empty inline field
 // indicates that the body must be reconstructed from an ordered chunk sequence.
-func readDocumentContent(db *libraryDB, row documentRow) (string, error) {
+func readDocumentContent(db *libraryTx, row documentRow) (string, error) {
 	if row.Content != "" {
 		return row.Content, nil
 	}
@@ -712,9 +729,7 @@ func readDocumentContent(db *libraryDB, row documentRow) (string, error) {
 	return builder.String(), nil
 }
 
-func scanDocumentChunks(db interface {
-	Query(string, ...any) (*sql.Rows, error)
-}, name string, expectedLength int, output *strings.Builder) error {
+func scanDocumentChunks(db *libraryTx, name string, expectedLength int, output *strings.Builder) error {
 	rows, err := db.Query(`SELECT chunk_index, content_chunk FROM vwd_document_chunks
 		WHERE document_name=? ORDER BY chunk_index`, name)
 	if err != nil {
@@ -732,6 +747,11 @@ func scanDocumentChunks(db interface {
 			return fmt.Errorf("波形图 %q 缺少分块 %d", name, count)
 		}
 		if output != nil {
+			// The saved length is in UTF-16 units, not bytes. Bound the
+			// initial allocation even if a damaged header claims more.
+			if count == 0 && expectedLength > 0 {
+				output.Grow(min(expectedLength, 64<<20))
+			}
 			output.WriteString(part)
 		}
 		length += utf16Length(part)
@@ -746,25 +766,31 @@ func scanDocumentChunks(db interface {
 	return nil
 }
 
-func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrary, error) {
-	library, err := s.readLibraryRow(filePath)
-	if err != nil {
-		return waveLibrary{}, err
+func selectDocuments(summaryOnly bool) string {
+	if summaryOnly {
+		return `SELECT name, hscale, wave_edit_mode, revision, saved_at,
+			title_cache, description_cache, content_length, extra_json FROM vwd_documents`
 	}
+	return `SELECT name, content, hscale, wave_edit_mode, revision, saved_at,
+		title_cache, description_cache, content_length, extra_json FROM vwd_documents`
+}
+
+func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrary, error) {
 	db, err := s.open(filePath, false)
 	if err != nil {
 		return waveLibrary{}, err
 	}
 	defer db.Close()
-	query := `SELECT name, hscale, wave_edit_mode, revision, saved_at,
-		title_cache, description_cache, content_length, extra_json
-		FROM vwd_documents ORDER BY sort_order, name`
-	if !summaryOnly {
-		query = `SELECT name, content, hscale, wave_edit_mode, revision, saved_at,
-			title_cache, description_cache, content_length, extra_json
-			FROM vwd_documents ORDER BY sort_order, name`
+	tx, err := db.beginRead(!summaryOnly)
+	if err != nil {
+		return waveLibrary{}, err
 	}
-	rows, err := db.Query(query)
+	defer tx.Rollback()
+	library, err := readLibraryHeader(tx)
+	if err != nil {
+		return waveLibrary{}, err
+	}
+	rows, err := tx.Query(selectDocuments(summaryOnly) + " ORDER BY sort_order, name")
 	if err != nil {
 		return waveLibrary{}, err
 	}
@@ -788,7 +814,7 @@ func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrar
 	for _, row := range documentRows {
 		content := row.Content
 		if !summaryOnly {
-			content, err = readDocumentContent(db, row)
+			content, err = readDocumentContent(tx, row)
 			if err != nil {
 				return waveLibrary{}, err
 			}
@@ -804,16 +830,26 @@ func (s *sqliteStore) readDocument(filePath, waveID string) (map[string]any, err
 		return nil, err
 	}
 	defer db.Close()
-	row, err := scanDocument(db.QueryRow(`SELECT name, content, hscale, wave_edit_mode,
-		revision, saved_at, title_cache, description_cache, content_length, extra_json
-		FROM vwd_documents WHERE name=? LIMIT 1`, waveID), true)
+	return readStoredDocument(db, waveID, false)
+}
+
+func readStoredDocument(db *libraryDB, waveID string, summaryOnly bool) (map[string]any, error) {
+	tx, err := db.beginRead(!summaryOnly)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	row, err := scanDocument(tx.QueryRow(selectDocuments(summaryOnly)+" WHERE name=? LIMIT 1", waveID), !summaryOnly)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	content, err := readDocumentContent(db, row)
+	if summaryOnly {
+		return documentFromRow(row, true, ""), nil
+	}
+	content, err := readDocumentContent(tx, row)
 	if err != nil {
 		return nil, err
 	}

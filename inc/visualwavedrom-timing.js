@@ -344,7 +344,22 @@
         const continuation = /[.| ]/.test(wave[run.col] || '');
         const native = recipes.get(recipeKey(runs, index, continuation));
         const clock = /[pn]/i.test(run.state), hatched = ['x', 'u', 'd'].includes(run.state.toLowerCase());
-        if (clock || hatched) {
+        if (run.state === 'bus') {
+          // The transition glyph already paints both sides of the X. Do not
+          // draw the flat band underneath it, even at the end of a long hold.
+          const width = Math.min(20, cycleWidth / 2);
+          const flat = native.repeat[1].id, entry = native.initial[0];
+          const entering = !continuation && entry.id !== flat;
+          const next = runs[index + 1];
+          const leaving = next && run.finish <= to && !/[.| ]/.test(wave[next.col] || '')
+            ? recipes.get(recipeKey(runs, index + 1, false))?.initial[0] : null;
+          const start = entering ? Math.max(x1, x(run.start) + (1 + entry.x / 20) * width) : x1;
+          const end = leaving?.x < 0 ? x2 + leaving.x / 20 * width : x2;
+          if (end > start) paintGlyph(context, flat, start, top, end - start, height);
+          if (entering && run.start >= from - row.period) {
+            paintGlyph(context, entry.id, x(run.start) + entry.x / 20 * width, top, width, height);
+          }
+        } else if (clock || hatched) {
           const origin = clock ? run.clockOrigin : run.start;
           const stride = Math.max(1, Math.ceil(3 / cycleWidth)), duration = row.period * stride;
           const begin = Math.max(0, Math.floor((Math.max(from, run.start) - origin) / duration));
@@ -359,7 +374,7 @@
           }
           if (!useStrip) context.restore();
         } else if (x2 > x1) paintGlyph(context, native.repeat[1].id, x1, top, x2 - x1, height);
-        if (!continuation && run.start >= from - row.period && run.start <= to) {
+        if (run.state !== 'bus' && !continuation && run.start >= from - row.period && run.start <= to) {
           const width = clock ? cycleWidth / 2 : Math.min(20, cycleWidth / 2);
           for (const use of native.initial) paintGlyph(context, use.id, x(run.start) + use.x / 20 * width, top, width, height);
         }

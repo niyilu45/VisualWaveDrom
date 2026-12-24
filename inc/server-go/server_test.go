@@ -811,6 +811,56 @@ func TestSameRunningServiceRequiresCurrentAPIVersion(t *testing.T) {
 	}
 }
 
+func TestWaveDocumentTransfer(t *testing.T) {
+	// Split a multibyte character across the first output block. The raw
+	// editor text, including an unfinished JSON value, must survive unchanged.
+	body := strings.Repeat(" ", documentChunkThreshold-1) + "信号\r\n\"n\":9007199254740993,\n"
+	doc := map[string]any{"name": "wave\n1", "revision": 9, "content": body}
+	request := httptest.NewRequest(http.MethodGet, "/api/wave-document", nil)
+	request.Header.Set("Accept", waveDocumentMediaType)
+	response := httptest.NewRecorder()
+	sendWaveDocument(response, request, "lib", "库", doc)
+	header, content, ok := bytes.Cut(response.Body.Bytes(), []byte{'\n'})
+	if !ok || response.Header().Get("Content-Type") != waveDocumentMediaType ||
+		response.Result().ContentLength != int64(response.Body.Len()) || string(content) != body {
+		t.Fatal("bad document framing or altered body")
+	}
+	var info struct {
+		LibraryID    string
+		File         string
+		ContentBytes int
+		Document     map[string]any
+	}
+	if err := json.Unmarshal(header, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.LibraryID != "lib" || info.File != "库" || info.ContentBytes != len(body) ||
+		info.Document["name"] != doc["name"] || info.Document["revision"] != float64(9) || info.Document["content"] != nil {
+		t.Fatal("missing metadata or duplicated document body")
+	}
+	for _, item := range []struct {
+		accept string
+		data   map[string]any
+	}{
+		{"*/*", doc},
+		{waveDocumentMediaType, map[string]any{"content": "small"}},
+		{waveDocumentMediaType, map[string]any{"deferred": true}},
+	} {
+		request.Header.Set("Accept", item.accept)
+		response = httptest.NewRecorder()
+		sendWaveDocument(response, request, "lib", "库", item.data)
+		var result struct{ Document map[string]any }
+		if !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") ||
+			json.Unmarshal(response.Body.Bytes(), &result) != nil ||
+			result.Document["content"] != item.data["content"] || result.Document["deferred"] != item.data["deferred"] {
+			t.Fatal("legacy, small and summary reads must stay JSON")
+		}
+	}
+	if doc["content"] != body {
+		t.Fatal("sending changed the original document")
+	}
+}
+
 func TestWaveDocumentHTTPRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	htmlName := "VisualWaveDrom.html"

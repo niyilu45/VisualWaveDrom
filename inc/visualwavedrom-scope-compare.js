@@ -45,6 +45,7 @@
       this.pendingChanges = new Map();
       this.cursorSequence = 0;
       this.pairKeys = new Map();
+      this.busTiles = new Map();
       this.collapsedPairs = new Set();
       this.manuallyHiddenPairs = new Set();
       this.currentDifferenceFilter = null;
@@ -486,6 +487,8 @@
       if (!reuseLeft) this.leftRenderer = null;
       if (!reuseRight) this.rightRenderer = null;
       this.rowOffsets = [];
+      this.displayRows = [];
+      this.collapsedRuns?.clear();
       this.count.textContent = '';
       this.releaseCanvasBuffers();
       if (!refresh) {
@@ -701,6 +704,7 @@
 
     rebuildRowOffsets() {
       this.rowOffsets = [0];
+      this.displayRows = [];
       this.collapsedRuns = new Map();
       this.overlayLastPair = -1;
       if (this.layout === 'overlay' && this.loadedNames.right) {
@@ -730,6 +734,7 @@
             pair.right < 0 ? 0 : this.rightRenderer.rowHeight(pair.right));
           if (height) height += this.pairGap(index);
         }
+        if (height > 0) this.displayRows.push(index);
         this.rowOffsets.push(this.rowOffsets.at(-1) + height);
       });
     }
@@ -849,7 +854,7 @@
       const visible = new Set();
       const width = nameWidth + 'px';
       if (pane.rowControls.style.width !== width) pane.rowControls.style.width = width;
-      for (let index = view.rowStart; index < view.rowEnd; index += 1) {
+      for (const index of view.indices) {
         const y = this.rowOffsets[index] - view.scrollTop;
         const rowHeight = this.pairContentHeight(index);
         if (!rowHeight || y + rowHeight <= 0 || y >= height) continue;
@@ -975,14 +980,26 @@
       });
     }
 
-    pairAtOffset(offset) {
-      let lo = 0, hi = this.result.pairs.length;
+    displayIndexAt(offset) {
+      let lo = 0, hi = this.displayRows.length;
       while (lo < hi) {
         const mid = (lo + hi) >>> 1;
-        if (this.rowOffsets[mid + 1] <= offset) lo = mid + 1;
+        if (this.rowOffsets[this.displayRows[mid] + 1] <= offset) lo = mid + 1;
         else hi = mid;
       }
       return lo;
+    }
+
+    pairAtOffset(offset) {
+      return this.displayRows[this.displayIndexAt(offset)] ?? this.result.pairs.length;
+    }
+
+    // Budget scroll buffers in displayed rows, but keep original pair
+    // indices for hit testing, difference markers and cache intersections.
+    displayRange(first, limit) {
+      const indices = this.displayRows.slice(first, limit);
+      const rowStart = indices[0] ?? this.result.pairs.length;
+      return { first, indices, rowStart, rowEnd: indices.length ? indices.at(-1) + 1 : rowStart };
     }
 
     syncPaneGeometry() {
@@ -1163,7 +1180,7 @@
         }
         this.panes.push(item);
         viewport.scrollTop = this.scrollTop;
-        viewport.addEventListener('scroll', () => {
+        const syncScroll = () => {
           // A mirrored scroll event can arrive after the other pane has already
           // received the next wheel input. Never write the old offset back.
           if (!this.panes.includes(item) || viewport.scrollTop === this.scrollTop) return;
@@ -1173,7 +1190,8 @@
           this.scrollTop = next;
           this.panes.forEach(other => { if (other.viewport.scrollTop !== this.scrollTop) other.viewport.scrollTop = this.scrollTop; });
           if (changed) this.schedule();
-        });
+        };
+        viewport.addEventListener('scroll', syncScroll);
         body.addEventListener('wheel', (event) => {
           event.preventDefault();
           const names = this.nameWidth(item);
@@ -1191,7 +1209,12 @@
               return;
             }
             this.setView(this.start + pixels * (this.end - this.start) / width, this.end - this.start);
-          } else viewport.scrollTop += pixels * 0.5;
+          } else {
+            // The next wheel event can land in the other pane before the
+            // browser delivers either pane's scroll event.
+            viewport.scrollTop += pixels * 0.5;
+            syncScroll();
+          }
         }, { passive: false });
         canvas.addEventListener('click', (event) => {
           if (performance.now() < (item.suppressClickUntil || 0)) return;
@@ -1315,12 +1338,39 @@
       });
     }
 
+    viewportRows(scrollTop, height) {
+      const first = this.displayIndexAt(scrollTop);
+      const last = this.displayIndexAt(scrollTop + height);
+      return { scrollTop, ...this.displayRange(first, last + 1) };
+    }
+
     viewport() {
       const width = Math.max(32, ...this.panes.map(pane => pane.canvas.clientWidth - this.nameWidth(pane)));
-      const height = Math.max(...this.panes.map((pane) => pane.canvas.clientHeight));
-      const rowStart = this.pairAtOffset(this.scrollTop);
-      const rowEnd = Math.min(this.result.pairs.length, this.pairAtOffset(this.scrollTop + Math.max(0, height - AXIS_HEIGHT)) + 1);
-      return { start: this.start, end: this.end, rowStart, rowEnd, width, scrollTop: this.scrollTop, generation: this.generation };
+      const height = Math.max(0, ...this.panes.map(pane => pane.canvas.clientHeight - AXIS_HEIGHT));
+      return { start: this.start, end: this.end, ...this.viewportRows(this.scrollTop, height),
+        width, height, generation: this.generation };
+    }
+
+    // Fast scrolling can outrun every worker response. Show the nearest
+    // complete viewport on the way to the target without moving the scrollbar.
+    scrollPreview(coverage, view) {
+      // Filtering clears the last frame. Use the request's starting point
+      // until the first complete screen has arrived.
+      const drawn = this.drawnView || coverage?.origin;
+      if (!coverage || !drawn || drawn.generation !== view.generation || coverage.generation !== view.generation
+          || coverage.filteredPairs !== this.filteredPairs
+          || drawn.start !== view.start || drawn.end !== view.end || drawn.width !== view.width
+          || drawn.height !== view.height || drawn.scrollTop === view.scrollTop) return null;
+      const min = this.rowOffsets[coverage.rowStart];
+      // displayIndexAt includes the row touching the lower edge.
+      const max = this.rowOffsets[coverage.rowEnd] - view.height - 1;
+      if (min > max) return null;
+      const scrollTop = Math.max(min, Math.min(max, view.scrollTop));
+      // A direction change can leave an older request beyond the new target.
+      const progress = (scrollTop - drawn.scrollTop) / (view.scrollTop - drawn.scrollTop);
+      if (!(progress > 0 && progress <= 1)) return null;
+      const preview = { ...view, ...this.viewportRows(scrollTop, view.height) };
+      return this.covers(coverage, preview) ? preview : null;
     }
 
     covers(coverage, view, precise = true) {
@@ -1329,7 +1379,7 @@
       if (coverage.filteredPairs !== this.filteredPairs) return false;
       // A lower-resolution preview is fine, but a reopened row has no samples.
       if (coverage.collapsedPairs?.size) {
-        for (let index = view.rowStart; index < view.rowEnd; index += 1) {
+        for (const index of view.indices) {
           const name = this.result.pairs[index].name;
           if (!this.collapsedPairs.has(name) && coverage.collapsedPairs.has(name)) return false;
         }
@@ -1354,7 +1404,8 @@
       // A vertical scroll exposes a single strip. Refetch the whole window
       // when a resize exposes both ends or a previously hidden row reopens.
       if (first >= end || (first > view.rowStart && end < view.rowEnd)) return view;
-      for (let i = first; i < end; i++) {
+      for (const i of view.indices) {
+        if (i < first || i >= end) continue;
         const name = this.result.pairs[i].name;
         if (old.collapsedPairs.has(name) !== view.collapsedPairs.has(name)) return view;
       }
@@ -1366,24 +1417,17 @@
     windowPayload(strip) {
       // Cloning every signal's display settings on each scroll is expensive.
       // Multi-wave rows also need the analog formats of off-screen sources.
-      const request = { ...strip };
+      const { start, end, width, generation, windowToken, rowStart, rowEnd } = strip;
+      const pairIndices = strip.indices.filter(i => i >= rowStart && i < rowEnd
+        && !strip.collapsedPairs.has(this.result.pairs[i].name));
+      const request = { start, end, width, generation, windowToken, rowStart, rowEnd, pairIndices };
       for (const side of SIDES) {
         const renderer = side === 'left' ? this.leftRenderer : this.rightRenderer;
-        const modes = {}, bus = {}, analog = {};
-        for (let i = strip.rowStart; i < strip.rowEnd; i++) {
-          const pair = this.result.pairs[i];
-          const index = pair[side];
-          if (index < 0 || strip.filteredPairs.has(pair.name) || strip.collapsedPairs.has(pair.name)) continue;
-          modes[index] = renderer.modes[index];
-          bus[index] = renderer.busFormats[index];
-          analog[index] = renderer.analogFormats[index];
-          for (const source of renderer.meta.rows[index]?.multiWave?.sources || []) {
-            analog[source.rowIndex] = renderer.analogFormats[source.rowIndex];
-          }
-        }
-        request[side + 'Modes'] = modes;
-        request[side + 'BusFormats'] = bus;
-        request[side + 'AnalogFormats'] = analog;
+        const rows = pairIndices.map(i => this.result.pairs[i][side]).filter(i => i >= 0);
+        const formats = renderer.windowRowFormats(renderer, rows);
+        request[side + 'Modes'] = formats.modes;
+        request[side + 'BusFormats'] = formats.busFormats;
+        request[side + 'AnalogFormats'] = formats.analogFormats;
       }
       return request;
     }
@@ -1391,13 +1435,25 @@
     async render() {
       if (!this.active || !this.result || !this.panes.length) return;
       const viewport = this.viewport();
-      if (this.covers(this.cache?.view, viewport)) { this.draw(viewport); return; }
-      if (this.canPreview(this.cache?.view, viewport)) this.draw(viewport);
+      const step = this.drawnView ? viewport.first - this.drawnView.first : 0;
+      const ready = this.covers(this.cache?.view, viewport);
+      if (ready) {
+        this.draw(viewport);
+        if (!step || this.rendering) return;
+        // Refill while the last buffered rows are still on screen.
+        const edge = step < 0 ? viewport.first : viewport.first + viewport.indices.length - 1;
+        const next = this.displayRows[Math.max(0, Math.min(this.displayRows.length - 1, edge + step * 2))];
+        if (next == null || (this.cache.view.rowStart <= next && next < this.cache.view.rowEnd)) return;
+      } else if (this.canPreview(this.cache?.view, viewport)) this.draw(viewport);
+      else {
+        const preview = this.scrollPreview(this.cache?.view, viewport);
+        if (preview) this.draw(preview);
+      }
       if (this.rendering) {
         this.renderQueued = true;
         const loading = this.loadingView;
         if (loading?.generation === viewport.generation && !loading.cancelled
-            && !this.canPreview(loading, viewport)) {
+            && !this.canPreview(loading, viewport) && !this.scrollPreview(loading, viewport)) {
           loading.cancelled = true;
           void this.scope.worker.call('compare-cancel-window', {
             generation: loading.generation, token: loading.windowToken
@@ -1411,12 +1467,12 @@
       const density = viewport.width / span;
       const start = Math.max(0, viewport.start - span / 2);
       const end = Math.min(this.result.total, viewport.end + span / 2);
-      const margin = Math.min(8, Math.max(2, Math.ceil((viewport.rowEnd - viewport.rowStart) / 3)));
+      const margin = Math.min(8, Math.max(2, Math.ceil(viewport.indices.length / 3)));
       // Cover another wheel step while the worker prepares the incoming rows.
-      const step = this.drawnView ? viewport.rowStart - this.drawnView.rowStart : 0;
-      const ahead = Math.min(12, Math.max(margin, Math.abs(step) + 1));
-      const view = { start, end, rowStart: Math.max(0, viewport.rowStart - (step < 0 ? ahead : margin)),
-        rowEnd: Math.min(this.result.pairs.length, viewport.rowEnd + (step > 0 ? ahead : margin)),
+      const ahead = Math.min(12, Math.max(5, margin + 2, Math.abs(step) * 2 + 1));
+      const view = { start, end, origin: viewport,
+        ...this.displayRange(Math.max(0, viewport.first - (step < 0 ? ahead : margin)),
+          viewport.first + viewport.indices.length + (step > 0 ? ahead : margin)),
         generation, density, width: Math.min(8192, Math.ceil((end - start) * density)),
         windowToken: (this.windowToken = (this.windowToken || 0) + 1),
         collapsedPairs: new Set(this.collapsedPairs),
@@ -1429,9 +1485,14 @@
         const data = await this.windowRequest;
         if (!view.cancelled && !data.cancelled && this.active && this.result && generation === this.generation
             && view.filteredPairs === this.filteredPairs) {
-          const current = this.viewport();
+          let current = this.viewport();
           const exact = this.covers(view, current);
-          if (!exact && (!this.canPreview(view, current) || this.covers(this.cache?.view, current))) return;
+          if (!exact && this.covers(this.cache?.view, current)) return;
+          if (!exact && !this.canPreview(view, current)) {
+            current = this.scrollPreview(view, current);
+            if (!current) return;
+            this.renderQueued = true;
+          }
           const errors = new Map();
           data.errors.forEach(error => {
             if (!errors.has(error.pair)) errors.set(error.pair, []);
@@ -1442,7 +1503,7 @@
             right: new Map(data.right.rows.map(row => [row.index, row])) };
           if (strip !== view) {
             // Only carry the intersection forward, never retain scrolled-out rows.
-            for (let i = view.rowStart; i < view.rowEnd; i++) {
+            for (const i of view.indices) {
               if (i >= strip.rowStart && i < strip.rowEnd) continue;
               const pair = this.result.pairs[i];
               for (const side of SIDES) {
@@ -1453,7 +1514,12 @@
             }
           }
           this.cache = next;
-          this.draw(current);
+          // A queued frame will paint the updated cache at the latest position.
+          // A prefetch alone changes no visible pixels.
+          const drawn = this.drawnView;
+          if (!this.frame && (!ready || !drawn || current.scrollTop !== drawn.scrollTop
+              || current.start !== drawn.start || current.end !== drawn.end
+              || current.width !== drawn.width || current.height !== drawn.height)) this.draw(current);
           paintedCurrent = exact;
         }
       } catch (error) { if (this.active && !this.busy && generation === this.generation) this.status.textContent = error.message; }
@@ -1489,32 +1555,37 @@
         if (pane.canvas.width !== pixelWidth) pane.canvas.width = pixelWidth;
         if (pane.canvas.height !== pixelHeight) pane.canvas.height = pixelHeight;
         const ctx = pane.canvas.getContext('2d');
+        // Fractional device scales can round up the last row or column.
+        ctx.resetTransform();
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, pixelWidth, pixelHeight);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const plotWidth = Math.max(1, width - nameWidth);
         const plotHeight = Math.max(0, height - AXIS_HEIGHT);
         const overlay = pane.side === 'overlay';
         const sides = overlay ? SIDES : [pane.side];
         const renderer = renderers[sides[0]];
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, width, height);
         ctx.save(); ctx.translate(nameWidth, 0);
         ctx.beginPath(); ctx.rect(0, 0, plotWidth, height); ctx.clip();
         renderer.drawTimeAxis(ctx, plotWidth, AXIS_HEIGHT);
         ctx.translate(0, AXIS_HEIGHT);
         ctx.beginPath(); ctx.rect(0, 0, plotWidth, plotHeight); ctx.clip();
-        if (!overlay) for (let index = view.rowStart; index < view.rowEnd; index += 1) {
+        if (!overlay) for (const index of view.indices) {
           const pair = this.result.pairs[index];
           if (!this.pairHeight(index) || this.collapsedPairs.has(pair.name)) continue;
           const row = pair[pane.side];
           if (row >= 0) renderer.drawRowBackground(ctx, row, this.rowOffsets[index] - scrollTop, this.pairHeight(index), plotWidth);
         }
         renderer.drawGridLines(ctx, plotWidth, plotHeight);
-        for (let index = view.rowStart; index < view.rowEnd; index += 1) {
+        for (const index of view.indices) {
           const pair = this.result.pairs[index];
           const y = this.rowOffsets[index] - scrollTop;
           const rowHeight = this.pairContentHeight(index);
           if (!rowHeight) continue;
           ctx.strokeStyle = '#dfe2e6'; ctx.beginPath(); ctx.moveTo(0, y + rowHeight - 0.5); ctx.lineTo(plotWidth, y + rowHeight - 0.5); ctx.stroke();
           if (this.collapsedPairs.has(pair.name)) continue;
+          // Keep the tint below the data, but draw borders over dense bus
+          // strokes. Batch one row at a time to bound the temporary paths.
+          let borders, caps, selectedBorder;
           for (const error of errors.get(index) || []) {
             if (error.end <= view.start) continue;
             if (error.start >= view.end) break;
@@ -1525,11 +1596,22 @@
             const active = selected?.pair === index && selected.start < error.end && selected.end > error.start;
             ctx.fillStyle = active ? 'rgba(189, 38, 56, 0.18)' : 'rgba(189, 38, 56, 0.12)';
             ctx.fillRect(left, y + 1, right - left, rowHeight - 3);
-            ctx.strokeStyle = '#bd2638';
-            ctx.lineWidth = active ? 2 : 1;
-            ctx.strokeRect(left + 0.5, y + 1, Math.max(0.5, right - left - 1), rowHeight - 3);
+            if (active) {
+              selectedBorder = [left + 0.5, y + 1, Math.max(0.5, right - left - 1), rowHeight - 3];
+            } else if (right - left < 4) {
+              // A full outline would obscure a narrow pulse. Keep at least
+              // one physical pixel at the top and bottom, even at the edges.
+              const pixel = Math.min(Math.round((nameWidth + left) * dpr), pixelWidth - 1);
+              const x = pixel / dpr - nameWidth;
+              const w = Math.max(1, Math.round((nameWidth + right) * dpr) - pixel) / dpr;
+              caps ??= new Path2D();
+              caps.rect(x, y, w, 4);
+              caps.rect(x, y + rowHeight - 4, w, 4);
+            } else {
+              borders ??= new Path2D();
+              borders.rect(left + 0.5, y + 1, right - left - 1, rowHeight - 3);
+            }
           }
-          ctx.lineWidth = 1;
           sides.forEach((side, layer) => {
             const row = this.cache[side].get(pair[side]);
             if (!row) return;
@@ -1543,6 +1625,14 @@
               overlay ? COLORS[layer] : source.rowWaveColor(row.index), overlay);
             ctx.restore();
           });
+          ctx.strokeStyle = ctx.fillStyle = '#bd2638';
+          if (borders) ctx.stroke(borders);
+          if (caps) ctx.fill(caps);
+          if (selectedBorder) {
+            ctx.lineWidth = 2;
+            ctx.strokeRect(...selectedBorder);
+            ctx.lineWidth = 1;
+          }
         }
         ctx.restore();
         ctx.fillStyle = '#f0f2f5'; ctx.fillRect(0, 0, nameWidth, AXIS_HEIGHT);
@@ -1551,7 +1641,7 @@
           ctx.fillStyle = '#42505d'; ctx.fillText('信号 / cycle', 8, AXIS_HEIGHT / 2);
         }
         ctx.save(); ctx.beginPath(); ctx.rect(0, AXIS_HEIGHT, nameWidth, plotHeight); ctx.clip();
-        for (let index = view.rowStart; nameWidth && index < view.rowEnd; index += 1) {
+        if (nameWidth) for (const index of view.indices) {
           const pair = this.result.pairs[index], y = AXIS_HEIGHT + this.rowOffsets[index] - scrollTop;
           const h = this.pairContentHeight(index);
           if (!h) continue;
@@ -1677,14 +1767,23 @@
       if (!this.result || !this.drawnView) return;
       for (const pane of this.panes) {
         const { canvas, cursorCanvas } = pane;
+        const dpr = Math.min(2, this.popup.devicePixelRatio || 1);
+        const width = canvas.clientWidth, height = canvas.clientHeight;
+        const names = this.nameWidth(pane);
+        // Vertical scrolling only moves a range selection, never the cursors.
+        const headerWidth = names ? 0 : pane.namesHeader?.offsetWidth || 0;
+        const { A, B, C } = this.cursorPositions;
+        const key = this.rangeSelection ? null : [width, height, dpr, names, headerWidth,
+          this.drawnView.start, this.drawnView.end, A, B, C, this.activeCursor].join('/');
+        if (key && key === pane.cursorLayerKey && cursorCanvas.width === canvas.width
+            && cursorCanvas.height === canvas.height) continue;
         if (cursorCanvas.width !== canvas.width) cursorCanvas.width = canvas.width;
         if (cursorCanvas.height !== canvas.height) cursorCanvas.height = canvas.height;
+        pane.cursorLayerKey = key;
         const ctx = cursorCanvas.getContext('2d');
-        const dpr = Math.min(2, this.popup.devicePixelRatio || 1);
+        ctx.resetTransform();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const width = canvas.clientWidth, height = canvas.clientHeight;
-        ctx.clearRect(0, 0, width, height);
-        const names = this.nameWidth(pane);
         ctx.save(); ctx.beginPath(); ctx.rect(names, 0, width - names, height); ctx.clip();
         if (this.rangeSelection && this.result.pairs[this.rangeSelection.pair]) {
           const view = this.drawnView;
@@ -2050,6 +2149,12 @@
       this.active = false;
       global.removeEventListener('storage', this.onTagStorage);
       this.pairKeys.clear();
+      this.busTiles.forEach(tile => { tile.width = tile.height = 0; });
+      this.busTiles.clear();
+      this.collapsedPairs.clear();
+      this.collapsedRuns?.clear();
+      this.manuallyHiddenPairs.clear();
+      this.filteredPairs.clear();
       this.signalFilterDialog = null;
       this.currentDifferenceFilter = this.differenceFilterRequest = null;
       this.shortcutEvents?.abort();
@@ -2060,7 +2165,7 @@
       this.result = null;
       this.cache = null;
       this.selectedError = this.refreshAnchor = this.rangeSelection = null;
-      this.tags = this.rowOffsets = [];
+      this.tags = this.rowOffsets = this.displayRows = [];
       clearTimeout(this.refreshTimer); this.refreshTimer = 0;
       clearTimeout(this.selectionHintTimer);
       this.pendingChanges.clear();

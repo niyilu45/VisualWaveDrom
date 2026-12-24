@@ -446,6 +446,11 @@ body.presenter-wave-view > .scope-bootstrap {
   box-shadow: 0 8px 24px rgba(31, 48, 64, 0.12);
 }
 
+/* Keep the live annotation overlay independent of the cached waveform. */
+.presenter-app.is-wheel-zooming .presenter-wave-display {
+  will-change: transform;
+}
+
 .presenter-wave-display,
 .presenter-wave-display > div {
   position: relative;
@@ -455,6 +460,8 @@ body.presenter-wave-view > .scope-bootstrap {
   display: block;
   max-width: none !important;
   background: #fff;
+  /* Keep text metrics independent of zoom in the split pane's SVG <use>. */
+  text-rendering: geometricPrecision;
 }
 
 .presenter-overlay {
@@ -674,7 +681,7 @@ body.presenter-wave-view > .scope-bootstrap {
   overflow: hidden;
   contain: layout paint;
   border-right: 1px solid #d1d8de;
-  background: rgba(255, 255, 255, 0.97);
+  background: #fff;
   pointer-events: none;
 }
 
@@ -682,10 +689,16 @@ body.presenter-wave-view > .scope-bootstrap {
   display: block;
 }
 
+.presenter-frozen-groups {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
 .presenter-frozen-label {
   position: absolute;
   right: 8px;
-  max-width: calc(100% - 14px);
+  max-width: calc(100% - var(--presenter-group-width, 0px) - 14px);
   overflow: hidden;
   color: #233241;
   font-size: 12px;

@@ -850,6 +850,84 @@
 
   global.VWDSqliteLibrary = {
     kind: LIBRARY_KIND,
+    // Open before editing: pagehide cannot wait for indexedDB.open or SQLite.
+    async openServerExitJournal() {
+      const db = await openSnapshotDatabase().catch(() => null);
+      const prefix = libraryId => 'vwd-server-exit-v1:' + encodeURIComponent(libraryId) + ':';
+      return {
+        queue(pending, waveId, allowAsync) {
+          const key = prefix(pending.libraryId) + pending.markedAt + ':' + pending.token;
+          const id = key + ':z';
+          let text;
+          // Closing the last tab can abort even an explicitly committed IDB
+          // transaction. Prefer a synchronous, self-contained copy when it fits.
+          try {
+            const codec = global.fflate;
+            const raw = codec.strToU8(JSON.stringify({ id, pending, waveId }));
+            const compressed = codec.zlibSync(raw, { level: 1 });
+            text = codec.strFromU8(compressed, true);
+            localStorage.setItem(id, text);
+            return id;
+          } catch (error) {
+            // Keep the browser's leave warning if only best-effort asynchronous
+            // storage is available. pagehide will retry if the user proceeds.
+            if (!allowAsync) throw error;
+          }
+          // Session storage survives a refresh, but not closing the tab. Use
+          // the same key for both copies so recovery never replays them twice.
+          let inTab = false;
+          if (text) {
+            try { sessionStorage.setItem(id, text); inTab = true; } catch (_) { /* quota */ }
+          }
+          try {
+            const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
+            tx.objectStore(SNAPSHOT_STORE_NAME).put({ id, pending, waveId });
+            tx.commit?.();
+          } catch (error) {
+            if (!inTab) throw error;
+          }
+          return id;
+        },
+        async keys(libraryId) {
+          const start = prefix(libraryId);
+          const ids = !db ? [] : await new Promise((resolve, reject) => {
+            const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readonly');
+            const request = tx.objectStore(SNAPSHOT_STORE_NAME).getAllKeys(IDBKeyRange.bound(start, start + '\uffff'));
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          for (const name of ['localStorage', 'sessionStorage']) {
+            try { ids.push(...Object.keys(global[name]).filter(key => key.startsWith(start))); }
+            catch (_) { /* Storage unavailable. */ }
+          }
+          return Array.from(new Set(ids)).sort();
+        },
+        read(libraryId, id) {
+          if (!id.startsWith(prefix(libraryId))) return null;
+          let text;
+          try { text = localStorage.getItem(id); } catch (_) { /* storage unavailable */ }
+          if (!text) {
+            try { text = sessionStorage.getItem(id); } catch (_) { /* storage unavailable */ }
+          }
+          if (!text) return db && readSnapshot(db, id);
+          const codec = global.fflate;
+          const record = JSON.parse(codec.strFromU8(codec.unzlibSync(codec.strToU8(text, true))));
+          if (record.id !== id) throw new Error('波形恢复记录不匹配');
+          return record;
+        },
+        async remove(id) {
+          try {
+            if (localStorage.getItem(id) !== null) {
+              localStorage.removeItem(id);
+              return;
+            }
+          } catch (_) { /* storage unavailable */ }
+          if (db) await writeSnapshot(db, [], [id]);
+          try { sessionStorage.removeItem(id); } catch (_) { /* storage unavailable */ }
+        },
+        close: () => db?.close()
+      };
+    },
     async archiveRecovery(key, record) {
       const database = await openSnapshotDatabase();
       const id = SNAPSHOT_KEY + ':recovery:' + key;

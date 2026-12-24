@@ -11,7 +11,6 @@
   const VIEW_METADATA_KEY = '__vwdView';
   const DEFAULT_CHUNK_SIZE = 8192;
   const PATCH_CHUNK_THRESHOLD = 1024 * 1024;
-  const DATA_TOKEN_RE = /[2-9=]/;
 
   // Preserve non-round-tripping tokens across edits in both the editor and scope worker.
   function mayContainExactNumbers(text) {
@@ -78,8 +77,8 @@
     return !!value && typeof value === 'object' && !Array.isArray(value);
   }
 
-  function isDataToken(value) {
-    return typeof value === 'string' && value.length === 1 && DATA_TOKEN_RE.test(value);
+  function isDataCode(code) {
+    return code === 61 || (code >= 50 && code <= 57); // '=' or '2' through '9'
   }
 
   function cloneValue(value) {
@@ -166,7 +165,7 @@
     const columns = [];
     const text = String(wave || '');
     for (let column = 0; column < text.length; column += 1) {
-      if (isDataToken(text[column])) columns.push(column);
+      if (isDataCode(text.charCodeAt(column))) columns.push(column);
     }
     return columns;
   }
@@ -174,9 +173,20 @@
   function countDataColumns(wave, end) {
     const text = typeof wave === 'string' ? wave : '';
     const limit = end == null ? text.length : Math.min(end, text.length);
-    let count = 0;
-    for (let i = 0; i < limit; i++) {
-      if (isDataToken(text[i])) count++;
+    let count = 0, i = 0;
+    if (limit >= 1024) {
+      // Skip long runs natively. Cap matches to avoid allocating per cell on alternating data.
+      const runs = /[2-9=]+/g;
+      const prefix = limit < text.length ? text.slice(0, Math.ceil(limit)) : text;
+      for (let k = 0; k < 32; k++) {
+        const match = runs.exec(prefix);
+        if (!match) return count;
+        count += match[0].length;
+        i = runs.lastIndex;
+      }
+    }
+    for (; i < limit; i++) {
+      if (isDataCode(text.charCodeAt(i))) count++;
     }
     return count;
   }

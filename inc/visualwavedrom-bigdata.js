@@ -4,7 +4,7 @@
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.VisualWaveDromBigData = api;
-}(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+}(typeof globalThis !== 'undefined' ? globalThis : this, function createBigDataApi(asPreviewWorker) {
   'use strict';
 
   const DATA_TOKEN_RE = /[2-9=]/;
@@ -14,6 +14,26 @@
   const dataLineCounts = new WeakMap();
   const dataPrefixes = new WeakMap();
   const DATA_BLOCK_SIZE = 256;
+
+  const documentMediaType = 'application/vnd.visualwavedrom.document-v1';
+
+  async function readDocumentResponse(response) {
+    // Small documents, summaries and older services still return JSON.
+    if (response.headers?.get?.('Content-Type') !== documentMediaType) return response.json();
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const end = bytes.indexOf(10);
+    if (end < 1) throw new Error('波形图缺少文件信息');
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const result = JSON.parse(decoder.decode(bytes.subarray(0, end)));
+    const body = bytes.subarray(end + 1);
+    if (!result?.document || typeof result.document !== 'object' || Array.isArray(result.document)
+        || !body.length || body.length !== result.contentBytes) {
+      throw new Error('波形图正文不完整');
+    }
+    result.document.content = decoder.decode(body);
+    delete result.contentBytes;
+    return result;
+  }
 
   function clampInteger(value, minimum, maximum) {
     const number = Number.isFinite(Number(value)) ? Math.floor(Number(value)) : minimum;
@@ -76,6 +96,95 @@
       cellCount: 0,
       edgeCount: source && Array.isArray(source.edge) ? source.edge.length : 0
     });
+  }
+
+  function previewRows(signals, result = []) {
+    if (!Array.isArray(signals)) return result;
+    for (const signal of signals) {
+      if (Array.isArray(signal)) previewRows(signal, result);
+      else if (isSignalObject(signal)) {
+        if (isRenderedSignalRow(signal)) result.push(signal);
+        if (signal.children) previewRows(signal.children, result);
+      }
+    }
+    return result;
+  }
+
+  // Low and high use separate bits so a pulse shorter than one pixel survives.
+  // The remaining bits store the last filled symbol (data, clock, unknown).
+  function previewPixels(wave, columns, width, palette) {
+    const limit = Math.min(wave.length, columns);
+    const pixels = new Uint8Array(Math.ceil(limit * width / columns));
+    const codes = palette.codes;
+    let previous = codes['x'.charCodeAt(0)];
+    for (let col = 0; col < limit; col++) {
+      const token = wave.charCodeAt(col);
+      if (token !== 46 /* . */) previous = codes[token] || palette.other;
+      const x = Math.floor(col * width / columns);
+      if (previous <= 2) pixels[x] |= previous;
+      else pixels[x] = (pixels[x] & 3) | previous;
+    }
+    return pixels;
+  }
+
+  function compactPreview(input) {
+    const response = input.response;
+    const doc = response?.document;
+    const text = doc?.content ?? doc?.json;
+    if (typeof text !== 'string') return response;
+    let source;
+    try { source = JSON.parse(text); } catch (_) { return response; }
+    const metrics = measureSource(source);
+    if (metrics.maxWaveLength < input.columnThreshold && metrics.cellCount < input.cellThreshold) return response;
+    const rows = previewRows(source.signal);
+    const width = input.width;
+    const visible = rows.slice(0, input.limit);
+    // A parameter in the waveform itself can change its length. Let the normal
+    // renderer handle it, as well as captions with exact numeric JSON tokens.
+    if (rows.some(row => typeof row.wave === 'string' && row.wave.includes('{'))
+        || [source.head?.text, source.description ?? source.describe].some(
+          value => Array.isArray(value) || typeof value === 'number')) return response;
+    const masks = [];
+    const signal = visible.map((row, i) => {
+      const item = { name: row.name };
+      const points = sparsePointData(row);
+      if (points) {
+        // A preview distinguishes known and unknown values, not their labels.
+        // Send one boundary per color change, not one value per source sample.
+        const indices = [], values = [];
+        let previous = 'x';
+        for (let k = 0; k < points.indices.length; k++) {
+          const value = points.values[k];
+          const token = value == null || value === 'x' ? 'x' : '=';
+          if (token === previous) continue;
+          indices.push(points.indices[k]);
+          values.push(token);
+          previous = token;
+        }
+        item.scope = { sparseImport: true, changePoints: {
+          totalSamples: points.totalSamples, sampleStep: 1, indices, values
+        } };
+      } else if (typeof row.wave === 'string') {
+        if (metrics.maxWaveLength > width) masks[i] = previewPixels(row.wave, metrics.maxWaveLength, width, input.palette);
+        else item.wave = row.wave;
+      }
+      return item;
+    });
+    const { title, head, description, describe, parameterTables } = source;
+    return {
+      libraryId: response.libraryId,
+      document: { name: doc.name, revision: doc.revision },
+      preview: { source: { title, head, description, describe, parameterTables, signal },
+        metrics, width, masks, rowCount: rows.length }
+    };
+  }
+
+  function createPreviewWorker() {
+    // A local file cannot reliably start an external script worker. Use the
+    // same self-contained module in both modes; documents are messages, never code.
+    const script = '(' + createBigDataApi.toString() + ')(true);';
+    const url = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
+    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
   }
 
   function collectDataSlots(wave) {
@@ -487,9 +596,35 @@
     };
   }
 
+  if (asPreviewWorker) {
+    self.onmessage = async ({ data }) => {
+      try {
+        // Avoid even assembling a large response buffer on the UI thread.
+        if (data.url) {
+          const response = await fetch(data.url, {
+            cache: 'no-store', mode: 'same-origin', headers: { Accept: documentMediaType }
+          });
+          if (!response.ok) return self.postMessage(null);
+          data.response = await readDocumentResponse(response);
+        }
+        const result = compactPreview(data);
+        self.postMessage(result, result?.preview?.masks.filter(Boolean).map(mask => mask.buffer) || []);
+      } catch (_) {
+        self.postMessage(null);
+      }
+    };
+    return;
+  }
+
   return {
     version: '1.0.0',
     measureSource: measureSource,
+    previewRows,
+    previewPixels,
+    compactPreview,
+    createPreviewWorker,
+    documentMediaType,
+    readDocumentResponse,
     sparsePointData: sparsePointData,
     sparseWaveSlice: sparseWaveSlice,
     scopeDataLabel: scopeDataLabel,

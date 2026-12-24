@@ -9,7 +9,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const XLINK_NS = 'http://www.w3.org/1999/xlink';
   const MODES = { none: '不分屏', rows: '上下分屏', columns: '左右分屏' };
-  const PANE_FIELDS = ['viewport', 'stageContent', 'surface', 'overlay', 'frozenLabels',
+  const PANE_FIELDS = ['viewport', 'stageContent', 'surface', 'surfaceOrigin', 'overlay', 'frozenLabels',
     'frozenLabelNodes', 'frozenLabelView', 'frozenLabelsActive', 'markClipId', 'focusLayer'];
   const position = (value) => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
 

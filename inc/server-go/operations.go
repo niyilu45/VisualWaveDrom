@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -21,6 +22,11 @@ func openOperations(tempDir string) (*libraryDB, error) {
 	db, err := newSQLiteStore().open(operationsPath(tempDir), true)
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "linux" {
+		// Larger pages reduce mounted-drive round trips for large drafts.
+		// This has no effect on existing databases without a VACUUM.
+		_, _ = db.Exec("PRAGMA page_size=32768")
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=DELETE;
 CREATE TABLE IF NOT EXISTS operation_records (

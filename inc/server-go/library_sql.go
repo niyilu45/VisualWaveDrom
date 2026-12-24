@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -55,6 +57,25 @@ func (db *libraryDB) QueryRow(query string, args ...any) *sql.Row {
 type libraryTx struct {
 	*sql.Tx
 	prefix string
+}
+
+type libraryRowReader interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+// Keep metadata and chunks on the same snapshot without taking the
+// immediate write lock used by Begin.
+func (db *libraryDB) beginRead(withContent bool) (*libraryTx, error) {
+	if withContent && db.prefix != "" && runtime.GOOS == "linux" {
+		// Avoid per-page reads on WSL mounted drives. Only this draft
+		// connection is mapped; SQLite can fall back to ordinary reads.
+		_, _ = db.Exec("PRAGMA main.mmap_size=1073741824")
+	}
+	tx, err := db.DB.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	return &libraryTx{Tx: tx, prefix: db.prefix}, nil
 }
 
 func (db *libraryDB) Begin() (*libraryTx, error) {

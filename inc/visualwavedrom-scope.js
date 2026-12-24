@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=simplified-step-v1';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=data-runs-v1';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -19,19 +19,22 @@
   const PAN_BUFFER_MAX_CSS_WIDTH = 8192;
   const ZOOM_PREVIEW_WIDTH = 2400;
   const WIDE_ZOOM_MARGIN = 2.25;
+  const DENSE_ZOOM_CYCLES_PER_PIXEL = 0.7;
   const userAgent = global.navigator?.userAgent || '';
   const platform = global.navigator?.platform || '';
   const webKit = /AppleWebKit\//.test(userAgent) && !/Chrom(?:e|ium)\//.test(userAgent);
   // WebKitGTK can block the first scroll preparing accelerated bus strokes.
   const preferReadablePlot = webKit && /^Linux\b/.test(platform);
-  // Chromium is faster at painting these paths directly, especially on
-  // first use. Only use repeat tiles on backends that benefit.
-  const preferBusStrips = webKit && /^Win/.test(platform);
+  // Linux Chromium benefits from repeating dense outlines in comparisons,
+  // but the regular scope is faster drawing its initial view directly.
+  const linuxChromium = /^Linux\b/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
+  const windowsWebKit = webKit && /^Win/.test(platform);
+  const preferBusStrips = windowsWebKit || linuxChromium;
   const firefox = /Firefox\//.test(userAgent);
   // On wide Windows Chromium canvases the per-column drawing commands
   // can fill the graphics queue faster than a single native path.
   const preferWidePaths = /^Win/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
-  const preferBusTiles = firefox || preferBusStrips;
+  const preferBusTiles = firefox || windowsWebKit;
   const BUS_TILE_CELLS = 16;
   const MIN_TILED_RUN = 64;
 
@@ -574,12 +577,11 @@
     tiles.set(key, canvas);
   }
 
-  // WebKit on Windows resamples the entire repeated pattern on each scroll.
-  // Only reuse runs starting on a pixel boundary. Fractional pan positions
-  // use the normal path so they don't churn the full-width cache.
+  // Reuse native strips only on pixel boundaries. Fractional pans need the
+  // original pattern so the anti-aliased edges keep their exact position.
   function paintBusStrip(ctx, tiles, tile, key, left, top, width, period) {
     const t = ctx.getTransform();
-    if (t.b || t.c || t.d !== t.a) return false;
+    if (t.b || t.c || t.d !== t.a || (linuxChromium && t.a <= 1)) return false;
     const x = left * t.a + t.e, y = top * t.d + t.f;
     if (!Number.isInteger(x)) return false;
     const iy = Math.floor(y), dy = y - iy;
@@ -1004,6 +1006,8 @@
       this.zoomPreview = '';
       this.zoomAnchorRatio = 0.5;
       this.slowZoomOut = false;
+      this.zoomFallback = null;
+      this.releaseZoomFallback = debounce(() => { this.zoomFallback = null; }, 2500);
       this.lastMotionAt = -Infinity;
       this.motionDelay = 68;
       this.scheduleWindowRequest = debounce(() => {
@@ -1043,6 +1047,8 @@
     dispose() {
       if (this.destroyed) return;
       this.destroyed = true;
+      this.releaseZoomFallback.cancel();
+      this.zoomFallback = null;
       this.shortcutEvents?.abort();
       this.pointLabels.dispose();
       ['windowRequestSequence', 'visibleWindowRequestSequence', 'overviewDataRequestSequence',
@@ -1076,7 +1082,7 @@
       if (this.analogStrip?.ctx) canvases.add(this.analogStrip.ctx.canvas);
       this.analogStrip = null;
       canvases.forEach((canvas) => { canvas.width = 0; canvas.height = 0; });
-      ['document', 'meta', 'windowData', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
+      ['document', 'meta', 'windowData', 'windowFormats', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
         'plotPanBuffer', 'windowBuildPromise', 'windowBackgroundPromise', 'overviewDataRequestPromise',
         'drag', 'overviewDrag', 'rowResize', 'signalRowDrag', 'multiWaveLegendDrag', 'signalNameEditor'].forEach((key) => { this[key] = null; });
       this.formulaDrafts.clear(); this.signalRowTargets.clear(); this.cursorValueTargets.clear();
@@ -4655,7 +4661,6 @@
       const busMode = !multiWave && mode === 'bus';
       this.signalBusSettings.hidden = !busMode;
       const busFormat = normalizeBusFormat(this.busFormats[row.index]);
-      this.busFormats[row.index] = busFormat;
       this.signalBusRadixSelect.value = String(busFormat.radix);
       this.signalBusWidthInput.value = String(busFormat.bitWidth);
       this.signalBusSignedOptions.querySelectorAll('[data-scope-bus-signed]').forEach((button) => {
@@ -4670,7 +4675,6 @@
         this.analogFormats[row.index],
         row.detectedMode === 'analog' ? 'float' : 'unsigned'
       );
-      this.analogFormats[row.index] = format;
       this.signalAnalogTypeSelect.value = format.type;
       this.signalAnalogWidthInput.value = String(format.bitWidth);
       this.signalAnalogFractionInput.value = String(format.fractionalBits);
@@ -4821,8 +4825,10 @@
       const changed = previous.radix !== next.radix
         || previous.bitWidth !== next.bitWidth
         || previous.signed !== next.signed;
-      if (changed) this.pushHistory();
-      this.busFormats[row.index] = next;
+      if (changed) {
+        this.pushHistory();
+        this.busFormats[row.index] = next;
+      }
       this.updateDisplayPopover();
       this.positionDisplayPopover();
       if (!changed) return;
@@ -4860,8 +4866,10 @@
         || previous.bitWidth !== next.bitWidth
         || previous.fractionalBits !== next.fractionalBits
         || previous.interpolation !== next.interpolation;
-      if (changed) this.pushHistory();
-      this.analogFormats[row.index] = next;
+      if (changed) {
+        this.pushHistory();
+        this.analogFormats[row.index] = next;
+      }
       this.updateDisplayPopover();
       this.positionDisplayPopover();
       if (!changed) return;
@@ -4912,8 +4920,10 @@
       const next = Object.assign({}, previous);
       ['displayMin', 'displayMax'].forEach((key, index) => { if (values[index] == null) delete next[key]; else next[key] = values[index]; });
       const changed = previous.displayMin !== next.displayMin || previous.displayMax !== next.displayMax;
-      if (changed) this.pushHistory();
-      this.analogFormats[row.index] = next;
+      if (changed) {
+        this.pushHistory();
+        this.analogFormats[row.index] = next;
+      }
       this.updateDisplayPopover();
       if (!changed) return;
       this.pointLabels.invalidate();
@@ -5370,6 +5380,8 @@
 
     resetWindowCache() {
       this.cancelCursorLookup();
+      this.zoomFallback = null;
+      this.windowFormats = null;
       if (this.worker) this.worker.cancelWindowWork();
       if (this.plotPanBufferTimer) global.clearTimeout(this.plotPanBufferTimer);
       this.plotPanBufferTimer = 0;
@@ -5597,12 +5609,52 @@
       // either end, give unused space to the side that can still expand.
       const span = this.viewEnd - this.viewStart;
       const total = this.meta.totalColumns;
-      // Wide previews can take five wheel ticks to arrive. Cover two
-      // such intervals without increasing the preview's pixel budget.
-      const wide = this.plotViewport.clientWidth > ZOOM_PREVIEW_WIDTH || this.slowZoomOut;
-      const size = Math.min(total, span * (1 + (wide ? 4 : 2) * margin));
+      // Once the preview starts aggregating, the first expensive refill
+      // can take five wheel ticks. Reserve room before it starts, not just
+      // after measuring the delay, without increasing the pixel budget.
+      const width = this.plotViewport.clientWidth;
+      const wide = width > ZOOM_PREVIEW_WIDTH || span > width * DENSE_ZOOM_CYCLES_PER_PIXEL;
+      const reserve = this.slowZoomOut ? 6 : (wide ? 4 : 2);
+      const size = Math.min(total, span * (1 + reserve * margin));
       const start = clamp(this.viewStart - (size - span) * this.zoomAnchorRatio, 0, total - size);
       return { start, end: Math.min(total, Math.max(this.viewEnd, start + size)) };
+    }
+
+    windowFormatSnapshot() {
+      // Format edits replace a row's object. Keep a stable snapshot across
+      // zoom steps, including for background batches still using the old view.
+      const previous = this.windowFormats;
+      const rowCount = this.meta.rows.length;
+      if (previous?.rowCount === rowCount) {
+        let i = 0;
+        while (i < rowCount && previous.modes[i] === this.modes[i]
+            && previous.busFormats[i] === this.busFormats[i]
+            && previous.analogFormats[i] === this.analogFormats[i]) i++;
+        if (i === rowCount) return previous;
+      }
+      this.windowFormats = {
+        rowCount,
+        formatRevision: (previous?.formatRevision || 0) + 1,
+        modes: { ...this.modes },
+        busFormats: { ...this.busFormats },
+        analogFormats: { ...this.analogFormats }
+      };
+      return this.windowFormats;
+    }
+
+    windowRowFormats(config, rowIndices) {
+      const modes = {}, busFormats = {}, analogFormats = {};
+      for (const i of rowIndices) {
+        modes[i] = config.modes[i];
+        const multi = this.meta.rows[i]?.multiWave;
+        if (multi || modes[i] === 'analog') analogFormats[i] = config.analogFormats[i];
+        else busFormats[i] = config.busFormats[i];
+        // An overlay can depend on a bus, filtered or off-screen row.
+        for (const source of multi?.sources || []) {
+          if (source.rowIndex >= 0) analogFormats[source.rowIndex] = config.analogFormats[source.rowIndex];
+        }
+      }
+      return { modes, busFormats, analogFormats };
     }
 
     windowRequestConfig(zoomPreview = '') {
@@ -5624,7 +5676,7 @@
       if (zoomIn) {
         // Avoid preparing detail that will soon be outside the shrinking view.
         width = Math.min(fullWidth, ZOOM_PREVIEW_WIDTH);
-      } else if (zoomOut && (viewportWidth > 1600 || viewportSpan > viewportWidth * 0.7)) {
+      } else if (zoomOut && (viewportWidth > 1600 || viewportSpan > viewportWidth * DENSE_ZOOM_CYCLES_PER_PIXEL)) {
         // Thin only moving previews, gradually from 4 to 12 cycles per pixel.
         const scale = clamp(6 * viewportWidth / viewportSpan, 0.5, 1.5);
         const limit = viewportWidth > ZOOM_PREVIEW_WIDTH
@@ -5636,23 +5688,22 @@
         start,
         end,
         width,
-        rowCount: this.meta.rows.length,
+        ...this.windowFormatSnapshot(),
         filteredRows: this.filteredSignalIds.size
           ? this.meta.rows.filter(row => this.isSignalFiltered(row.index)).map(row => row.index) : [],
         hiddenArrayElements: this.hiddenArrayElements(),
-        multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden },
-        modes: Object.assign({}, this.modes),
-        busFormats: clone(this.busFormats),
-        analogFormats: clone(this.analogFormats)
+        multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden }
       };
     }
 
     overviewRowIndices() {
       if (!this.meta || !Array.isArray(this.meta.rows)) return [];
-      return this.meta.rows
-        .map((row) => row.index)
-        .filter((rowIndex) => !this.isRowCollapsed(rowIndex) && this.rowHeight(rowIndex) > 0)
-        .slice(0, 8);
+      const indices = [];
+      for (const row of this.meta.rows) {
+        if (!this.isRowCollapsed(row.index) && this.rowHeight(row.index) > 0) indices.push(row.index);
+        if (indices.length === 8) break;
+      }
+      return indices;
     }
 
     overviewDataRequestConfig() {
@@ -5666,9 +5717,7 @@
         rowIndices,
         hiddenArrayElements: this.hiddenArrayElements(),
         multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden },
-        modes: Object.assign({}, this.modes),
-        busFormats: clone(this.busFormats),
-        analogFormats: clone(this.analogFormats)
+        ...this.windowRowFormats(this, rowIndices)
       };
     }
 
@@ -5739,25 +5788,30 @@
         config.filteredRows,
         config.hiddenArrayElements,
         config.multiWaveHidden,
-        config.modes,
-        config.busFormats,
-        config.analogFormats
+        config.formatRevision
       ]);
     }
 
-    windowPayload(config, rowStart, rowEnd) {
+    windowPayload(config, rowStart, rowEnd, rowIndices) {
+      if (!rowIndices) {
+        // The initial request has no cache yet. Refills already skip
+        // filtered slots when collecting missing indices.
+        const filtered = config.filteredRows.length ? new Set(config.filteredRows) : null;
+        rowIndices = [];
+        for (let i = rowStart; i < rowEnd; i++) {
+          if (!filtered?.has(i)) rowIndices.push(i);
+        }
+      }
       return {
         start: config.start,
         end: config.end,
         width: config.width,
         rowStart,
         rowEnd,
-        filteredRows: config.filteredRows,
+        rowIndices,
         hiddenArrayElements: config.hiddenArrayElements,
         multiWaveHidden: config.multiWaveHidden,
-        modes: config.modes,
-        busFormats: config.busFormats,
-        analogFormats: config.analogFormats
+        ...this.windowRowFormats(config, rowIndices)
       };
     }
 
@@ -5774,17 +5828,14 @@
       const safeStart = clamp(Math.floor(Number(start) || 0), 0, cache.rows.length);
       const safeEnd = clamp(Math.ceil(Number(end) || 0), safeStart, cache.rows.length);
       const limit = Math.max(1, Math.floor(Number(maximumRows) || 1));
-      for (let index = safeStart; index < safeEnd; index += 1) {
-        if (cache.rows[index]) continue;
-        let rangeEnd = index + 1;
-        while (rangeEnd < safeEnd
-            && rangeEnd - index < limit
-            && !cache.rows[rangeEnd]) {
-          rangeEnd += 1;
-        }
-        return { start: index, end: rangeEnd };
+      // A filter can leave every other row missing. Batch by work, not
+      // by contiguous index range, without fetching cached rows twice.
+      const rowIndices = [];
+      for (let index = safeStart; index < safeEnd && rowIndices.length < limit; index++) {
+        if (!cache.rows[index]) rowIndices.push(index);
       }
-      return null;
+      if (!rowIndices.length) return null;
+      return { start: rowIndices[0], end: rowIndices[rowIndices.length - 1] + 1, rowIndices };
     }
 
     async fillRemainingWindowRows(config, key, sequence, cache, initialVisible) {
@@ -5810,7 +5861,7 @@
         // callWindow already yields to the event loop, including the fallback.
         const started = performance.now();
         const result = await this.worker.callWindow(
-          this.windowPayload(config, range.start, range.end),
+          this.windowPayload(config, range.start, range.end, range.rowIndices),
           { priority: 'background' }
         );
         if (sequence !== this.windowRequestSequence || key !== this.windowBuildKey) return;
@@ -5820,7 +5871,7 @@
         else if (elapsed < 5) chunkSize = Math.min(16, chunkSize + 2);
         this.mergeWindowResult(cache, result);
         const latestVisible = this.visibleRows();
-        if (range.start < latestVisible.end && range.end > latestVisible.start) {
+        if (range.rowIndices.some(i => i >= latestVisible.start && i < latestVisible.end)) {
           this.draw({ plotOnly: true });
         }
       }
@@ -5936,8 +5987,7 @@
         }
         if (!missing.length) return;
         const visibleSequence = ++this.visibleWindowRequestSequence;
-        const payload = this.windowPayload(config, range.start, range.end);
-        payload.rowIndices = missing;
+        const payload = this.windowPayload(config, range.start, range.end, missing);
         const result = await this.worker.callWindow(
           payload,
           { priority: 'interactive' }
@@ -5977,15 +6027,10 @@
       return this.viewStart + clamp(x / Math.max(1, width), 0, 1) * (this.viewEnd - this.viewStart);
     }
 
-    hasCurrentWindowData(rowResult) {
+    hasCurrentWindowData(rowResult, data = this.windowData) {
       const kind = rowResult && rowResult.data ? rowResult.data.kind : '';
       if (!['segments', 'points', 'buckets', 'envelope'].includes(kind)) return false;
-      const windowStart = Number(this.windowData && this.windowData.start);
-      const windowEnd = Number(this.windowData && this.windowData.end);
-      return Number.isFinite(windowStart)
-        && Number.isFinite(windowEnd)
-        && windowStart <= this.viewStart + 1e-7
-        && windowEnd >= this.viewEnd - 1e-7;
+      return this.windowDataCoversRange(this.viewStart, this.viewEnd, data);
     }
 
     formatTime(column) {
@@ -6456,14 +6501,18 @@
       const tileScale = mode === 'bus' && cells.length >= MIN_TILED_RUN && this.busTiles
         && context.lineWidth === 1 && bottom - top >= 6 && bottom - top <= 54
         && context.getTransform().a;
-      // Firefox split panes can show hundreds of identical outlines per row
-      // even at 1x. Keep the detailed path for cells with text and for gaps.
+      // Split panes can show hundreds of identical outlines per row even at
+      // 1x. Keep wider cells on the native path to preserve stroke contrast.
       const useTiles = tileScale > 1 || (tileScale === 1 && this.tileComparisonRuns);
       const minTileWidth = this.tileComparisonRuns ? 0.75 : 1;
+      const maxTileWidth = linuxChromium ? 4 : 8;
       let nextRun = 0;
       for (let i = 0; i < cells.length; i++) {
         const segment = cells[i];
         if (segment.end < this.viewStart) continue;
+        // Anchor comparison strips to the first visible cell. Other canvases
+        // may need the adjoining tip when compositing on transparency.
+        if (useTiles && this.tileComparisonRuns && segment.kind === 'bus' && segment.end === this.viewStart) continue;
         if (segment.start > this.viewEnd) break;
         const x1 = this.xForColumn(segment.start, width);
         const x2 = this.xForColumn(segment.end, width);
@@ -6488,7 +6537,7 @@
         if (segment.kind === 'bus' || mode === 'bus') {
           const segmentWidth = Math.max(0, x2 - x1);
           if (useTiles && i >= nextRun && segment.kind === 'bus'
-              && segmentWidth * tileScale >= minTileWidth && segmentWidth <= 8
+              && segmentWidth * tileScale >= minTileWidth && segmentWidth <= maxTileWidth
               && i + MIN_TILED_RUN <= cells.length) {
             const step = segment.end - segment.start;
             let j = i + 1;
@@ -6507,7 +6556,7 @@
           }
           const busLabelGeometry = segmentWidth > 38
             ? this.visibleBusLabelGeometry(segment.start, segment.end, width) : null;
-          if (pendingBusCells && x1 !== busRight) strokeBus();
+          if (pendingBusCells && (x1 !== busRight || busLabelGeometry)) strokeBus();
           if (!pendingBusCells) {
             busLeft = x1;
             context.fillStyle = 'rgba(0, 151, 167, 0.08)';
@@ -7328,11 +7377,15 @@
       const settings = options || {};
       const isolated = !!settings.isolated;
       const panPreview = !isolated && !settings.skipPanPreview && this.drawPlotPanPreview();
-      // Keep the last complete time axis, annotations and overview while a
-      // wider range is loading. The worker normally requests a plot-only draw.
-      if (!panPreview && this.windowData && !this.windowDataCoversRange(this.viewStart, this.viewEnd)) {
-        if (!isolated) this.viewportPaintDeferred = true;
-        return;
+      let paintData = this.windowData;
+      if (!panPreview && paintData && !this.windowDataCoversRange(this.viewStart, this.viewEnd)) {
+        // A previous wider window is paint-only. Never use it to satisfy a
+        // worker request or replace the full-resolution data after zooming.
+        paintData = !isolated && this.zoomFallbackForView();
+        if (!paintData) {
+          if (!isolated) this.viewportPaintDeferred = true;
+          return;
+        }
       }
       const resumeViewport = !isolated && this.viewportPaintDeferred;
       if (!isolated) this.viewportPaintDeferred = false;
@@ -7362,8 +7415,8 @@
       const plotBaseKey = [
         this.plotBaseRevision,
         this.windowSessionRevision,
-        this.windowData && this.windowData.viewportKey || '',
-        this.windowData && this.windowData.computedRowCount || 0,
+        paintData && paintData.viewportKey || '',
+        paintData && paintData.computedRowCount || 0,
         Math.round(this.viewStart * 10000000) / 10000000,
         Math.round(this.viewEnd * 10000000) / 10000000,
         width,
@@ -7387,10 +7440,10 @@
         return;
       }
       this.drawGrid(context, width, height);
-      const visibleWindowRows = this.windowData
-        ? this.windowData.rows.slice(
-          Math.max(0, visible.start - this.windowData.rowStart),
-          Math.max(0, visible.end - this.windowData.rowStart)
+      const visibleWindowRows = paintData
+        ? paintData.rows.slice(
+          Math.max(0, visible.start - paintData.rowStart),
+          Math.max(0, visible.end - paintData.rowStart)
         )
         : [];
       if (visibleWindowRows.length) {
@@ -7474,7 +7527,7 @@
             );
           } else {
             const hasSimplifiedRow = !!simplifiedRow;
-            const hasWindowData = this.hasCurrentWindowData(rowResult);
+            const hasWindowData = this.hasCurrentWindowData(rowResult, paintData);
             if (this.simplifiedDisplayActive && hasSimplifiedRow) {
               this.drawSimplifiedRow(
                 context,
@@ -7867,8 +7920,50 @@
       return Math.min(this.meta.totalColumns, firstColumn + 0.5);
     }
 
+    rememberZoomWindow() {
+      const data = this.windowData;
+      if (!data?.rows || !this.windowDataCoversRange(this.viewStart, this.viewEnd)) return;
+      const { start, end } = this.visibleRows();
+      const previous = this.zoomFallback;
+      if (previous && previous.rowStart === start && previous.rows.length === end - start
+          && this.windowDataCoversRange(data.start, data.end, previous)) return;
+      // Keep just one screen of row references for a quick reversal. Count
+      // overlaid series separately and skip exceptionally large windows.
+      let pixels = 0;
+      for (let i = start; i < end; i++) {
+        const row = data.rows[i - data.rowStart];
+        if (!row) return;
+        pixels += data.width * (row.data?.series?.length || 1);
+        if (pixels > 196608) return;
+      }
+      this.zoomFallback = {
+        start: data.start, end: data.end, width: data.width, viewportKey: data.viewportKey,
+        rowStart: start, rows: data.rows.slice(start - data.rowStart, end - data.rowStart)
+      };
+    }
+
+    zoomFallbackForView() {
+      const data = this.zoomFallback;
+      if (!data || data.targetStart !== this.viewStart || data.targetEnd !== this.viewEnd
+          || !this.windowDataCoversRange(this.viewStart, this.viewEnd, data)
+          || data.end - data.start > 15 * (this.viewEnd - this.viewStart)) return null;
+      const { start, end } = this.visibleRows();
+      if (data.rowStart > start || data.rowStart + data.rows.length < end) return null;
+      const config = this.windowRequestConfig();
+      config.start = data.start;
+      config.end = data.end;
+      config.width = data.width;
+      if (this.windowRequestKey(config) !== data.viewportKey) {
+        this.zoomFallback = null;
+        return null;
+      }
+      return data;
+    }
+
     zoom(factor, anchorColumn) {
       this.pauseBackgroundWindowWork(180);
+      if (factor < 1) this.rememberZoomWindow();
+      if (this.zoomFallback) this.releaseZoomFallback();
       const span = this.viewEnd - this.viewStart;
       const minimum = Math.min(1, this.meta.totalColumns);
       const nextSpan = clamp(span * factor, minimum, this.meta.totalColumns);
@@ -7892,6 +7987,12 @@
       start = clamp(start, 0, Math.max(0, this.meta.totalColumns - nextSpan));
       this.viewStart = start;
       this.viewEnd = start + nextSpan;
+      // The trailing full-resolution request resets zoomPreview before
+      // it returns. Keep a fallback valid only for this exact zoom-out.
+      if (this.zoomFallback) {
+        this.zoomFallback.targetStart = factor > 1 ? this.viewStart : null;
+        this.zoomFallback.targetEnd = this.viewEnd;
+      }
       this.log('scope-view', {
         phase: 'zoom',
         anchor,
@@ -7912,7 +8013,7 @@
       // Refill before the viewport passes the prefetched rows' time bounds.
       const span = this.viewEnd - this.viewStart;
       if (zoomOut) {
-        // Four 1.25x wheel ticks fit inside three viewports.
+        // The headroom grows with density and the last refill's latency.
         const { start, end } = this.zoomOutRange(1);
         return !this.windowDataCoversRange(start, end);
       }
@@ -8357,7 +8458,12 @@
         await this.requestWindow(this.zoomPreview);
       } finally {
         this.interactiveWindowInFlight = false;
-        if (this.interactiveWindowQueued) this.scheduleInteractiveWindow();
+        if (this.interactiveWindowQueued) {
+          // Wheel events were already coalesced while the worker was busy.
+          // On a slow zoom-out, spend the next frame drawing, not waiting to fetch.
+          if (this.zoomPreview === 'out' && this.slowZoomOut) void this.flushInteractiveWindow();
+          else this.scheduleInteractiveWindow();
+        }
       }
     }
 
@@ -8934,30 +9040,16 @@
       }
     }
 
-    cursorReadoutOptions() {
-      const multiWaveHidden = this.transientFormulaState.multiWaveHidden;
-      if (this.cursorValueTargets.size === this.meta.rows.length) {
-        return { modes: this.modes, busFormats: this.busFormats, analogFormats: this.analogFormats, multiWaveHidden };
-      }
-      // Folded and filtered rows have no readout. A visible overlay still
-      // needs its source formats, even when the sources have no rows shown.
-      const rowIndices = Array.from(this.cursorValueTargets.keys());
-      const modes = {}, busFormats = {}, analogFormats = {};
-      for (const i of rowIndices) {
-        modes[i] = this.modes[i];
-        if (this.isMultiWaveRow(i)) Object.assign(analogFormats, this.multiWaveCursorFormats(i));
-        else if (modes[i] === 'analog') analogFormats[i] = this.analogFormats[i];
-        else busFormats[i] = this.busFormats[i];
-      }
-      return { rowIndices, modes, busFormats, analogFormats, multiWaveHidden };
-    }
-
     async updateCursorReadout() {
       if (!this.meta || !this.signalList) return;
       const sequence = ++this.cursorInspectSequence;
       const reference = this.readoutReference();
-      const options = reference && this.cursorReadoutOptions();
-      const signature = reference ? JSON.stringify([this.windowSessionRevision, reference, options]) : 'none';
+      const formats = reference && this.windowFormatSnapshot();
+      const multiWaveHidden = this.transientFormulaState.multiWaveHidden;
+      // Rebuilding the signal list already invalidates the readout signature.
+      const signature = reference
+        ? JSON.stringify([this.windowSessionRevision, reference, formats.formatRevision, multiWaveHidden])
+        : 'none';
       if (signature === this.cursorReadoutSignature) return;
       if (!reference) {
         this.cursorValueTargets.forEach((target) => {
@@ -8968,7 +9060,12 @@
         return;
       }
       try {
-        const result = await this.worker.call('inspect', { column: reference.column, ...options });
+        const targets = this.cursorValueTargets;
+        const rowIndices = targets.size === formats.rowCount ? undefined : Array.from(targets.keys());
+        const result = await this.worker.call('inspect', {
+          column: reference.column, rowIndices, multiWaveHidden,
+          ...this.windowRowFormats(formats, rowIndices || targets.keys())
+        });
         if (sequence !== this.cursorInspectSequence) return;
         result.rows.forEach((row) => {
           const target = this.cursorValueTargets.get(Number(row.index));
@@ -9977,9 +10074,9 @@
     createComparisonRenderer(meta, display, transientState) {
       const renderer = Object.assign(Object.create(ScopeView.prototype), {
         meta, modes: {}, busFormats: {}, analogFormats: {}, rowStyles: {}, rowHeights: [],
-        busTiles: this.busTiles,
+        busTiles: linuxChromium ? this.comparison?.busTiles : this.busTiles,
         analogStrip: this.analogStrip,
-        tileComparisonRuns: firefox,
+        tileComparisonRuns: preferBusTiles || linuxChromium,
         collapsedRows: new Set(),
         expandedArrayGroups: new Set(meta.rows.flatMap((row) => row.arrayGroup ? [row.arrayGroup.name] : [])),
         transientFormulaState: normalizeTransientFormulaState(transientState)

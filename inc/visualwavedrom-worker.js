@@ -17,6 +17,15 @@ function analyzeDocument(text) {
 
 self.addEventListener('message', (event) => {
   const message = event.data || {};
+  if (message.type === 'encode-wave-patch') {
+    try {
+      const body = new Blob([JSON.stringify(message.payload)], { type: 'application/json' });
+      self.postMessage({ body });
+    } catch (_error) {
+      self.postMessage({ body: null });
+    }
+    return;
+  }
   if (message.type !== 'analyze-document') return;
   try {
     const result = analyzeDocument(String(message.text == null ? '' : message.text));

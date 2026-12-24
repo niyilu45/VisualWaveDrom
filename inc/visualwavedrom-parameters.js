@@ -896,7 +896,8 @@
       const data = dataLabels(row);
       lane.querySelectorAll('[id^="wavelane_draw_"] > text').forEach((node, index) => {
         const context = renderWindow && renderWindow.rows && renderWindow.rows[Number(match[1])];
-        const fullIndex = context && context.dataIndices ? context.dataIndices[index] : index;
+        const localIndex = index + (node.parentNode.__vwdDataOffset || 0);
+        const fullIndex = context && context.dataIndices ? context.dataIndices[localIndex] : localIndex;
         bind(node, data[fullIndex]);
       });
     });
