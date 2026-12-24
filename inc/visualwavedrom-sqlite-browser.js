@@ -7,6 +7,7 @@
   const SNAPSHOT_KEY = 'active:' + encodeURIComponent(global.location.pathname || 'VisualWaveDrom.html');
   const LIBRARY_KEY_PREFIX = SNAPSHOT_KEY + ':library:';
   const CATALOG_KEY_PREFIX = SNAPSHOT_KEY + ':catalog:';
+  const FILE_STAMP_PREFIX = SNAPSHOT_KEY + ':disk:';
   const SQLITE_HEADER = 'SQLite format 3\0';
   const DOCUMENT_CHUNK_THRESHOLD = 256 * 1024;
   const DOCUMENT_CHUNK_SIZE = 64 * 1024;
@@ -155,9 +156,30 @@
     });
   }
 
-  function parseJson(value, fallback) {
+  // Read a File in bounded chunks; the exported Uint8Array is already in memory.
+  // The disk stamp must survive draft saves without persisting another SQLite copy.
+  async function fileStamp(data) {
+    const bytes = data instanceof Uint8Array;
+    const size = bytes ? data.byteLength : data.size;
+    const step = 4 * 1024 * 1024;
+    const parts = [String(size)];
+    for (let at = 0; at < size; at += step) {
+      const block = bytes ? data.subarray(at, at + step) : await data.slice(at, at + step).arrayBuffer();
+      const hash = await global.crypto.subtle.digest('SHA-256', block);
+      parts.push(btoa(String.fromCharCode(...new Uint8Array(hash))));
+    }
+    return parts.join(':');
+  }
+
+  function fileConflict(message) {
+    const error = new Error(message);
+    error.code = 'WAVE_FILE_CHANGED';
+    return error;
+  }
+
+  function parseJson(value, fallback, parse = JSON.parse) {
     try {
-      return JSON.parse(String(value == null ? '' : value));
+      return parse(String(value == null ? '' : value));
     } catch (_) {
       return fallback;
     }
@@ -338,7 +360,7 @@
       return row.library_id;
     }
 
-    libraryRow() {
+    libraryRow(includeParameters = true) {
       const row = this.query(`SELECT kind, version, library_id, updated_at, directories_json,
         root_documents_json, active_document_name, selected_directory_id
         FROM vwd_library WHERE singleton=1 LIMIT 1`)[0];
@@ -350,7 +372,7 @@
         updatedAt: String(row.updated_at || ''),
         directories: parseJson(row.directories_json, []),
         rootDocuments: parseJson(row.root_documents_json, []),
-        parameters: this.readParameters(),
+        parameters: includeParameters ? this.readParameters() : undefined,
         activeDocumentName: String(row.active_document_name || ''),
         selectedDirectoryId: String(row.selected_directory_id || 'nav-root')
       };
@@ -423,27 +445,46 @@
 
     readParameters() {
       const row = this.query('SELECT content FROM vwd_parameters WHERE singleton=1')[0];
-      return row ? parseJson(row.content, {}) : { revision: 0, directories: [], tables: [], presets: [] };
+      return row ? parseJson(row.content, {}, global.VisualWaveDromJsonBigData.parseParameterJson)
+        : { revision: 0, directories: [], tables: [], presets: [] };
     }
 
-    writeParameters(parameters) {
-      this.db.exec({ sql: 'INSERT INTO vwd_parameters(singleton,content) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET content=excluded.content',
-        bind: [JSON.stringify(parameters)] });
+    writeParameters(parameters, content = JSON.stringify(parameters)) {
+      this.db.exec({ sql: 'INSERT INTO vwd_parameters(singleton,content) VALUES(1,CAST(? AS TEXT)) ON CONFLICT(singleton) DO UPDATE SET content=excluded.content',
+        bind: [content] });
     }
 
-    updateParameters(parameters, expectedRevision) {
+    updateParameters(parameters, expectedRevision, content) {
       return this.transaction(() => {
-        const current = this.readParameters();
-        if (Number(current.revision || 0) !== expectedRevision) {
+        // Keep large catalog strings inside SQLite unless a conflict needs the full state.
+        const current = this.query("SELECT json_extract(content, '$.revision') AS revision FROM vwd_parameters WHERE singleton=1")[0];
+        if (Number(current?.revision || 0) !== expectedRevision) {
           const error = new Error('参数目录已被其他窗口修改，请重新加载后再修改');
-          error.parameters = current;
+          error.parameters = this.readParameters();
           throw error;
         }
         const next = Object.assign({}, parameters, { revision: expectedRevision + 1 });
-        this.writeParameters(next);
+        this.writeParameters(next, content);
         this.db.exec({ sql: 'UPDATE vwd_library SET updated_at=? WHERE singleton=1', bind: [new Date().toISOString()] });
         return next;
       });
+    }
+
+    async saveParameters(parameters, expectedRevision) {
+      const db = this.db;
+      const yieldToBrowser = async () => {
+        if (!document.hidden) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (this.db !== db) throw new Error('波形库已重新载入，请重试参数保存');
+      };
+      // Cooperate between the expensive steps, never inside a SQLite transaction.
+      const json = JSON.stringify({ ...parameters, revision: expectedRevision + 1 });
+      const large = json.length >= 256 * 1024;
+      const content = large ? new TextEncoder().encode(json) : json;
+      if (large) await yieldToBrowser();
+      const result = this.updateParameters(parameters, expectedRevision, content);
+      if (large) await yieldToBrowser();
+      await this.persist();
+      return result;
     }
 
     documentFromRow(row, summaryOnly, chunkContent) {
@@ -519,7 +560,7 @@
     }
 
     patchState(payload, options = {}) {
-      const library = this.libraryRow();
+      const library = this.libraryRow(false);
       if (payload.libraryId && payload.libraryId !== library.libraryId) throw new Error('波形库已切换');
       if (payload.expectedDirectoryState && (payload.directories || payload.rootDocuments)) {
         const layout = (value) => JSON.stringify([value.directories, value.rootDocuments]);
@@ -634,6 +675,47 @@
       return this.sqlite3.capi.sqlite3_js_db_export(this.db.pointer);
     }
 
+    async saveLinkedFile(bytes, newHandle = null) {
+      const handle = newHandle || this.fileHandle;
+      const key = FILE_STAMP_PREFIX + this.libraryId;
+      const previous = newHandle ? null : await readSnapshot(this.snapshotDatabase, key);
+      const changed = '原文件已被修改，未覆盖该文件。请使用“另存为”保留当前草稿。';
+      const occupied = '目标文件已存在，请选择新的文件名，避免覆盖其他波形库';
+      const before = await handle.getFile();
+      if (newHandle && before.size) throw new Error(occupied);
+      if (previous && previous.size !== before.size) throw fileConflict(changed);
+      const stamp = await fileStamp(bytes);
+      const current = newHandle ? null : await fileStamp(before);
+      if (!newHandle && current !== stamp && current !== previous?.stamp) {
+        throw fileConflict(previous ? changed : '无法确认原文件是否已修改，请使用“另存为”保留当前草稿。');
+      }
+      if (current !== stamp) {
+        const output = await handle.createWritable({ mode: 'exclusive' });
+        try {
+          await output.write(bytes);
+          // Writes are staged until close. Recheck after the picker and any slow
+          // I/O so a newly occupied Save As destination is protected as well.
+          const latest = await handle.getFile();
+          if (newHandle && latest.size) throw new Error(occupied);
+          if (!newHandle && (latest.size !== before.size || latest.lastModified !== before.lastModified)) {
+            throw fileConflict(changed);
+          }
+          if (!newHandle && await this.snapshotChanged()) {
+            throw new Error('其他窗口已更新此波形库，未覆盖原文件，请重新保存。');
+          }
+          await output.close();
+        } catch (error) {
+          await output.abort().catch(() => {});
+          throw error;
+        }
+      }
+      this.fileHandle = handle;
+      if (previous?.stamp !== stamp) {
+        try { await writeSnapshot(this.snapshotDatabase, { id: key, stamp, size: bytes.byteLength }); }
+        catch (_) { throw new Error('文件已保存到 ' + handle.name + '，但浏览器未能记录文件版本。'); }
+      }
+    }
+
     async importBytes(bytes, fileName, snapshot = null) {
       let data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
       let header = '';
@@ -669,7 +751,7 @@
           const chunked = this.query("SELECT name, content_length FROM vwd_documents WHERE content=''");
           chunked.forEach(row => this.readDocumentChunkContent(row, true));
         }
-        summary = this.readSummary();
+        summary = snapshot ? this.libraryRow(false) : this.readSummary();
       } finally {
         if (!summary) {
           this.db = previous;
@@ -794,10 +876,11 @@
     }
 
     persist(options) {
-      const summary = this.readSummary();
-      this.libraryId = summary.libraryId;
+      this.libraryId = this.validate();
+      const documentCount = this.query('SELECT COUNT(*) AS total FROM vwd_documents')[0].total;
       const bytes = this.exportBytes();
-      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       const record = {
         id: LIBRARY_KEY_PREFIX + this.libraryId,
         writeId: options?.write?.id || newLibraryId(),
@@ -812,7 +895,7 @@
         writeId: record.writeId,
         libraryId: this.libraryId,
         name: this.fileName,
-        documentCount: summary.documents.length,
+        documentCount,
         updatedAt: record.updatedAt
       }];
       if (options && options.makeActive) records.push({ id: SNAPSHOT_KEY, libraryId: this.libraryId });

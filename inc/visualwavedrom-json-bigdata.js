@@ -17,6 +17,35 @@
     return /\d{16}|\d[.eE]\d|\d[eE][+-]\d|-0\b/.test(text);
   }
 
+  // Short integers round-trip unchanged. Skip those samples and quoted wave
+  // strings, but inspect the whole number for decimals, exponents and -0.
+  function hasExactNumberToken(text, visit) {
+    // Batch adjacent short labels in compact arrays, stopping at the opening
+    // quote of the last string. Bound the batch so long wave strings and
+    // escaped labels still use indexOf. Numbers start at a JSON value boundary.
+    const token = /"(?:[^"\\]{0,16}","){0,32}|(?:^|[\s\[,:])(-?\d+(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+)|-?\d{16,}|-0\b)/g;
+    let found = false, match;
+    while ((match = token.exec(text))) {
+      const raw = match[1];
+      if (!raw) {
+        let at = token.lastIndex - 1;
+        while ((at = text.indexOf('"', at + 1)) !== -1) {
+          let pos = at;
+          while (text[pos - 1] === '\\') pos--;
+          if ((at - pos) % 2 === 0) break;
+        }
+        if (at < 0) break;
+        token.lastIndex = at + 1;
+        continue;
+      }
+      if (String(Number(raw)) === raw) continue;
+      if (!visit) return true;
+      found = true;
+      visit(raw, token.lastIndex - raw.length, token.lastIndex);
+    }
+    return found;
+  }
+
   function createWaveEditCodec(texts, incomingNumbers, reservedValues) {
     if (!incomingNumbers && !texts.some(mayContainExactNumbers)) return JSON;
     // NUL must be escaped in JSON. Pick an escape sequence absent from both
@@ -31,25 +60,12 @@
     if (incomingNumbers) chooseMarker();
     const protectedTexts = new Map();
     for (const text of texts) {
-      const token = /"|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g;
-      let result = '', start = 0, match;
-      while ((match = token.exec(text))) {
-        if (match[0] === '"') {
-          let end = token.lastIndex;
-          while (end < text.length) {
-            const ch = text[end++];
-            if (ch === '"') break;
-            if (ch === '\\') end++;
-          }
-          token.lastIndex = end;
-          continue;
-        }
-        const raw = match[0];
-        if (String(Number(raw)) === raw) continue;
+      let result = '', start = 0;
+      hasExactNumberToken(text, (raw, at, end) => {
         if (!start && !incomingNumbers && !protectedTexts.size) chooseMarker();
-        result += text.slice(start, match.index) + '"' + marker + raw + '"';
-        start = token.lastIndex;
-      }
+        result += text.slice(start, at) + '"' + marker + raw + '"';
+        start = end;
+      });
       if (start) protectedTexts.set(text, result + text.slice(start));
     }
     if (!protectedTexts.size && !incomingNumbers) return JSON;
@@ -60,10 +76,10 @@
       numberText(value) {
         return typeof value === 'string' && value.startsWith(prefix) ? value.slice(prefix.length) : null;
       },
-      parse(text, releaseText = false) {
-        if (!protectedTexts.has(text)) return JSON.parse(text);
+      parse(text, releaseText = false, reviver) {
+        if (!protectedTexts.has(text)) return JSON.parse(text, reviver);
         JSON.parse(text); // Validate the original tokens before quoting them.
-        const result = JSON.parse(protectedTexts.get(text));
+        const result = JSON.parse(protectedTexts.get(text), reviver);
         if (releaseText) protectedTexts.delete(text);
         return result;
       },
@@ -71,6 +87,17 @@
         return JSON.stringify(value, replacer, space).replace(restore, '$1');
       }
     };
+  }
+
+  // Parameter values are editable text, but revisions and other metadata are numbers.
+  function parseParameterJson(text) {
+    const codec = createWaveEditCodec([text]);
+    if (codec === JSON) return JSON.parse(text);
+    return codec.parse(text, true, (key, value) => {
+      const raw = codec.numberText(value);
+      if (raw === null) return value;
+      return key === 'val' ? raw : Number(raw);
+    });
   }
 
   function isObject(value) {
@@ -808,7 +835,9 @@
     VIEW_METADATA_KEY: VIEW_METADATA_KEY,
     ChunkedText: ChunkedText,
     createWaveEditCodec,
+    parseParameterJson,
     mayContainExactNumbers,
+    hasExactNumberToken,
     applyOperationPatch: applyOperationPatch,
     createReverseOperationPatch: createReverseOperationPatch,
     createSummaryDocument: createSummaryDocument,

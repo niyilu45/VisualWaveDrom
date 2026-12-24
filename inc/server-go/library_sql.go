@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // A draft reference names tables inside operations.sqlite, not a disk file.
@@ -104,7 +106,108 @@ func (s *sqliteStore) copyLibrary(source, target string) error {
 	return s.copyLibraryWithIdentity(source, target, "")
 }
 
+// Only schema constants are passed here. During a save, synchronize by key and
+// content: revisions alone cannot detect restored or externally changed rows.
+func copyLibraryRows(tx *sql.Tx, target, source, keys, fields, identity string, incremental bool) error {
+	remove := "DELETE FROM " + target
+	if incremental && source != "" {
+		match := "src." + strings.ReplaceAll(keys, ",", ",src.")
+		matchDst := "dst." + strings.ReplaceAll(keys, ",", ",dst.")
+		remove += " AS dst WHERE NOT EXISTS (SELECT 1 FROM " + source + " AS src WHERE (" + match + ")=(" + matchDst + ")"
+		if target == "main.vwd_parameters" {
+			// Resizing a large SQLite record via UPDATE can allocate a second
+			// overflow chain. Free the old one first so the pages are reused.
+			remove += " AND octet_length(src.content)=octet_length(dst.content)"
+		}
+		remove += ")"
+	}
+	if _, err := tx.Exec(remove); err != nil || source == "" {
+		return err
+	}
+	columns := keys + "," + fields
+	projection := columns
+	var args []any
+	if identity != "" && strings.HasSuffix(target, "vwd_library") {
+		// Compare the intended ID, not the path alias used by an open window.
+		projection = strings.Replace(columns, ",library_id,", ",?,", 1)
+		args = append(args, identity)
+	}
+	query := "INSERT INTO " + target + " (" + columns + ") SELECT " + projection + " FROM " + source
+	if incremental {
+		values := "excluded." + strings.ReplaceAll(fields, ",", ",excluded.")
+		query += " WHERE true ON CONFLICT(" + keys + ") DO UPDATE SET (" + fields + ")=(" + values + ")" +
+			" WHERE (" + fields + ") IS NOT (" + values + ")"
+	}
+	_, err := tx.Exec(query, args...)
+	return err
+}
+
 func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) error {
+	return s.transferLibrary(source, target, identity, false)
+}
+
+var errLibraryChanged = errors.New("其他服务已保存或替换此波形库，当前草稿未覆盖原文件。请使用“另存为”保留本次修改。")
+
+// Keep the original disk identity (not the external path alias) and timestamp
+// in operations.sqlite. Both databases are locked by the same transaction.
+func ensureDraftBase(tx *sql.Tx, base string) error {
+	_, err := tx.Exec("CREATE TABLE IF NOT EXISTS " + base + " (library_id TEXT NOT NULL, updated_at TEXT NOT NULL)")
+	return err
+}
+
+func checkDraftBase(tx *sql.Tx, base string) error {
+	if err := ensureDraftBase(tx, base); err != nil {
+		return err
+	}
+	var matches bool
+	err := tx.QueryRow(`SELECT
+		(NOT EXISTS (SELECT 1 FROM main.vwd_library) AND NOT EXISTS (SELECT 1 FROM ` + base + `))
+		OR EXISTS (SELECT 1 FROM main.vwd_library JOIN ` + base + ` USING (library_id,updated_at))`).Scan(&matches)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errLibraryChanged
+	}
+	return nil
+}
+
+func recordDraftBase(tx *sql.Tx, base, draft string) error {
+	disk := "incoming.vwd_library"
+	if draft == "" {
+		if err := ensureDraftBase(tx, base); err != nil {
+			return err
+		}
+	} else {
+		disk = "main.vwd_library"
+		var changes int64
+		if err := tx.QueryRow("SELECT total_changes()").Scan(&changes); err != nil || changes == 0 {
+			return err
+		}
+		// Editing in the same millisecond or restoring an older revision must
+		// still advance the stamp. Keep repeat saves from changing it again.
+		var previous string
+		if err := tx.QueryRow("SELECT COALESCE((SELECT updated_at FROM " + base + "), '')").Scan(&previous); err != nil {
+			return err
+		}
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		if last, err := time.Parse(time.RFC3339Nano, previous); err == nil && !now.After(last) {
+			now = last.UTC().Add(time.Millisecond)
+		}
+		stamp := now.Format("2006-01-02T15:04:05.000Z")
+		for _, table := range []string{disk, draft} {
+			if _, err := tx.Exec("UPDATE "+table+" SET updated_at=? WHERE singleton=1", stamp); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec("DELETE FROM " + base + "; INSERT INTO " + base + " SELECT library_id,updated_at FROM " + disk + " WHERE singleton=1")
+	return err
+}
+
+// Only opening a disk library and committing back to that same path track a
+// base. Save As, legacy migration and ordinary copies do not change the base.
+func (s *sqliteStore) transferLibrary(source, target, identity string, trackBase bool) error {
 	if err := s.ensureSchema(target); err != nil {
 		return err
 	}
@@ -113,14 +216,17 @@ func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) e
 		return err
 	}
 	defer db.Close()
-	if _, err = db.Exec(parameterSchemaSQL); err != nil {
-		return err
-	}
 	sourceFile, sourcePrefix := libraryLocation(source)
 	if _, err = db.DB.Exec("ATTACH DATABASE ? AS incoming", sourceFile); err != nil {
 		return err
 	}
 	defer db.DB.Exec("DETACH DATABASE incoming")
+	if sourcePrefix != "" && runtime.GOOS == "linux" {
+		// Map only our own draft. Keep recently compared pages available
+		// for chunk validation on mounted drives until this connection closes.
+		_, _ = db.DB.Exec("PRAGMA incoming.mmap_size=1073741824")
+		_, _ = db.DB.Exec("PRAGMA main.cache_size=-24576")
+	}
 	var hasParameters int
 	if err = db.DB.QueryRow("SELECT COUNT(*) FROM incoming.sqlite_master WHERE type='table' AND name=?", sourcePrefix+"vwd_parameters").Scan(&hasParameters); err != nil {
 		return err
@@ -138,38 +244,34 @@ func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) e
 		return err
 	}
 	defer tx.Rollback()
+	incremental := sourcePrefix != "" && db.prefix == ""
+	base := "incoming." + sourcePrefix + "vwd_source_base"
+	if trackBase && incremental {
+		if err = checkDraftBase(tx, base); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(librarySQL(parameterSchemaSQL, db.prefix)); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(librarySQL(documentClockSQL, db.prefix)); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("DELETE FROM main." + db.prefix + "vwd_document_clock"); err != nil {
-		return err
-	}
-	if hasClock != 0 {
-		if _, err = tx.Exec("INSERT INTO main." + db.prefix + "vwd_document_clock SELECT singleton,min_revision FROM incoming." + sourcePrefix + "vwd_document_clock"); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec("DELETE FROM main." + db.prefix + "vwd_parameters"); err != nil {
-		return err
-	}
-	if hasParameters != 0 {
-		if _, err = tx.Exec("INSERT INTO main." + db.prefix + "vwd_parameters SELECT * FROM incoming." + sourcePrefix + "vwd_parameters"); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec("DELETE FROM main." + db.prefix + "vwd_documents; DELETE FROM main." + db.prefix + "vwd_library;"); err != nil {
-		return err
-	}
-	for _, item := range []struct{ table, columns string }{
-		{"vwd_library", "singleton,kind,version,library_id,updated_at,directories_json,root_documents_json,active_document_name,selected_directory_id"},
-		{"vwd_documents", "name,sort_order,content,hscale,wave_edit_mode,revision,saved_at,title_cache,description_cache,content_length,extra_json"},
-		{"vwd_document_chunks", "document_name,chunk_index,content_chunk"},
+	for _, item := range []struct {
+		table, keys, fields string
+		present             bool
+	}{
+		{"vwd_document_clock", "singleton", "min_revision", hasClock != 0},
+		{"vwd_parameters", "singleton", "content", hasParameters != 0},
+		{"vwd_library", "singleton", "kind,version,library_id,updated_at,directories_json,root_documents_json,active_document_name,selected_directory_id", true},
+		{"vwd_documents", "name", "sort_order,content,hscale,wave_edit_mode,revision,saved_at,title_cache,description_cache,content_length,extra_json", true},
+		{"vwd_document_chunks", "document_name,chunk_index", "content_chunk", hasChunks != 0},
 	} {
-		if item.table == "vwd_document_chunks" && hasChunks == 0 {
-			continue
+		incoming := ""
+		if item.present {
+			incoming = "incoming." + sourcePrefix + item.table
 		}
-		query := "INSERT INTO main." + db.prefix + item.table + " (" + item.columns + ") SELECT " + item.columns + " FROM incoming." + sourcePrefix + item.table
-		if _, err = tx.Exec(query); err != nil {
+		if err = copyLibraryRows(tx, "main."+db.prefix+item.table, incoming, item.keys, item.fields, identity, incremental); err != nil {
 			return err
 		}
 	}
@@ -178,8 +280,13 @@ func (s *sqliteStore) copyLibraryWithIdentity(source, target, identity string) e
 	if err = validateCopiedDocuments(&libraryTx{Tx: tx, prefix: db.prefix}); err != nil {
 		return err
 	}
-	if identity != "" {
-		if _, err = tx.Exec("UPDATE main."+db.prefix+"vwd_library SET library_id=? WHERE singleton=1", identity); err != nil {
+	if trackBase && db.prefix != "" {
+		if err = recordDraftBase(tx, "main."+db.prefix+"vwd_source_base", ""); err != nil {
+			return err
+		}
+	}
+	if trackBase && incremental {
+		if err = recordDraftBase(tx, base, "incoming."+sourcePrefix+"vwd_library"); err != nil {
 			return err
 		}
 	}

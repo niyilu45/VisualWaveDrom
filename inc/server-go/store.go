@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -231,6 +232,11 @@ func (s *sqliteStore) ensureSchema(filePath string) error {
 	}
 	defer db.Close()
 	schema := schemaSQL
+	if runtime.GOOS == "linux" && prefix == "" {
+		// Match the draft page size to reduce small mounted-drive writes.
+		// SQLite ignores this for populated databases without a VACUUM.
+		schema = "PRAGMA page_size=32768;\n" + schema
+	}
 	if prefix != "" {
 		schema = strings.ReplaceAll(schema, "synchronous=NORMAL", "synchronous=FULL")
 	}

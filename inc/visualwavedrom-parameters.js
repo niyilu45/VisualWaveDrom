@@ -7,6 +7,21 @@
   const dataTokenPattern = new RegExp('(?:' + tokenPattern.source + '|\\S)+', 'g');
   const numericPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
   const clone = (value) => JSON.parse(JSON.stringify(value));
+  // Row strings are immutable. Snapshot the editable objects without encoding
+  // all descriptions into one large JSON string on every blur.
+  function catalogSnapshot(source) {
+    const { tables, ...metadata } = source;
+    return { ...clone(metadata), tables: tables.map(({ rows, ...table }) => ({
+      ...clone(table),
+      rows: rows.map((row) => {
+        const copy = { ...row };
+        for (const key of Object.keys(copy)) {
+          if (copy[key] && typeof copy[key] === 'object') copy[key] = clone(copy[key]);
+        }
+        return copy;
+      })
+    })) };
+  }
   const matrix = global.VWDParameterMatrix;
   const empty = () => ({ revision: 0, directories: [], tables: [], presets: [] });
   let catalog = empty(), libraryId = '', bridge = null, generation = 0;
@@ -1020,7 +1035,7 @@
   function parseClipboard(value, type, allowRows) {
     if (!value || value.length > 8 * 1024 * 1024) throw new Error('剪贴板为空或参数内容过大');
     let payload;
-    try { payload = JSON.parse(value); } catch (_) { throw new Error('剪贴板中不是参数表或参数行'); }
+    try { payload = global.VisualWaveDromJsonBigData.parseParameterJson(value); } catch (_) { throw new Error('剪贴板中不是参数表或参数行'); }
     if (!payload || payload.kind !== clipboardKind || payload.version !== 1
         || (payload.type !== type && !(allowRows && payload.type === 'row'))) {
       throw new Error(type === 'table' ? '请先复制一张参数表或选中的参数行' : '请先复制参数行');
@@ -1062,6 +1077,10 @@
     if (node) node.focus({ preventScroll: true });
   }
   function captureParameterFocus(input) {
+    if (input?.matches('.parameter-column-filter')) {
+      return { filter: input.dataset.filter, start: input.selectionStart, end: input.selectionEnd,
+        direction: input.selectionDirection, left: input.scrollLeft };
+    }
     if (!input?.matches('[data-parameter-field]')) return null;
     const line = input.closest('tr');
     return {
@@ -1075,21 +1094,53 @@
       left: input.scrollLeft, top: input.scrollTop
     };
   }
-  function restoreParameterFocus(container, saved) {
+  function findParameterInput(container, saved) {
     if (!container || !saved) return;
+    if (saved.filter) return container.querySelector('.parameter-column-filter[data-filter="' + saved.filter + '"]');
     activeMatrixView?.restore(saved);
     const fields = [...container.querySelectorAll('[data-parameter-field]')].filter((input) =>
       input.dataset.parameterField === saved.field && input.dataset.referenceSourceId === saved.source
       && input.closest('.parameter-reference-section')?.dataset.referenceId === saved.section
       && !input.closest('[hidden]'));
-    const input = fields.find((node) => (node.dataset.parameterRowId || node.dataset.referenceRowId) === saved.row)
+    return fields.find((node) => (node.dataset.parameterRowId || node.dataset.referenceRowId) === saved.row)
       || (saved.draft && fields.find((node) => node.closest('.parameter-append-row')));
+  }
+  function restoreParameterFocus(container, saved) {
+    const input = findParameterInput(container, saved);
     if (!input) return;
     const folded = input.closest('details:not([open])');
     if (folded) folded.open = true;
     input.focus({ preventScroll: true });
     if (typeof saved.start === 'number') input.setSelectionRange(saved.start, saved.all ? input.value.length : saved.end, saved.direction);
-    input.scrollLeft = saved.left; input.scrollTop = saved.top;
+    input.scrollLeft = saved.left; input.scrollTop = saved.top || 0;
+  }
+  function parameterScrollAnchor(scroll) {
+    if (!scroll?.scrollTop) return;
+    const rect = scroll.getBoundingClientRect();
+    if (!rect.height) return;
+    let line = document.activeElement?.closest('tbody tr');
+    const pos = line?.getBoundingClientRect();
+    if (!line || !scroll.contains(line) || pos.bottom <= rect.top || pos.top >= rect.bottom) {
+      line = document.elementFromPoint(rect.left + scroll.clientWidth / 2, rect.top + scroll.clientHeight / 2)?.closest('tbody tr');
+    }
+    if (!line || !scroll.contains(line)) return;
+    const field = captureParameterFocus(line.querySelector('[data-parameter-field]'));
+    if (field && !field.draft) return { field, offset: line.getBoundingClientRect().top - rect.top };
+  }
+  function restoreParameterAnchor(scroll, anchor) {
+    if (!scroll || !anchor) return;
+    const line = findParameterInput(scroll, anchor.field)?.closest('tr');
+    if (!line || !line.getClientRects().length) return;
+    const align = () => {
+      scroll.scrollTop += line.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.offset;
+    };
+    align();
+    // The new grid measures wrapped descriptions on its first frame.
+    // Do not fight a newer scroll gesture while those heights are settling.
+    const top = scroll.scrollTop;
+    requestAnimationFrame(() => {
+      if (scroll.scrollTop === top && line.isConnected && line.getClientRects().length) align();
+    });
   }
   function revealPastedRow(handle, scroller) {
     if (!handle || !scroller) return;
@@ -1212,11 +1263,11 @@
     if (trimmed !== table.rows) patches.push({ target: table, field: 'rows', value: trimmed, sourceTableId: table.id });
     return patches;
   }
-  function commitParameterCell() {
+  function commitParameterCell(undoing = false) {
     const edit = activeCellEdit;
     if (!edit) return false;
     activeCellEdit = null;
-    if (edit.commit) { edit.commit(); notifyParameterHistory(); return true; }
+    if (edit.commit) { edit.commit(undoing); notifyParameterHistory(); return true; }
     const { table, row, field, input, refresh, isAppendRow } = edit;
     if (!catalog.tables.includes(table) || (!isAppendRow && !table.rows.includes(row))
       || String(row[field] ?? '') === input.value) return false;
@@ -1224,13 +1275,13 @@
     if (!patches.length) { input.value = ''; notifyParameterHistory(); return false; }
     if (patches.length > 1) {
       patchMatrix(table, patches);
-      refresh();
+      if (!undoing) refresh();
       return true;
     }
     recordParameterHistory({ kind: 'row-edit', tableId: table.id, row, field,
       before: row[field], beforePresent: Object.prototype.hasOwnProperty.call(row, field), after: input.value });
-    row[field] = input.value; changed(false);
-    refresh();
+    row[field] = input.value;
+    if (!undoing) { changed(false); refresh(); }
     return true;
   }
   function patchMatrix(table, patches, render) {
@@ -1516,9 +1567,37 @@
     // The inverse must restore the actual list, not the stale history snapshot.
     patch[from] = current;
   }
+  function refreshFocusedHistoryCell(tableId, change) {
+    const input = document.activeElement;
+    const row = change.row || change.target;
+    if (tableId !== selectedTable || !activeMatrixView || !input?.matches('[data-parameter-field]')
+        || change.field !== input.dataset.parameterField
+        || (change.sourceTableId || tableId) !== (input.dataset.referenceSourceId || tableId)
+        || row.id !== (input.dataset.referenceRowId || input.dataset.parameterRowId)) return false;
+
+    // Replacing the grid discards focus and all measured multiline row heights.
+    // Anchor the caret to the unchanged suffix, including an empty suffix at EOF.
+    const tail = input.value.slice(input.selectionStart);
+    const start = input.selectionStart;
+    changed(false, true);
+    input.value = String(row[change.field] ?? '');
+    const caret = input.value.endsWith(tail) ? input.value.length - tail.length : Math.min(start, input.value.length);
+    input.setSelectionRange(caret, caret);
+    global.VWDParameterMatrixView.resizeTextareas([input]);
+    if (change.field === 'val') input.dispatchEvent(new Event('vwd-refresh-formula'));
+    activeMatrixView.refreshCell();
+    return true;
+  }
   function applyParameterHistory(redo) {
     if (activePage !== 'parameters' || modal || catalogLoadError) return false;
-    commitParameterCell();
+    if (activeCellEdit) {
+      if (redo) return false;
+      const previous = parameterUndoStack.at(-1);
+      // A rejected edit creates no history. Never undo an earlier, unrelated
+      // change, or recalculate the whole grid for a transient draft.
+      commitParameterCell(true);
+      if (parameterUndoStack.at(-1) === previous) return true;
+    }
     const from = redo ? parameterRedoStack : parameterUndoStack, to = redo ? parameterUndoStack : parameterRedoStack;
     const entry = from[from.length - 1]; if (!entry) return false;
     if (entry.kind === 'tree-move') {
@@ -1541,7 +1620,9 @@
         if (redo ? patch.present : patch.beforePresent) patch.target[patch.field] = redo ? patch.value : patch.before;
         else delete patch.target[patch.field];
       });
-      from.pop(); to.push(entry); selectedTable = table.id;
+      from.pop(); to.push(entry);
+      if (entry.changes.length === 1 && refreshFocusedHistoryCell(table.id, entry.changes[0])) return true;
+      selectedTable = table.id;
       changed(true, true);
       const next = $('parameter-workspace').querySelector('.parameter-grid-scroll');
       if (next) { next.scrollLeft = position[0]; next.scrollTop = position[1]; }
@@ -1600,6 +1681,7 @@
       if (redo || entry.beforePresent) entry.row[entry.field] = redo ? entry.after : entry.before;
       else delete entry.row[entry.field];
       from.pop(); to.push(entry);
+      if (refreshFocusedHistoryCell(table.id, entry)) return true;
       finishRowHistory(table, entry.row, scroller ? scroller.scrollTop : 0, true);
       if (editingCell) {
         const input = $('parameter-workspace').querySelector('tr.selected [data-parameter-field="' + entry.field + '"]');
@@ -1659,10 +1741,8 @@
   }
   function tomlText(value) {
     const text = String(value);
-    for (const character of text) {
-      const point = character.codePointAt(0);
-      if (point >= 0xd800 && point <= 0xdfff) throw new Error('文本包含无效的 Unicode 字符');
-    }
+    // In Unicode mode a valid surrogate pair is one non-BMP character.
+    if (/[\ud800-\udfff]/u.test(text)) throw new Error('文本包含无效的 Unicode 字符');
     return text;
   }
   function tomlString(value) { return JSON.stringify(tomlText(value)).replace(/\u007f/g, '\\u007f'); }
@@ -1682,13 +1762,25 @@
     }
     return tomlString(value);
   }
-  function parameterTableToml(table, includeDescriptions = false) {
-    const lines = [tomlComment('参数表：' + table.name), ''];
+  async function parameterTableToml(table, includeDescriptions, maxBytes) {
+    const chunks = [], lines = [tomlComment('参数表：' + table.name), ''];
     const names = parameterNameCounts(table.rows), source = { parameterTables: [table.id] };
-    const context = { stack: [], values: new Map() };
-    let count = 0;
-    table.rows.forEach((row, index) => {
-      if (isEmptyParameterRow(row)) return;
+    const context = { stack: [], values: new Map(), tables: new Map([[table.id, table]]) };
+    let count = 0, size = 0, bytes = 0, started = performance.now();
+    function flushChunk() {
+      const part = new Blob([lines.join('\n')]);
+      bytes += part.size;
+      if (bytes > maxBytes) throw new Error('展开后的 TOML 超过 128 MiB，请减少变量或取消导出说明');
+      chunks.push(part);
+      // Preserve the separator between the last entry and the next chunk.
+      lines.length = 0;
+      lines.push('');
+      size = 0;
+    }
+    for (let index = 0; index < table.rows.length; index++) {
+      const row = table.rows[index];
+      if (isEmptyParameterRow(row)) continue;
+      const from = lines.length;
       try {
         const name = String(row.name ?? '');
         const nameError = parameterRowNameError(row, names);
@@ -1700,8 +1792,17 @@
         const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name);
         lines.push(key + ' = ' + (result.symbolic ? tomlString(result.val) : tomlValue(result.val)), ''); count++;
       } catch (error) { throw new Error('第 ' + (index + 1) + ' 行：' + error.message); }
-    });
-    return { text: lines.join('\n'), count };
+      for (let i = from; i < lines.length; i++) size += lines[i].length + 1;
+      // A small catalog can expand into many MiB when formulas reuse long values.
+      if (size >= 256 * 1024) flushChunk();
+      if (performance.now() - started >= 8) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        started = performance.now();
+      }
+    }
+    if (!chunks.length) return { content: lines.join('\n'), count };
+    if (size) flushChunk();
+    return { content: new Blob(chunks, { type: 'application/toml;charset=utf-8' }), count };
   }
   function tomlFilenameWithUnderscores(path) {
     const start = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
@@ -1840,11 +1941,15 @@
           if (pendingCatalog) rebasePendingCatalog();
           const current = effectiveTable(tableId);
           if (!current) throw new Error('目标参数表已变化，请关闭后重新导出');
-          const result = parameterTableToml(current, descriptions.checked);
+          const revision = generation;
+          const result = await parameterTableToml(current, descriptions.checked, serviceMode ? 128 * 1024 * 1024 : Infinity);
+          if (identity !== libraryId || revision !== generation || pendingCatalog || closed) {
+            throw new Error('参数表已更新，请重新导出');
+          }
           const output = replaceSpaces.checked ? tomlFilenameWithUnderscores(target) : target;
           let savedPath = output;
           if (serviceMode) {
-            const response = await bridge.tomlExportRequest({ action: 'save', path: output, content: result.text,
+            const response = await bridge.tomlExportRequest({ action: 'save', path: output, content: result.content,
               replaceSpaces: replaceSpaces.checked, overwrite: overwrite.checked || confirmedPath === output });
             if (response.requiresOverwrite) {
               error.textContent = '目标文件已存在：' + response.path;
@@ -1853,7 +1958,7 @@
             if (!response.path) throw new Error('服务未返回保存路径，请重启 BAT / SH 后重试');
             savedPath = response.path;
           } else {
-            const blob = new Blob([result.text], { type: 'application/toml;charset=utf-8' });
+            const blob = result.content instanceof Blob ? result.content : new Blob([result.content], { type: 'application/toml;charset=utf-8' });
             if (canPick) {
               const handle = await global.showSaveFilePicker({ id: 'vwd-parameter-toml', suggestedName: output,
                 types: [{ description: 'TOML 参数表', accept: { 'application/toml': ['.toml'] } }] });
@@ -1928,6 +2033,30 @@
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
     const keys = Object.keys(a);
     return keys.length === Object.keys(b).length && keys.every((key) => matrix.own(b, key) && sameParameterValue(a[key], b[key]));
+  }
+  // Only send fields when the complete catalog shape still matches the saved
+  // revision. Moves, insertions, removals and updates to metadata use a full save.
+  function parameterRowEdits(base, next) {
+    if (!base || base.revision !== next.revision || base.tables.length !== next.tables.length
+        || !sameParameterValue({ ...base, tables: null }, { ...next, tables: null })) return null;
+    const edits = [];
+    for (let table = 0; table < next.tables.length; table++) {
+      const prev = base.tables[table], current = next.tables[table];
+      if (prev.rows.length !== current.rows.length
+          || !sameParameterValue({ ...prev, rows: null }, { ...current, rows: null })) return null;
+      for (let row = 0; row < current.rows.length; row++) {
+        const before = prev.rows[row], after = current.rows[row];
+        if (sameParameterValue(before, after)) continue;
+        if (before.id !== after.id || edits.length >= 512) return null;
+        const fields = {};
+        for (const key of parameterFields) {
+          if (before[key] !== after[key] && after[key] !== undefined) fields[key] = after[key];
+        }
+        if (!sameParameterValue({ ...before, ...fields }, after)) return null;
+        edits.push({ table, tableId: current.id, row, rowId: after.id, fields });
+      }
+    }
+    return edits.length ? edits : null;
   }
   function mergeParameterFields(base, local, remote, tableName) {
     const merged = { ...remote };
@@ -2017,12 +2146,23 @@
     const scroll = workspace?.querySelector('.parameter-grid-scroll');
     const focus = captureParameterFocus(document.activeElement);
     const position = scroll && [scroll.scrollLeft, scroll.scrollTop];
+    // Field-only merges keep the row objects alive. Preserve their measured
+    // heights, selections and native input focus instead of replacing the grid.
+    const reuseGrid = activeMatrixView && scroll && !replaced.size && next.tables.length === catalog.tables.length;
+    const anchor = !reuseGrid && parameterScrollAnchor(scroll);
     Object.assign(catalog, next, { revision: incoming.revision });
-    syncedCatalog = clone(incoming); pendingCatalog = null;
-    invalidate(); renderTree(); renderTable();
+    syncedCatalog = catalogSnapshot(incoming); pendingCatalog = null;
+    invalidate(); renderTree();
+    if (reuseGrid) {
+      if (remoteFields.size) activeMatrixView.refreshCell(remoteFields);
+      notifyParameterHistory();
+      return true;
+    }
+    renderTable();
     const nextScroll = workspace?.querySelector('.parameter-grid-scroll');
     if (nextScroll && position) { nextScroll.scrollLeft = position[0]; nextScroll.scrollTop = position[1]; }
     restoreParameterFocus(nextScroll, focus);
+    restoreParameterAnchor(nextScroll, anchor);
     return true;
   }
   function closeParameterModal(overlay) {
@@ -2039,7 +2179,7 @@
   }
   function acceptParameterSave(saved, at) {
     catalog.revision = saved.revision; savedGeneration = at; failure = '';
-    syncedCatalog = clone(saved);
+    syncedCatalog = catalogSnapshot(saved);
     if (channel) channel.postMessage({ libraryId, catalog: saved });
     // Some file:// tabs share IndexedDB and storage events, but not BroadcastChannel.
     if (global.location.protocol === 'file:') {
@@ -2077,10 +2217,11 @@
     else if (pendingCatalog && activeCellEdit) return;
     if (dirty === savedGeneration) return;
     const at = dirty, identity = libraryId;
-    const value = clone(catalog);
+    const value = catalogSnapshot(catalog);
     saving = (async () => {
       validate(value);
-      const saved = await bridge.save(value, value.revision);
+      const edits = bridge.supportsRowEdits && parameterRowEdits(syncedCatalog, value);
+      const saved = await bridge.save(value, value.revision, edits);
       if (identity !== libraryId) throw new Error('保存期间波形库已切换');
       acceptParameterSave(saved, at);
       status('已保存到工作库');
@@ -2110,7 +2251,7 @@
     if (sameContent) catalog.revision = next.revision;
     else { catalog = next; parameterUndoStack = []; parameterRedoStack = []; }
     libraryId = identity || '';
-    syncedCatalog = clone(next); pendingCatalog = null;
+    syncedCatalog = catalogSnapshot(next); pendingCatalog = null;
     dirty = savedGeneration = 0; failure = '';
     if (catalogLoadError) { parameterUndoStack = []; parameterRedoStack = []; }
     if (!catalog.tables.some((table) => table.id === selectedTable)) selectedTable = '';
@@ -2340,6 +2481,12 @@
     if (table || !standaloneTableId) {
       const undo = button('撤销', () => applyParameterHistory(false), 'undo'); undo.id = 'parameter-single-undo';
       const redo = button('重做', () => applyParameterHistory(true), 'redo'); redo.id = 'parameter-single-redo';
+      // Blur would commit or reject the draft before click sees it.
+      for (const control of [undo, redo]) {
+        control.addEventListener('mousedown', (event) => {
+          if (event.button === 0 && document.activeElement?.matches('[data-parameter-field]')) event.preventDefault();
+        });
+      }
       toolbar.append(undo, redo);
     }
     const saveLibrary = button('保存波形库', async () => {
@@ -2378,6 +2525,7 @@
       const th = element('th'); th.scope = 'col'; th.append(element('span', 'parameter-column-label', label));
       if (field !== 'description') {
         const input = element('input', 'parameter-column-filter');
+        input.dataset.filter = field;
         input.type = 'search'; input.value = rowFilters[field]; input.spellcheck = false;
         input.placeholder = field === 'name' ? '筛选变量名' : '筛选变量值'; input.setAttribute('aria-label', input.placeholder);
         input.addEventListener('input', () => { rowFilters[field] = input.value; applyFilters(); });
@@ -2516,7 +2664,28 @@
       });
       if (matrixView) matrixView.refresh();
     }
-    function refreshCommittedCell() {
+    function refreshRemoteInputs(fields) {
+      const focused = document.activeElement;
+      const focus = captureParameterFocus(focused);
+      // Computed values and reference rows are repainted by refreshValues.
+      for (const view of rowViews) {
+        if (!view.inputs || !fields.has(view.row)) continue;
+        for (const field of fields.get(view.row)) {
+          const input = view.inputs[field];
+          if (field !== 'val' && input !== focused) input.value = matrix.raw(view.row[field]);
+        }
+      }
+      if (!focus?.field || focus.draft || !scroller.contains(focused)) return;
+      const source = focus.source ? matrix.owner(catalog.tables, focus.source) : table;
+      const row = source?.rows.find((item) => item.id === focus.row);
+      if (fields.get(row)?.includes(focus.field)) {
+        focused.value = matrix.raw(row[focus.field]);
+        restoreParameterFocus(scroller, focus);
+      }
+      if (focus.field === 'val') focused.dispatchEvent(new Event('vwd-refresh-formula'));
+    }
+    function refreshCommittedCell(remoteFields) {
+      if (remoteFields) refreshRemoteInputs(remoteFields);
       const rowsChanged = syncAppendRow();
       refreshValues();
       if (rowsChanged || rowFilters.name || rowFilters.val) applyFilters();
@@ -2767,9 +2936,13 @@
       formulaReferenceTokens,
       editSource: (source, row, field, input, original, path, draft) => {
         if (activeCellEdit && activeCellEdit.input !== input) commitParameterCell();
-        activeCellEdit = input.value === original ? null : { input, original, commit: () => {
+        activeCellEdit = input.value === original ? null : { input, original, commit: (undoing) => {
           if (!catalog.tables.includes(source) || (!draft && !source.rows.includes(row))) { status('源参数已变化，请重新编辑', true); return; }
-          if (draft && field !== 'name') { row[field] = input.value; return; }
+          if (draft && field !== 'name') {
+            if (undoing) input.value = original;
+            else row[field] = input.value;
+            return;
+          }
           if (draft && !input.value.trim()) { input.value = ''; return; }
           if (!draft && field === 'name' && !input.value.trim()
               && !isEmptyParameterRow(Object.assign({}, row, { name: '' }))) {
@@ -2781,7 +2954,7 @@
           if (draft) patches.push(...referenceRowPatches(table, path, [row]));
           else if (field === 'name' && !input.value.trim()) patches.push(...referenceRowPatches(table, path, [], [row]));
           patchMatrix(table, patches);
-          renderTree(); refreshCommittedCell();
+          if (!undoing) { renderTree(); refreshCommittedCell(); }
         } };
         notifyParameterHistory();
       },
@@ -2805,6 +2978,7 @@
       export: exportParameterTableToml, compare: openComparison
     });
     if (rowWindow) matrixView.addWindow(rowWindow);
+    matrixView.refreshCell = refreshCommittedCell;
     activeMatrixView = matrixView;
     matrixDispose = () => { clearRowDrag(); matrixView.dispose(); };
     syncAppendRow(); refreshValues(); applyFilters();

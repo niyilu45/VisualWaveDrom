@@ -127,6 +127,7 @@
     });
     input.addEventListener('blur', stop);
     input.addEventListener('input', render);
+    input.addEventListener('vwd-refresh-formula', render);
     input.addEventListener('compositionstart', () => { composing = true; hide(); });
     input.addEventListener('compositionend', () => { composing = false; render(); });
     input.addEventListener('scroll', syncScroll);

@@ -271,6 +271,82 @@ func quotedJSON(value string) string {
 	return string(data)
 }
 
+func TestSaveDraftOnlyUpdatesChangedContent(t *testing.T) {
+	store := newSQLiteStore()
+	dir := t.TempDir()
+	file := dir + "/library.sqlite"
+	draft := draftLibraryPath(dir, "save", file)
+	body := `{"signal":[{"name":"clk","wave":"` + strings.Repeat("0", documentChunkThreshold) + `"}]}`
+	lib := testLibrary(body)
+	lib.Parameters = map[string]any{"revision": 1, "tables": []any{}}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(store.writeLibrary(file, lib))
+	check(store.copyLibrary(file, draft))
+	exec := func(path, query string) {
+		t.Helper()
+		db, err := store.open(path, false)
+		check(err)
+		defer db.Close()
+		_, err = db.Exec(query)
+		check(err)
+	}
+	// Unchanged tables must not be rewritten, even on the first save.
+	exec(file, `CREATE TABLE writes (event TEXT);
+		CREATE TRIGGER doc_change AFTER UPDATE ON vwd_documents BEGIN INSERT INTO writes VALUES ('document'); END;
+		CREATE TRIGGER doc_drop AFTER DELETE ON vwd_documents BEGIN INSERT INTO writes VALUES ('deleted'); END;
+		CREATE TRIGGER param_change AFTER UPDATE ON vwd_parameters BEGIN INSERT INTO writes VALUES ('parameters'); END;
+		CREATE TRIGGER param_drop AFTER DELETE ON vwd_parameters BEGIN INSERT INTO writes VALUES ('dropped'); END;
+		CREATE TRIGGER chunk_change AFTER UPDATE ON vwd_document_chunks BEGIN INSERT INTO writes VALUES ('chunk:' || new.chunk_index); END;
+		CREATE TRIGGER chunk_drop AFTER DELETE ON vwd_document_chunks BEGIN INSERT INTO writes VALUES ('removed'); END;`)
+	check(store.copyLibrary(draft, file))
+	// The new body has exactly the same revision and length as the old one.
+	body = strings.Replace(body, "0000", "0100", 1)
+	lib.Documents[0]["content"] = body
+	check(store.writeLibrary(draft, lib))
+	check(store.copyLibrary(draft, file))
+	doc, err := store.readDocument(file, "wave-one")
+	check(err)
+	if doc["content"] != body {
+		t.Fatal("unchanged revision masked a changed chunk")
+	}
+	db, err := store.open(file, false)
+	check(err)
+	var writes string
+	check(db.QueryRow("SELECT group_concat(event) FROM writes").Scan(&writes))
+	check(db.Close())
+	if writes != "chunk:0" {
+		t.Fatalf("unexpected writes: %s", writes)
+	}
+
+	// A missing incoming chunk must not be silently supplied by the old target.
+	exec(draft, "DELETE FROM vwd_document_chunks WHERE chunk_index=1; DELETE FROM vwd_parameters")
+	if err := store.copyLibrary(draft, file); err == nil {
+		t.Fatal("damaged draft accepted")
+	}
+	saved, err := store.readLibrary(file, false)
+	check(err)
+	if saved.Documents[0]["content"] != body || !reflect.DeepEqual(saved.Parameters, cloneJSONValue(lib.Parameters, nil)) {
+		t.Fatal("partial draft leaked into the saved library")
+	}
+	lib.Documents[0]["content"] = `{"signal":[]}`
+	check(store.writeLibrary(draft, lib))
+	exec(draft, "DELETE FROM vwd_parameters")
+	check(store.copyLibrary(draft, file))
+	db, err = store.open(file, false)
+	check(err)
+	defer db.Close()
+	var remaining int
+	check(db.QueryRow("SELECT (SELECT COUNT(*) FROM vwd_document_chunks)+(SELECT COUNT(*) FROM vwd_parameters)").Scan(&remaining))
+	if remaining != 0 {
+		t.Fatal("stale chunks or parameters left after replacement")
+	}
+}
+
 func TestIncompleteChunkedDocumentCannotReplaceLibrary(t *testing.T) {
 	content := `{"signal":[],"description":` + quotedJSON(strings.Repeat("时\U00020000", documentChunkThreshold/2)) + `}`
 	const original = `{"signal":[],"title":"original"}`
@@ -314,6 +390,43 @@ func TestIncompleteChunkedDocumentCannotReplaceLibrary(t *testing.T) {
 				t.Fatalf("original content lost: %v", err)
 			}
 		})
+	}
+}
+
+func TestSaveDraftReplacesDocumentsAndKeepsDiskIdentity(t *testing.T) {
+	dir := t.TempDir()
+	store := newSQLiteStore()
+	file := dir + "/library.sqlite"
+	draft := draftLibraryPath(dir, "save", file)
+	old := testLibrary(`{"signal":[]}`)
+	old.Documents = append(old.Documents, map[string]any{"name": "obsolete", "content": `{"signal":[]}`})
+	old.RootDocuments = []any{"wave-one", "obsolete"}
+	if err := store.writeLibrary(file, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.copyLibraryWithIdentity(file, draft, "working-id"); err != nil {
+		t.Fatal(err)
+	}
+	next := testLibrary(`{"signal":[{"name":"d","wave":"3."}]}`)
+	next.LibraryID = "working-id"
+	next.Parameters = map[string]any{"revision": 2, "tables": []any{map[string]any{"name": "new"}}}
+	next.Documents = append([]map[string]any{{"name": "inserted", "content": `{"signal":[]}`}}, next.Documents...)
+	next.RootDocuments = []any{"inserted", "wave-one"}
+	if err := store.writeLibrary(draft, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.copyLibraryWithIdentity(draft, file, old.LibraryID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.readLibrary(file, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LibraryID != old.LibraryID || !reflect.DeepEqual(got.RootDocuments, next.RootDocuments) ||
+		!reflect.DeepEqual(got.Parameters, cloneJSONValue(next.Parameters, nil)) || len(got.Documents) != 2 ||
+		got.Documents[0]["name"] != "inserted" || got.Documents[1]["name"] != "wave-one" ||
+		got.Documents[1]["content"] != next.Documents[1]["content"] {
+		t.Fatal("save did not synchronize the draft or preserve the target ID")
 	}
 }
 

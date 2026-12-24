@@ -1325,7 +1325,7 @@
       position: sticky;
       left: 0;
       width: 100%;
-      min-width: 280px;
+      min-width: 0;
       margin-top: 8px;
       padding: 6px 8px 5px;
       border-top: 1px solid #d8e0ea;
@@ -1372,9 +1372,27 @@
       flex: 1;
       font-size: 12px;
       font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      overflow-wrap: anywhere;
+    }
+
+    .vwd-big-wave-navigator.compact-columns .vwd-big-wave-controls {
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+
+    .vwd-big-wave-navigator.compact-columns .vwd-big-wave-range {
+      /* Keep both page arrows and the full column interval on the first row. */
+      flex: 1 0 calc(100% - 2 * (26px + 8px));
+      text-align: center;
+    }
+
+    .vwd-big-wave-navigator.compact-columns .vwd-big-wave-crossing,
+    .vwd-big-wave-navigator.compact-columns .vwd-big-wave-jump {
+      order: 1;
+    }
+
+    .vwd-big-wave-navigator.compact-columns .vwd-big-wave-jump {
+      margin-left: auto;
     }
 
     .vwd-big-wave-crossing {
@@ -2097,7 +2115,8 @@
       padding-block: 18px 20px;
     }
 
-    #wave-library-restart-actions[hidden] {
+    #wave-library-restart-actions[hidden],
+    #wave-library-conflict-actions[hidden] {
       display: none;
     }
 

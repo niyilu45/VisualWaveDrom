@@ -1,5 +1,182 @@
 [
   {
+    "version": "2026.12.24.20",
+    "date": "2026-12-24T08:58:56Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复主时序图单行数据文字被强制拆行的问题，仅按显式换行调整对应信号行高。固定间隔符上下余量，避免多行波形中的间隔符伸入相邻行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.19",
+    "date": "2026-12-24T08:40:32Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复比较示波器按住中键缩放或跳转差异后视图回跳、快速横向滚动时画面停住的问题。普通示波器和比较窗口保留滚轮的小幅位移，改善触控板与触摸慢速滚动。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.18",
+    "date": "2026-12-24T08:18:10Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复示波器缩放后立即拖动失效、按住中键滚动后位置回跳或显示旧信号的问题。拖动时按实际视图范围刷新波形、选区和游标。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.17",
+    "date": "2026-12-24T08:01:06Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "离线模式覆盖文件前分块核对内容，原件发生变动时保留草稿并支持另存为。参数表和主窗口共用保存提示，修复启动期间首次点击参数目录无效的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.16",
+    "date": "2026-12-24T07:30:45Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "防止多个服务同时保存同一波形库时旧草稿覆盖已保存内容。冲突时支持直接另存为，保留原库和草稿；修复外部库未修改时仍刷新版本的问题。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.15",
+    "date": "2026-12-24T07:11:23Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "保存波形库时仅写入变化的参数、波形和分块，保留事务回滚与分块校验。优化 Linux 挂载盘保存和新建库的读写效率。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.14",
+    "date": "2026-12-24T06:45:16Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复大参数目录编辑后无法保存的问题。普通行编辑按字段保存，自动核对版本和行标识，结构变更保留完整保存，离线模式减少重复解析和整库复制。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.13",
+    "date": "2026-12-24T06:10:32Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "参数表分批生成 TOML，避免长引用公式展开时阻塞页面。服务模式支持流式导出至 128 MiB，保留覆盖确认并保护原文件。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.12",
+    "date": "2026-12-24T05:46:29Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "保留旧版 SQLite 参数表和剪贴板中数值型变量的原始精度，避免引用运算、导出 TOML、保存及多窗口冲突处理时改写大整数或长小数。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.11",
+    "date": "2026-12-24T05:27:01Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "参数表跨窗口更新时保留筛选框、光标选区和大表滚动位置。普通值变更复用表格并刷新公式；增删行后按可见参数恢复位置。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.10",
+    "date": "2026-12-24T05:02:38Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复参数表和引用表输入过程中撤销、重做导致行位置跳动、光标错位或丢失的问题。无效输入不再误撤上一笔修改，减少大表重复计算。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.9",
+    "date": "2026-12-24T04:42:58Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复大波形导航栏较窄时列数显示不全。完整列区间和翻页箭头保留在首行，跳转控件自动换行。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.8",
+    "date": "2026-12-24T04:32:47Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复大图窗口 JSON 无法应用时滑块错位、列号跳转误报成功的问题。滚动生效前开始输入时保留原列、草稿和光标，修正后可重试同一位置。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.7",
+    "date": "2026-12-24T04:15:30Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复大图快速拖动滑块后波形仍停在旧列、滚轮紧接翻页会少移几列的问题。按帧合并横向滚动，保留最新位置并减少重复等待。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.6",
+    "date": "2026-12-24T03:42:04Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "加速少行、长序列时序图的编辑、撤销和横向跳转。分段显示的大图也复用波形行和重复图形，无须等到 120 行才启用；布局变化时保留完整重绘。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.5",
+    "date": "2026-12-24T03:09:22Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "优化预设导入与撤销时的大图 JSON 数值检查，跳过普通整数、批量读取短标签并复用已检查的结果；保留长整数、小数、科学计数和负零的原始写法。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.24.4",
+    "date": "2026-12-24T02:30:34Z",
+    "head": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+    "notes": [
+      "修复连续删除带文字的数据波形时撤销记录保留整图的问题，按修改片段计算缓存用量；大图跨行撤销和重做按实际编辑位置刷新，避免重复绘制整个波形图。"
+    ],
+    "commits": [
+      {
+        "id": "fc6cb8aabbcb53d49b858b54818e010b8faf8f26",
+        "date": "2026-12-24T10:03:35+08:00",
+        "title": "Release VisualWaveDrom 2026.12.24.3: speed up large waveform edits and isolate chart selections",
+        "body": "Reuse unchanged JSON rows and redraw only the edited lane for safe symbol changes, insertions and deletions. Refresh label bindings and group ranges, and keep mutable offsets separate when switching between identical charts. Update both server binaries and the release manifest."
+      }
+    ],
+    "uncommitted": true
+  },
+  {
     "version": "2026.12.24.3",
     "date": "2026-12-24T02:00:50Z",
     "head": "73a9cccebe7bea7a23af1db1cfe348435cfacbec",

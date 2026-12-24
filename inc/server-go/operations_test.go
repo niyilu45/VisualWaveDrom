@@ -93,6 +93,177 @@ func TestOperationsSingleFileIsolationAndTransactionalSave(t *testing.T) {
 	}
 }
 
+func TestSecondServiceCannotOverwriteNewerLibrary(t *testing.T) {
+	cfg := restartTestConfig(t)
+	lib := testLibrary(`{"signal":[{"wave":"0..."}]}`)
+	if err := newSQLiteStore().writeLibrary(cfg.configuredLibrary, lib); err != nil {
+		t.Fatal(err)
+	}
+	open := func() (*service, string) {
+		t.Helper()
+		s, err := newService(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.cleanupTemporaryFiles)
+		return s, s.libraryPathByID(lib.LibraryID)
+	}
+	a, first := open()
+	b, second := open()
+	rev := 0
+	changed := `{"signal":[{"wave":"1..."}]}`
+	if _, err := a.store.updateDocument(first, "wave-one", &rev, map[string]any{"content": changed}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.commitWorkingLibrary(lib.LibraryID); err != nil {
+		t.Fatal(err)
+	}
+	lib.Parameters = map[string]any{"revision": 1, "tables": []any{map[string]any{"name": "local"}}}
+	if err := b.store.writeLibrary(second, lib); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(cfg.configuredLibrary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/wave-library-commit", strings.NewReader(`{"libraryId":"library-test"}`))
+	b.handleLibraryCommit(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "另存为") {
+		t.Errorf("expected stale save warning, got %d %s", rec.Code, rec.Body.String())
+	}
+	after, err := os.ReadFile(cfg.configuredLibrary)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Error("stale session overwrote the saved wave")
+	}
+	copyPath := filepath.Join(cfg.waveDir, "copy", "library.sqlite")
+	if err := b.store.copyLibraryWithIdentity(second, copyPath, "copy"); err != nil {
+		t.Fatal(err)
+	}
+	copy, err := b.store.readLibrary(copyPath, false)
+	if err != nil || copy.LibraryID != "copy" || intValue(copy.Parameters["revision"], 0) != 1 {
+		t.Fatalf("local changes lost on save as: %v", err)
+	}
+	if _, err := b.commitWorkingLibrary(lib.LibraryID); err == nil {
+		t.Fatal("save as cleared original conflict")
+	}
+	if _, err := a.commitWorkingLibrary(lib.LibraryID); err != nil {
+		t.Fatalf("winning session cannot save again: %v", err)
+	}
+}
+
+func TestConcurrentLibraryCommitsAfterRestart(t *testing.T) {
+	cfg := restartTestConfig(t)
+	lib := testLibrary(`{"signal":[]}`)
+	if err := newSQLiteStore().writeLibrary(cfg.configuredLibrary, lib); err != nil {
+		t.Fatal(err)
+	}
+	services := make([]*service, 2)
+	for i := range services {
+		s, err := newService(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := s.libraryPathByID(lib.LibraryID)
+		// Simulate distinct edits made with exactly the same metadata timestamp.
+		lib.Documents[0]["content"] = fmt.Sprintf(`{"signal":[{"wave":"%d"}]}`, i)
+		if err = s.store.writeLibrary(path, lib); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			cfg.openURL = s.recoveryDetails()["url"]
+			s, err = newService(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.preserveWorkingFiles = false
+		}
+		services[i] = s
+		t.Cleanup(s.cleanupTemporaryFiles)
+	}
+	start := make(chan struct{})
+	results := make(chan int, len(services))
+	for _, s := range services {
+		go func(s *service) {
+			<-start
+			out := httptest.NewRecorder()
+			s.handleLibraryCommit(out, httptest.NewRequest(http.MethodPost, "/api/wave-library-commit", strings.NewReader(`{"libraryId":"library-test"}`)))
+			results <- out.Code
+		}(s)
+	}
+	close(start)
+	a, b := <-results, <-results
+	if !(a == 200 && b == 409 || a == 409 && b == 200) {
+		t.Fatalf("expected one writer and one conflict: %d, %d", a, b)
+	}
+}
+
+func TestNoOpSaveDoesNotInvalidateSecondDraft(t *testing.T) {
+	cfg := restartTestConfig(t)
+	lib := testLibrary(`{"signal":[]}`)
+	if err := newSQLiteStore().writeLibrary(cfg.configuredLibrary, lib); err != nil {
+		t.Fatal(err)
+	}
+	first, err := newService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.cleanupTemporaryFiles()
+	second, err := newService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.cleanupTemporaryFiles()
+	path := second.libraryPathByID(lib.LibraryID)
+	if _, err := first.commitWorkingLibrary(lib.LibraryID); err != nil {
+		t.Fatal(err)
+	}
+	rev := 0
+	if _, err := second.store.updateDocument(path, "wave-one", &rev, map[string]any{"content": `{"signal":[{"wave":"x"}]}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.commitWorkingLibrary(lib.LibraryID); err != nil {
+		t.Fatalf("unchanged first save blocked a real edit: %v", err)
+	}
+}
+
+func TestExternalDraftSaveUsesDiskIdentity(t *testing.T) {
+	cfg := restartTestConfig(t)
+	file := filepath.Join(cfg.rootDir, "elsewhere", "library.sqlite")
+	lib := testLibrary(`{"signal":[]}`)
+	if err := newSQLiteStore().writeLibrary(file, lib); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cleanupTemporaryFiles()
+	if err := s.registerExternalLibrary(file); err != nil {
+		t.Fatal(err)
+	}
+	alias := externalLibraryID(file)
+	if _, err := s.commitWorkingLibrary(alias); err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.store.getLibraryInfo(file)
+	if err != nil || info.LibraryID != lib.LibraryID || info.UpdatedAt != lib.UpdatedAt {
+		t.Fatalf("unmodified external library changed: %v %+v", err, info)
+	}
+	draft := s.libraryPathByID(alias)
+	rev := 0
+	if _, err := s.store.updateDocument(draft, "wave-one", &rev, map[string]any{"content": `{"signal":[{"wave":"1"}]}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.commitWorkingLibrary(alias); err != nil {
+		t.Fatal(err)
+	}
+	info, err = s.store.getLibraryInfo(file)
+	if err != nil || info.LibraryID != lib.LibraryID || info.UpdatedAt == lib.UpdatedAt {
+		t.Fatalf("bad saved external library stamp: %v %+v", err, info)
+	}
+}
+
 func TestOperationsConcurrentSessions(t *testing.T) {
 	configuration := restartTestConfig(t)
 	services := make([]*service, 3)

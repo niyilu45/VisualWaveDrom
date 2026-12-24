@@ -29,7 +29,7 @@
   <script src="inc/visualwavedrom-settings.js?v=class-count-v2"></script>
   <script src="inc/visualwavedrom-sidebar.js?v=responsive-dock-v2"></script>
   <link rel="stylesheet" href="inc/codemirror.css?v=5.65.21">
-  <link rel="stylesheet" href="inc/visualwavedrom.css?v=class-tap-v1">
+  <link rel="stylesheet" href="inc/visualwavedrom.css?v=column-layout-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-scope.css?v=cursor-readout-v4">
   <link rel="stylesheet" href="inc/visualwavedrom-scope-compare.css?v=compare-cycle-width-v3">
   <link rel="stylesheet" href="inc/visualwavedrom-presenter.css?v=presenter-translate-v1">
@@ -91,10 +91,22 @@
     <!-- Nav Sidebar -->
     <aside class="nav-sidebar" id="nav-sidebar" tabindex="-1">
       <div class="sidebar-header">
-        <div class="directory-tabs" role="tablist" aria-label="目录页">
+        <div class="directory-tabs" role="tablist" aria-label="目录页" aria-busy="true">
           <button id="wave-directory-tab" type="button" role="tab" aria-selected="true" aria-controls="wave-directory-page">波形目录</button>
           <button id="parameter-directory-tab" type="button" role="tab" aria-selected="false" aria-controls="parameter-directory-page">参数目录</button>
         </div>
+        <script>
+          // The tabs can be painted before the editor scripts finish loading.
+          (function (tabs) {
+            tabs.addEventListener('click', function (event) {
+              if (tabs.getAttribute('aria-busy') !== 'true') return;
+              const tab = event.target.closest('button[role="tab"]');
+              if (!tab) return;
+              tabs.dataset.pendingTab = tab.id;
+              event.stopPropagation();
+            }, true);
+          })(document.currentScript.previousElementSibling);
+        </script>
       </div>
 
       <div class="menu-section" id="wave-directory-page" role="tabpanel" aria-labelledby="wave-directory-tab">
@@ -647,6 +659,10 @@
         <button type="button" class="modal-btn" id="wave-library-restart-cancel">取消</button>
         <button type="button" class="modal-btn modal-btn-primary" id="wave-library-restart-confirm">重新启动并保存</button>
       </div>
+      <div class="modal-footer" id="wave-library-conflict-actions" hidden>
+        <button type="button" class="modal-btn" id="wave-library-conflict-back">返回编辑</button>
+        <button type="button" class="modal-btn modal-btn-primary" id="wave-library-conflict-copy">另存为</button>
+      </div>
     </div>
   </div>
 
@@ -1020,22 +1036,22 @@
 
     <script src="inc/skins/default.js?v=20260712"></script>
     <script src="inc/wavedrom.min.js?v=20260712"></script>
-    <script src="inc/visualwavedrom-wave-geometry.js?v=numeric-labels-v1"></script>
+    <script src="inc/visualwavedrom-wave-geometry.js?v=explicit-row-height-v1"></script>
     <script src="inc/codemirror.js?v=5.65.21"></script>
     <script src="inc/codemirror-javascript.js?v=5.65.21"></script>
     <script src="inc/codemirror-vim.js?v=5.65.21"></script>
     <script src="inc/fflate-0.8.3.js"></script>
-    <script src="inc/visualwavedrom-sqlite-browser.js?v=exit-journal-v2"></script>
+    <script src="inc/visualwavedrom-sqlite-browser.js?v=linked-file-v1"></script>
     <script src="inc/visualwavedrom-vim.js?v=vim-visual-block-v3"></script>
     <script src="inc/visualwavedrom-bigdata.js?v=document-transfer-v1"></script>
-    <script src="inc/visualwavedrom-json-bigdata.js?v=data-runs-v1"></script>
+    <script src="inc/visualwavedrom-json-bigdata.js?v=parameter-numbers-v1"></script>
     <script src="inc/visualwavedrom-formula.js?v=import-span-v1"></script>
     <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-padding-v2"></script>
-    <script src="inc/visualwavedrom-scope-worker.js?v=data-runs-v1"></script>
-    <script src="inc/visualwavedrom-scope-compare.js?v=compare-scroll-progress-v1"></script>
+    <script src="inc/visualwavedrom-scope-worker.js?v=number-scan-v1"></script>
+    <script src="inc/visualwavedrom-scope-compare.js?v=compare-scroll-progress-v3"></script>
     <script src="inc/visualwavedrom-scope-labels.js?v=point-marks-v4"></script>
     <script src="inc/visualwavedrom-scope-signal-filter.js?v=scope-pair-filter-v1"></script>
-    <script src="inc/visualwavedrom-scope.js?v=data-runs-v1"></script>
+    <script src="inc/visualwavedrom-scope.js?v=pan-viewport-v2"></script>
     <script src="inc/visualwavedrom-presenter-notes.js?v=20260831-presenter-notes-v1"></script>
     <script src="inc/visualwavedrom-presenter-export.js?v=focus-axis-v2"></script>
     <script src="inc/gifenc.js?v=1.0.3"></script>
@@ -1079,12 +1095,12 @@
     <script src="inc/visualwavedrom-wave-clipboard.js?v=structured-slot-v2"></script>
     <script src="inc/visualwavedrom-image-clipboard.js?v=clipboard-formats-v2"></script>
     <script src="inc/visualwavedrom-parameter-matrix.js?v=parameter-sync-v1"></script>
-    <script src="inc/visualwavedrom-parameter-matrix-view.js?v=parameter-window-v1"></script>
-    <script src="inc/visualwavedrom-parameters.js?v=half-cell-label-v1"></script>
+    <script src="inc/visualwavedrom-parameter-matrix-view.js?v=parameter-sync-v1"></script>
+    <script src="inc/visualwavedrom-parameters.js?v=parameter-save-v1"></script>
     <script src="inc/visualwavedrom-timing-core.js?v=timing-exact-v3"></script>
     <script src="inc/visualwavedrom-timing.js?v=timing-bands-v9"></script>
     <script src="inc/visualwavedrom-import-rtl.js?v=rtl-indexed-v4"></script>
     <script src="inc/visualwavedrom-undo-archive.js?v=restore-undo-v1"></script>
-    <script src="inc/visualwavedrom-app.js?v=edit-row-size-v1"></script>
+    <script src="inc/visualwavedrom-app.js?v=linked-file-v1"></script>
 </body>
 </html>

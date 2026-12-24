@@ -86,7 +86,7 @@ func (s *service) deleteOperationSession() error {
 		if prefix == "" || !samePath(file, operationsPath(s.config.tempDir)) {
 			continue
 		}
-		for _, table := range []string{"vwd_document_chunks", "vwd_documents", "vwd_document_clock", "vwd_library", "vwd_parameters"} {
+		for _, table := range []string{"vwd_document_chunks", "vwd_documents", "vwd_document_clock", "vwd_library", "vwd_parameters", "vwd_source_base"} {
 			if _, err = tx.Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
 				return err
 			}

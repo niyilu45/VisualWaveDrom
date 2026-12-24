@@ -11,7 +11,7 @@ if (typeof document === 'undefined' && typeof global.importScripts === 'function
 const FormulaEngine = global.VisualWaveDromFormula || null;
 
 if (typeof document === 'undefined' && typeof global.importScripts === 'function') {
-  global.importScripts('visualwavedrom-json-bigdata.js?v=data-runs-v1');
+  global.importScripts('visualwavedrom-json-bigdata.js?v=number-scan-v1');
   global.importScripts('visualwavedrom-scope-compare-core.js?v=compare-padding-v2');
 }
 const scopeJson = global.VisualWaveDromJsonBigData || (typeof require === 'function'

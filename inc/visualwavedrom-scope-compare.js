@@ -1056,7 +1056,7 @@
       const move = (event) => {
         if (drag?.id !== event.pointerId || drag.generation !== this.generation || this.busy || !this.result) return;
         const start = (event.clientX - drag.left - drag.offset) * drag.scale;
-        this.setView(start, this.end - this.start);
+        this.setView(start, this.end - this.start, true);
       };
       pan.addEventListener('pointerdown', event => {
         if (event.isPrimary === false || event.button !== 0 || thumb.tabIndex < 0 || drag) return;
@@ -1208,11 +1208,11 @@
               run.scrollLeft += pixels;
               return;
             }
-            this.setView(this.start + pixels * (this.end - this.start) / width, this.end - this.start);
+            this.setView(this.start + pixels * (this.end - this.start) / width, this.end - this.start, true);
           } else {
             // The next wheel event can land in the other pane before the
             // browser delivers either pane's scroll event.
-            viewport.scrollTop += pixels * 0.5;
+            this.scope.scrollViewportBy(viewport, pixels * 0.5, this);
             syncScroll();
           }
         }, { passive: false });
@@ -1233,18 +1233,29 @@
           if (event.button !== 1 && !touch) return;
           event.preventDefault();
           canvas.setPointerCapture(event.pointerId);
-          item.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: this.start, scrollTop: viewport.scrollTop, touch, moved: false };
+          item.drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+            lastX: event.clientX, lastY: event.clientY, touch, moved: false };
         });
         canvas.addEventListener('pointermove', (event) => {
           if (item.cursorDrag) { this.moveCursorDrag(event, item); return; }
           if (item.rangeDrag) { this.moveRangeDrag(event, item); return; }
-          if (item.drag?.id !== event.pointerId) return;
-          const dx = event.clientX - item.drag.x;
-          const dy = event.clientY - item.drag.y;
-          if (Math.abs(dx) + Math.abs(dy) > 5) item.drag.moved = true;
-          if (!item.drag.moved) return;
-          if (item.drag.touch && Math.abs(dy) >= Math.abs(dx)) viewport.scrollTop = item.drag.scrollTop - dy;
-          else this.setView(item.drag.start - dx * (this.end - this.start) / Math.max(1, canvas.clientWidth - this.nameWidth(item)), this.end - this.start);
+          const drag = item.drag;
+          if (drag?.id !== event.pointerId) return;
+          const dx = event.clientX - drag.x;
+          const dy = event.clientY - drag.y;
+          if (!drag.moved && Math.abs(dx) + Math.abs(dy) <= 5) return;
+          drag.moved = true;
+          // A wheel or a cursor jump may have changed the view since the press.
+          if (drag.touch && Math.abs(dy) >= Math.abs(dx)) {
+            this.scope.scrollViewportBy(viewport, drag.lastY - event.clientY, drag);
+            syncScroll();
+          } else {
+            const span = this.end - this.start;
+            const width = Math.max(1, canvas.clientWidth - this.nameWidth(item));
+            this.setView(this.start + (drag.lastX - event.clientX) * span / width, span, true);
+          }
+          drag.lastX = event.clientX;
+          drag.lastY = event.clientY;
         });
         canvas.addEventListener('pointerup', (event) => {
           if (item.cursorDrag) { this.finishCursorDrag(event, item); return; }
@@ -1303,9 +1314,10 @@
       this.setView(center - span / 2, span);
     }
 
-    setView(start, span) {
+    setView(start, span, panning = false) {
       if (!this.result) return;
       if (!Number.isFinite(span) || !Number.isFinite(start)) return;
+      this.allowPanPreview = panning;
       span = Math.max(0.5, Math.min(this.result.total, span));
       const nextStart = Math.max(0, Math.min(this.result.total - span, start));
       const nextEnd = nextStart + span;
@@ -1359,8 +1371,21 @@
       const drawn = this.drawnView || coverage?.origin;
       if (!coverage || !drawn || drawn.generation !== view.generation || coverage.generation !== view.generation
           || coverage.filteredPairs !== this.filteredPairs
-          || drawn.start !== view.start || drawn.end !== view.end || drawn.width !== view.width
-          || drawn.height !== view.height || drawn.scrollTop === view.scrollTop) return null;
+          || drawn.width !== view.width || drawn.height !== view.height) return null;
+      if (drawn.start !== view.start || drawn.end !== view.end) {
+        // Keep a pending time strip if it can still advance the whole screen
+        // toward the latest target. Never stretch it on zoom or overshoot a turn.
+        const span = view.end - view.start;
+        if (!this.allowPanPreview || drawn.scrollTop !== view.scrollTop
+            || Math.abs(drawn.end - drawn.start - span) > 1e-7
+            || coverage.end - coverage.start < span) return null;
+        const start = Math.max(coverage.start, Math.min(coverage.end - span, view.start));
+        const progress = (start - drawn.start) / (view.start - drawn.start);
+        if (!(progress > 0 && progress <= 1)) return null;
+        const preview = { ...view, start, end: start + span };
+        return this.covers(coverage, preview) ? preview : null;
+      }
+      if (drawn.scrollTop === view.scrollTop) return null;
       const min = this.rowOffsets[coverage.rowStart];
       // displayIndexAt includes the row touching the lower edge.
       const max = this.rowOffsets[coverage.rowEnd] - view.height - 1;

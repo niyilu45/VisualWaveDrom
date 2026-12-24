@@ -409,27 +409,10 @@
     };
   }
 
-  // Soft breaks belong to the SVG only. Use a deterministic width estimate
-  // before layout, then measure the finished labels together to fit each cell.
-  function labelLines(value, width, breaks) {
-    if (typeof value !== 'string') return 1;
-    if (!/[\r\n]/.test(value) && value.length * 12 <= width) return 1;
-    let count = 0, offset = 0;
-    for (const line of value.split(/\r\n?|\n/)) {
-      const wide = /[^\x00-\xff]/.test(line);
-      const units = line.length + (wide ? (line.match(/[^\x00-\xff]/g) || []).length : 0);
-      const rows = Math.max(1, Math.min(8, Math.ceil(units * 6 / width)));
-      if (rows > 1 && breaks) {
-        for (let i = 1; i < rows; i++) {
-          let cut = Math.ceil(i * line.length / rows);
-          if (/[\udc00-\udfff]/.test(line[cut])) cut++;
-          if (cut < line.length) breaks.add(offset + cut);
-        }
-      }
-      count += rows;
-      offset += line.length + 1;
-    }
-    return count;
+  // Only explicit line breaks change a signal's height. Long labels fit
+  // horizontally after layout, even when a window clips their data cell.
+  function labelLines(value) {
+    return typeof value === 'string' && /[\r\n]/.test(value) ? value.split(/\r\n?|\n/).length : 1;
   }
 
   function fitDataLabels(texts) {
@@ -460,25 +443,13 @@
     for (const [text, transform] of transforms) text.setAttribute('transform', transform);
   }
 
-  function splitTextLines(node, plan) {
+  function splitTextLines(node) {
     if (node.nodeType === 3) {
-      const raw = node.textContent.replace(/\r\n?/g, '\n');
-      const parts = [];
-      let start = 0;
-      for (let i = 0; i < raw.length; i++) {
-        const hard = raw[i] === '\n';
-        if (!hard && !plan.breaks.has(plan.offset + i)) continue;
-        parts.push(document.createTextNode(raw.slice(start, i)));
-        plan.separators.push(hard ? '\n' : '');
-        start = hard ? i + 1 : i;
-      }
-      plan.offset += raw.length;
-      parts.push(document.createTextNode(raw.slice(start)));
-      return parts;
+      return node.textContent.split(/\r\n?|\n/).map(part => node.ownerDocument.createTextNode(part));
     }
     const lines = [node.cloneNode(false)];
     Array.from(node.childNodes).forEach(function (child) {
-      splitTextLines(child, plan).forEach(function (part, index) {
+      splitTextLines(child).forEach(function (part, index) {
         if (index) lines.push(node.cloneNode(false));
         lines[lines.length - 1].appendChild(part);
       });
@@ -494,21 +465,18 @@
       }
     });
     texts.forEach(function (text) {
-      const plan = { offset: 0, breaks: new Set(), separators: [] };
-      const value = text.textContent;
-      labelLines(value, text.__vwdDataWidth || Infinity, plan.breaks);
-      if (!plan.breaks.size && !/[\r\n]/.test(value)) {
+      if (!/[\r\n]/.test(text.textContent)) {
         text.setAttribute('y', String(15 + added / 2));
         return;
       }
-      const lines = splitTextLines(text, plan);
+      const lines = splitTextLines(text);
       const x = text.getAttribute('x');
       const baseline = 15 + added / 2 - (lines.length - 1) * 7;
       text.setAttribute('y', String(baseline));
       if (lines.length === 1) return;
       text.replaceChildren();
       lines.forEach(function (line, lineIndex) {
-        if (lineIndex && plan.separators[lineIndex - 1]) text.appendChild(document.createTextNode('\n'));
+        if (lineIndex) text.appendChild(document.createTextNode('\n'));
         const span = document.createElementNS(SVG_NS, 'tspan');
         span.setAttribute('x', x);
         span.setAttribute('y', String(baseline + lineIndex * 14));
@@ -617,27 +585,19 @@
     for (const row of rows) rememberRowTemplate(row);
   }
 
-  function dataRowExtraHeight(signal, texts, resolveLabel, hscale) {
+  function dataRowExtraHeight(signal, texts, resolveLabel) {
     let count = Math.max(1, Number(signal && signal._vwdDataLineCount) || 1);
     if (texts && texts.length) {
-      for (const text of texts) count = Math.max(count, labelLines(text.textContent, text.__vwdDataWidth || Infinity));
+      for (const text of texts) count = Math.max(count, labelLines(text.textContent));
     } else if (signal && signal.data && typeof signal.wave === 'string') {
       // Virtualized rows have no SVG yet. Reserve the same height before
       // scrolling them into view, and when computing moved edge offsets.
       const data = Array.isArray(signal.data) ? signal.data : String(signal.data).trim().split(/\s+/);
-      const cell = Math.max(1, Math.round(hscale || 1)) * (Number(signal.period) || 1) * 40;
       const wave = signal.wave;
       let index = 0;
       for (let col = 0; col < wave.length && index < data.length; col++) {
         if (!/[=2-9]/.test(wave[col])) continue;
-        const start = col;
-        let gaps;
-        while (wave[col + 1] === '.' || wave[col + 1] === '|') {
-          col++;
-          if (wave[col] === '|') (gaps ||= []).push((col + 0.5) * cell);
-        }
-        const { width } = labelArea(start * cell, (col + 1) * cell, gaps);
-        count = Math.max(count, labelLines(dataLabelContent(data[index++], resolveLabel), width));
+        count = Math.max(count, labelLines(dataLabelContent(data[index++], resolveLabel)));
       }
     }
     return (count - 1) * 14;
@@ -661,7 +621,7 @@
     return signals;
   }
 
-  function layoutMultilineData(svg, source, signals, edgeLabels) {
+  function layoutMultilineData(svg, signals, edgeLabels) {
     if (svg.getAttribute('data-vwd-multiline-layout') === '1') return;
     svg.setAttribute('data-vwd-multiline-layout', '1');
     let extra = 0;
@@ -679,7 +639,7 @@
         }
       });
       const top = localTransform(lane).f;
-      const added = dataRowExtraHeight(signals[index], texts, null, source?.config?.hscale);
+      const added = dataRowExtraHeight(signals[index], texts);
       const row = { lane: lane, draw: draw, texts: texts, top: top, offset: extra, added: added, height: 20 + added };
       extra += added;
       return row;
@@ -726,7 +686,11 @@
     }
     svg.querySelectorAll('[id^="wavegap_"]').forEach(function (gap, index) {
       const row = rows[index];
-      if (row) appendTransform(gap, 'translate(0 ' + row.offset + ') scale(1 ' + row.height / 20 + ')');
+      if (!row) return;
+      // The gap glyph spans y=-2..22. Keep its two-unit overhang on both sides.
+      const scale = (row.height + 4) / 24;
+      const shift = row.offset + 2 * (scale - 1);
+      appendTransform(gap, 'translate(0 ' + shift + ') scale(1 ' + scale + ')');
     });
     svg.querySelectorAll('[id^="gmarks_"] line').forEach(function (line) {
       ['y1', 'y2'].forEach(function (attr) { line.setAttribute(attr, String(mapY(Number(line.getAttribute(attr) || 0)))); });
@@ -856,7 +820,7 @@
     });
     totals.arcGroups = alignWaveArcs(svg);
     const edgeLabels = collectEdgeLabels(svg, source);
-    const rows = layoutMultilineData(svg, source, signals, edgeLabels);
+    const rows = layoutMultilineData(svg, signals, edgeLabels);
     if (svg.__vwdRowRenderState && rows) tileCycleGrid(svg);
     // Measure the final labels in one layout after the glyphs are in place.
     fitEdgeLabelBackgrounds(edgeLabels);

@@ -585,7 +585,7 @@ func (s *service) ensureWorkingLibrary(sourcePath string) (string, error) {
 	}
 	workingPath := draftLibraryPath(s.config.tempDir, filepath.Base(s.workingDir), sourcePath)
 	if !s.store.isLibraryFile(workingPath) && s.store.isLibraryFile(sourcePath) {
-		if err := s.store.copyLibraryWithIdentity(sourcePath, workingPath, identity); err != nil {
+		if err := s.store.transferLibrary(sourcePath, workingPath, identity, true); err != nil {
 			return "", err
 		}
 	}
@@ -629,7 +629,7 @@ func (s *service) commitWorkingLibraryLocked(id string) (string, error) {
 			return "", readErr
 		}
 	}
-	if err = s.store.copyLibraryWithIdentity(workingPath, sourcePath, diskID); err != nil {
+	if err = s.store.transferLibrary(workingPath, sourcePath, diskID, true); err != nil {
 		return "", err
 	}
 	s.registerLibrarySource(library.LibraryID, sourcePath)
@@ -935,7 +935,11 @@ func sendJSON(writer http.ResponseWriter, status int, payload any) {
 
 func decodeJSONBody(writer http.ResponseWriter, request *http.Request, maxBytes int64, target any) error {
 	request.Body = http.MaxBytesReader(writer, request.Body, maxBytes)
-	decoder := json.NewDecoder(request.Body)
+	return decodeSingleJSON(request.Body, target)
+}
+
+func decodeSingleJSON(reader io.Reader, target any) error {
+	decoder := json.NewDecoder(reader)
 	decoder.UseNumber()
 	if err := decoder.Decode(target); err != nil {
 		return err
@@ -1612,6 +1616,10 @@ func (s *service) handleLibraryCommit(writer http.ResponseWriter, request *http.
 		return
 	}
 	sourcePath, err := s.commitWorkingLibrary(payload.LibraryID)
+	if errors.Is(err, errLibraryChanged) {
+		sendJSON(writer, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		sendJSON(writer, 400, map[string]any{"error": err.Error()})
 		return

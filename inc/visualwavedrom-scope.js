@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=data-runs-v1';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=number-scan-v1';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -5211,9 +5211,8 @@
     plotPanBufferKey() {
       if (!this.windowData || !this.windowDataCoversRange(this.viewStart, this.viewEnd)) return '';
       const visible = this.visibleRows();
-      const visibleRowsReady = [];
       for (let index = visible.start; index < visible.end; index += 1) {
-        visibleRowsReady.push(this.windowData.rows[index] ? 1 : 0);
+        if (!this.windowData.rows[index]) return '';
       }
       return [
         this.windowSessionRevision,
@@ -5222,12 +5221,12 @@
         this.windowData.end,
         this.windowData.width,
         this.plotBaseRevision,
+        this.viewEnd - this.viewStart,
         this.plotViewport.clientWidth,
         this.plotViewport.clientHeight,
         Math.round(this.plotViewport.scrollTop * 100) / 100,
         visible.start,
-        visible.end,
-        visibleRowsReady.join('')
+        visible.end
       ].join('|');
     }
 
@@ -5263,7 +5262,13 @@
         this.viewStart = savedStart;
         this.viewEnd = savedEnd;
       }
-      this.plotPanBuffer = { key, canvas, start, end, width, height };
+      this.plotPanBuffer = {
+        key, canvas, start, end, width, height,
+        span: savedEnd - savedStart,
+        viewportWidth: this.plotViewport.clientWidth,
+        scrollTop: this.plotViewport.scrollTop,
+        sequence: this.windowData.sequence
+      };
       this.log('scope-pan', {
         phase: 'buffer-ready',
         start,
@@ -5296,61 +5301,33 @@
       }, 250);
     }
 
-    capturePlotPanFrame() {
-      if (this.plotPanBufferTimer) global.clearTimeout(this.plotPanBufferTimer);
-      this.plotPanBufferTimer = 0;
-      const buffer = this.buildPlotPanBuffer();
-      if (buffer) return buffer;
-      if (!this.plotCanvas || !this.plotCanvas.width || !this.plotCanvas.height) return null;
-      const snapshot = document.createElement('canvas');
-      snapshot.width = this.plotCanvas.width;
-      snapshot.height = this.plotCanvas.height;
-      snapshot.getContext('2d').drawImage(this.plotCanvas, 0, 0);
-      return {
-        key: 'current-frame',
-        canvas: snapshot,
-        start: this.viewStart,
-        end: this.viewEnd,
-        width: this.plotViewport.clientWidth,
-        height: this.plotViewport.clientHeight
-      };
+    panBufferForView() {
+      const buffer = this.drag?.kind === 'pan' && this.drag.previewBuffer;
+      if (!buffer || buffer !== this.plotPanBuffer) return null;
+      // Wheel, resize and worker updates can all happen with the button held.
+      if (buffer.sequence !== this.windowData?.sequence
+          || buffer.scrollTop !== this.plotViewport.scrollTop
+          || buffer.viewportWidth !== this.plotViewport.clientWidth
+          || buffer.height !== this.plotViewport.clientHeight
+          || Math.abs(buffer.span - (this.viewEnd - this.viewStart)) > 1e-7
+          || !this.windowDataCoversRange(this.viewStart, this.viewEnd, buffer)) return null;
+      return buffer;
     }
 
     drawPlotPanPreview() {
-      const drag = this.drag;
-      const buffer = drag && drag.previewBuffer;
-      if (!drag || drag.kind !== 'pan' || !buffer || !buffer.canvas) return false;
+      const buffer = this.panBufferForView();
+      if (!buffer) return false;
       const resized = this.resizeCanvas(
         this.plotCanvas,
         this.plotViewport.clientWidth,
         Math.max(1, this.plotViewport.clientHeight)
       );
       const context = resized.context;
-      context.clearRect(0, 0, resized.width, resized.height);
-      context.fillStyle = '#ffffff';
-      context.fillRect(0, 0, resized.width, resized.height);
-      const viewSpan = Math.max(1e-9, this.viewEnd - this.viewStart);
-      const bufferSpan = Math.max(1e-9, buffer.end - buffer.start);
-      const visibleStart = Math.max(this.viewStart, buffer.start);
-      const visibleEnd = Math.min(this.viewEnd, buffer.end);
-      if (visibleEnd > visibleStart + 1e-9) {
-        const sourceX = (visibleStart - buffer.start) / bufferSpan * buffer.canvas.width;
-        const sourceWidth = (visibleEnd - visibleStart) / bufferSpan * buffer.canvas.width;
-        const destinationX = (visibleStart - this.viewStart) / viewSpan * resized.width;
-        const destinationWidth = (visibleEnd - visibleStart) / viewSpan * resized.width;
-        context.drawImage(
-          buffer.canvas,
-          sourceX,
-          0,
-          sourceWidth,
-          buffer.canvas.height,
-          destinationX,
-          0,
-          destinationWidth,
-          resized.height
-        );
-      }
-      if (buffer.key !== 'current-frame') this.drawActiveRowHighlight(context, resized.width, resized.height);
+      const scale = buffer.canvas.width / Math.max(1e-9, buffer.end - buffer.start);
+      context.drawImage(buffer.canvas,
+        (this.viewStart - buffer.start) * scale, 0, buffer.span * scale, buffer.canvas.height,
+        0, 0, resized.width, resized.height);
+      this.drawPlotOverlays(context, resized.width, resized.height);
       return true;
     }
 
@@ -7372,6 +7349,14 @@
       });
     }
 
+    drawPlotOverlays(context, width, height) {
+      this.drawActiveRowHighlight(context, width, height);
+      this.drawSelectedPointOverlay(context, width, height);
+      this.drawColumnSelection(context, width, height);
+      this.drawConnections(context, width, height);
+      this.drawCursors(context, width, height);
+    }
+
     drawNow(options) {
       if (!this.meta || !this.plotViewport.clientWidth) return;
       const settings = options || {};
@@ -7432,11 +7417,7 @@
         && this.plotBaseCanvas.height === this.plotCanvas.height;
       if (canReusePlotBase) {
         this.restoreCanvasBase(context, this.plotBaseCanvas);
-        this.drawActiveRowHighlight(context, width, height);
-        this.drawSelectedPointOverlay(context, width, height);
-        this.drawColumnSelection(context, width, height);
-        this.drawConnections(context, width, height);
-        this.drawCursors(context, width, height);
+        this.drawPlotOverlays(context, width, height);
         return;
       }
       this.drawGrid(context, width, height);
@@ -7576,12 +7557,10 @@
         plotBaseContext.drawImage(this.plotCanvas, 0, 0);
         this.plotBaseCacheKey = plotBaseKey;
       }
-      if (!isolated) this.drawActiveRowHighlight(context, width, height);
-      this.drawSelectedPointOverlay(context, width, height);
-      this.drawColumnSelection(context, width, height);
-      this.drawConnections(context, width, height);
-      this.drawCursors(context, width, height);
-      if (!isolated) this.schedulePlotPanBuffer();
+      if (!isolated) {
+        this.drawPlotOverlays(context, width, height);
+        this.schedulePlotPanBuffer();
+      }
       if (!plotOnly) this.drawOverview();
     }
 
@@ -8039,16 +8018,19 @@
     }
 
     pan(deltaColumns) {
-      this.pauseBackgroundWindowWork(140);
       const span = this.viewEnd - this.viewStart;
       const start = clamp(
         this.viewStart + deltaColumns,
         0,
         Math.max(0, this.meta.totalColumns - span)
       );
+      if (start === this.viewStart) return;
       this.viewStart = start;
       this.viewEnd = start + span;
-      this.scheduleMovingWindow();
+      if (!this.panBufferForView()) {
+        this.pauseBackgroundWindowWork(140);
+        this.scheduleMovingWindow();
+      }
       this.draw();
     }
 
@@ -8078,8 +8060,23 @@
       } else this.scrollPlotVertically(pixels);
     }
 
+    scrollViewportBy(viewport, pixels, motion) {
+      // Browsers round scrollTop differently. Carry only the part not applied,
+      // and discard it after a jump or at a boundary.
+      const top = viewport.scrollTop;
+      const carry = motion.lastScrollTop === top ? motion.scrollRemainder : 0;
+      const limit = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      const target = clamp(top + pixels + carry, 0, limit);
+      viewport.scrollTop = target;
+      motion.lastScrollTop = viewport.scrollTop;
+      motion.scrollRemainder = target - motion.lastScrollTop;
+      return motion.lastScrollTop !== top;
+    }
+
     scrollPlotVertically(pixels) {
-      this.setVerticalScrollTop(this.plotViewport.scrollTop + pixels * 0.5);
+      if (!this.plotViewport || !this.scrollViewportBy(this.plotViewport, pixels * 0.5, this)) return;
+      this.syncVerticalScrollPosition();
+      this.scheduleVerticalScrollSync();
     }
 
     columnIndexForX(x, width) {
@@ -8128,17 +8125,12 @@
       );
       event.preventDefault();
       if (event.button === 1 || event.shiftKey) {
-        const previewBuffer = this.capturePlotPanFrame();
         this.pauseBackgroundWindowWork(200);
         this.drag = {
           kind: 'pan',
           pointerId: event.pointerId,
-          startX: event.clientX,
-          viewStart: this.viewStart,
-          viewEnd: this.viewEnd,
-          canvasWidth: Math.max(1, rect.width),
-          previewBuffer,
-          moved: false
+          lastX: event.clientX,
+          previewBuffer: this.buildPlotPanBuffer()
         };
         this.plotCanvas.classList.add('dragging-pan');
         this.plotCanvas.setPointerCapture(event.pointerId);
@@ -8252,26 +8244,10 @@
       if (this.drag && this.drag.kind === 'pan') {
         if (this.drag.pointerId !== event.pointerId) return;
         event.preventDefault();
-        const delta = event.clientX - this.drag.startX;
-        if (Math.abs(delta) > 3) this.drag.moved = true;
-        const span = this.drag.viewEnd - this.drag.viewStart;
-        const maximumStart = Math.max(0, this.meta.totalColumns - span);
-        const buffer = this.drag.previewBuffer;
-        const minimumBufferedStart = buffer
-          ? clamp(buffer.start, 0, maximumStart)
-          : 0;
-        const maximumBufferedStart = buffer
-          ? clamp(buffer.end - span, minimumBufferedStart, maximumStart)
-          : maximumStart;
-        const start = clamp(
-          this.drag.viewStart - delta / this.drag.canvasWidth * span,
-          minimumBufferedStart,
-          maximumBufferedStart
-        );
-        if (Math.abs(start - this.viewStart) < 1e-9) return;
-        this.viewStart = start;
-        this.viewEnd = start + span;
-        this.draw();
+        const delta = this.drag.lastX - event.clientX;
+        this.drag.lastX = event.clientX;
+        const width = Math.max(1, this.plotCanvas.clientWidth);
+        this.pan(delta / width * (this.viewEnd - this.viewStart));
         return;
       }
       const rect = this.drag && this.drag.canvasRect
