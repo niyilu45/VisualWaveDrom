@@ -3657,7 +3657,9 @@ ${lines.join('\n')}`;
             if (parsed && Array.isArray(parsed.data)) signal.data = parsed.data.slice();
             if (parsed?.scope && typeof parsed.scope === 'object') signal.scope = { ...parsed.scope };
             if (signal && typeof signal === 'object' && !Array.isArray(signal)) {
-              map.push({ start: p, end, signal });
+              const entry = { start: p, end, signal };
+              if (jsonText.length >= JSON_LARGE_TEXT_THRESHOLD) entry.path = path.concat(index);
+              map.push(entry);
             }
           } catch (e) { /* JSON validation occurs before editing */ }
           return end;
@@ -3688,11 +3690,16 @@ ${lines.join('\n')}`;
         return groupEnd;
       }
 
-      if (parseList(range.valueStart + 1, [], 0) < 0) {
+      const listEnd = parseList(range.valueStart + 1, [], 0);
+      if (listEnd < 0) {
         map.length = 0;
         groups.length = 0;
       }
       if (readOnly) return map;
+      // The scanner locates the first signal property, JSON.parse uses the last.
+      if (jsonText.length >= JSON_LARGE_TEXT_THRESHOLD && /"signal"|\\u/.test(jsonText.slice(listEnd))) {
+        for (const entry of map) entry.path = null;
+      }
       signalSourceMapCacheText = jsonText;
       signalSourceMapCache = map;
       groupSourceMapCacheText = jsonText;
@@ -4327,31 +4334,38 @@ ${lines.join('\n')}`;
       return mirror;
     }
 
-    function writeEditorMirror(text) {
+    function writeEditorMirror(text, waveStringEdit = false) {
       if (editor.type === 'hidden') {
-        if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
-        if (editor.value === text) return;
+        // Replacing only wave symbols cannot introduce CRs into a normalized mirror.
+        if (!waveStringEdit) {
+          if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
+          if (editor.value === text) return;
+        }
         editor.selectionStart = editor.selectionEnd = text.length;
       }
       editor.value = text;
     }
 
+    function clearWaveSourceMaps() {
+      pendingWaveJsonSelection = null;
+      signalSourceMapCacheText = null;
+      signalSourceMapCache = null;
+      groupSourceMapCacheText = null;
+      groupSourceMapCache = null;
+    }
+
     function setEditorValue(value, options) {
       const text = value == null ? '' : String(value);
       const opts = options || {};
-      if (editor.value !== text) {
+      if (opts.waveStringEdit || editor.value !== text) {
         if (!isApplyingHistory) compactPendingEditorHistory(text);
         waveInteractionRevision++;
-        pendingWaveJsonSelection = null;
-        signalSourceMapCacheText = null;
-        signalSourceMapCache = null;
-        groupSourceMapCacheText = null;
-        groupSourceMapCache = null;
+        clearWaveSourceMaps();
         jsonDocumentSourceText = '';
         jsonDocumentSource = null;
       }
       cancelCodeMirrorSync();
-      writeEditorMirror(text);
+      writeEditorMirror(text, opts.waveStringEdit);
       if (opts.source && typeof opts.source === 'object') {
         jsonDocumentSourceText = text;
         jsonDocumentSource = opts.source;
@@ -4440,6 +4454,7 @@ ${lines.join('\n')}`;
       const opts = options || {};
       setEditorValue(newText, {
         deferLargeRefresh: !opts.skipRender,
+        waveStringEdit: opts.waveStringEdit,
         source: opts.source,
         metrics: opts.metrics
       });
@@ -6243,16 +6258,15 @@ ${lines.join('\n')}`;
         return false;
       }
 
-      let parsed;
+      const text = editor.value;
+      let sourceMap;
       try {
-        parsed = JSON.parse(editor.value);
+        sourceMap = getValidatedSignalSourceMap(text);
       } catch (e) {
         setStatus(false, '波形为空，无法删除');
         return false;
       }
 
-      const text = editor.value;
-      const sourceMap = buildSignalSourceMap(text);
       const entry = sourceMap[rowIndex];
       if (!entry) {
         setStatus(false, '波形为空，无法删除');
@@ -6284,13 +6298,10 @@ ${lines.join('\n')}`;
         1,
         null
       );
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
       vwdDebugLog('wave-edit', { phase: 'replace', rowIndex, sourceStart: entry.start, sourceEnd: entry.end, oldWave: wave, newWave });
       const nextCol = newWave.length > 0 ? Math.min(safeCol + 1, newWave.length - 1) : -1;
       setSelectedSignal(rowIndex, nextCol);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length);
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       if (wasEmpty || targetsEmptyPosition) {
         setStatus(
           true,
@@ -6349,11 +6360,8 @@ ${lines.join('\n')}`;
         1,
         null
       );
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
       setSelectedSignal(rowIndex, paintCol);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length, { signalOnly: true });
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       vwdDebugLog('wave-paint', {
         phase: 'paint',
         rowIndex,
@@ -6375,16 +6383,15 @@ ${lines.join('\n')}`;
         return false;
       }
 
-      let parsed;
+      const text = editor.value;
+      let sourceMap;
       try {
-        parsed = JSON.parse(editor.value);
+        sourceMap = getValidatedSignalSourceMap(text);
       } catch (e) {
         setStatus(false, '波形为空，无法删除');
         return false;
       }
 
-      const text = editor.value;
-      const sourceMap = buildSignalSourceMap(text);
       const entry = sourceMap[rowIndex];
       if (!entry) {
         setStatus(false, '波形为空，无法删除');
@@ -6405,10 +6412,7 @@ ${lines.join('\n')}`;
       const editRow = signalForWaveEdit(text, entry);
       let updatedSignal = Object.assign({}, editRow.signal, { wave: newWave });
       updatedSignal = preserveWaveDataLabelsAfterInsert(updatedSignal, wave, insertCol, char);
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length);
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       setSelectedSignal(rowIndex, insertCol);
       setStatus(true, waveEditModeLabel() + ' · 已插入 ' + updatedSignal.name + ' [' + insertCol + ']=' + JSON.stringify(char));
       return true;
@@ -6424,16 +6428,15 @@ ${lines.join('\n')}`;
         return false;
       }
 
-      let parsed;
+      const text = editor.value;
+      let sourceMap;
       try {
-        parsed = JSON.parse(editor.value);
+        sourceMap = getValidatedSignalSourceMap(text);
       } catch (e) {
         setStatus(false, '波形为空，无法删除');
         return false;
       }
 
-      const text = editor.value;
-      const sourceMap = buildSignalSourceMap(text);
       const entry = sourceMap[rowIndex];
       if (!entry) {
         setStatus(false, '请先在波形区点击选中一行');
@@ -6469,12 +6472,9 @@ ${lines.join('\n')}`;
         safeStart,
         deletedCount
       );
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
       const nextCol = newWave.length > 0 ? Math.min(safeStart, newWave.length - 1) : -1;
       setSelectedSignal(rowIndex, nextCol);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length);
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       setStatus(true, '已删除 ' + deletedCount + ' 个波形格');
       vwdDebugLog('wave-selection', {
         phase: 'delete-range',
@@ -7091,6 +7091,57 @@ ${lines.join('\n')}`;
       }
     }
 
+    function sourceForWaveStringEdit(text, entry, rowText, nextText) {
+      const source = jsonDocumentSource;
+      if (!entry.path || !source || jsonDocumentSourceText !== text || editor.value !== text) return null;
+      const original = text.slice(entry.start, entry.end);
+      const field = findTopLevelPropertyValueRange(original, 'wave');
+      if (!field || original[field.valueStart] !== '"') return null;
+      const start = field.valueStart + 1;
+      const end = field.valueEnd - 1;
+      const waveEnd = end + rowText.length - original.length;
+      if (waveEnd - start <= JSON_WRAP_DISABLE_COLUMN_THRESHOLD
+          || original.slice(0, start) !== rowText.slice(0, start)
+          || original.slice(end) !== rowText.slice(waveEnd)
+          || !/^[01xzpPnN.=2-9|]+$/.test(rowText.slice(start, waveEnd))) return null;
+      // A long row forces compact storage. Only bypass deferred formatting
+      // when the entire input is already compact and the replacement stays so.
+      if (reindentWaveJson(text, true) !== text) return null;
+
+      // Copy just the arrays on this row's path. Never mutate a cached source
+      // shared with the preview, a previous render or another view of the chart.
+      if (!Array.isArray(source.signal)) return null;
+      const updated = { ...source, signal: source.signal.slice() };
+      let rows = updated.signal;
+      const path = entry.path;
+      for (let i = 0; i < path.length - 1; i++) {
+        const group = rows[path[i]];
+        if (!Array.isArray(group)) return null;
+        rows = rows[path[i]] = group.slice();
+      }
+      const index = path[path.length - 1];
+      const wave = rowText.slice(start, waveEnd);
+      if (rows[index]?.wave !== original.slice(start, end) || rows[index].wave === wave) return null;
+      rows[index] = { ...rows[index], wave };
+      const cached = waveRenderLabelIndexes.get(source);
+      if (cached?.text === text && !cached.index.numbers) {
+        // No label or control character changed. Exact-number maps, however,
+        // are keyed by row identity and must be rebuilt for the replacement.
+        waveRenderLabelIndexes.set(updated, { text: nextText, index: cached.index });
+      }
+      return updated;
+    }
+
+    function applySignalRowEdit(text, entry, signal, codec) {
+      const rowText = formatSignalObject(signal, text, entry.start, codec);
+      const nextText = text.slice(0, entry.start) + rowText + text.slice(entry.end);
+      const source = sourceForWaveStringEdit(text, entry, rowText, nextText);
+      applyEditorChange(nextText, entry.start, entry.start + rowText.length, {
+        signalOnly: true, waveStringEdit: !!source, source
+      });
+      if (!source || formatAfterWaveChangeRaf !== null) scheduleFormatAfterWaveChange();
+    }
+
     function applyWaveRangeReplacement(rowIndex, startCol, replacement, actionLabel, options) {
       if (rowIndex < 0 || startCol < 0 || !replacement) {
         setStatus(false, '请先选择要修改的波形格');
@@ -7151,10 +7202,7 @@ ${lines.join('\n')}`;
       }
 
       pushUndoBeforeChange();
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length, { signalOnly: true });
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       vwdDebugLog('wave-selection', {
         phase: 'replace-range',
         action: actionLabel || 'replace',
@@ -11485,13 +11533,51 @@ ${lines.join('\n')}`;
       });
     }
 
-    // Reuse live bindings only when their row, JSON and data-label indices stay valid.
-    // An edit outside this single wave string (including its length) needs a full layout.
+    // Insertion/deletion can also splice the data labels. Prove the entire edit
+    // lies in this one object and leave layout, names and connection nodes alone.
+    function resizedWaveRow(previous, text, entry) {
+      const end = entry.end + text.length - previous.length;
+      if (end <= entry.start || text[entry.start] !== '{' || text[end - 1] !== '}'
+          || previous.slice(0, entry.start) !== text.slice(0, entry.start)
+          || previous.slice(entry.end) !== text.slice(end)) return null;
+      let row;
+      try { row = JSON.parse(text.slice(entry.start, end)); } catch (_) { return null; }
+      if (typeof row.wave !== 'string' || row.wave.length === entry.signal.wave.length
+          || !/^[01xzpPnN.=2-9|]+$/.test(row.wave)) return null;
+      for (const key of new Set([...Object.keys(entry.signal), ...Object.keys(row)])) {
+        if (key !== 'wave' && key !== 'data' && !Object.is(entry.signal[key], row[key])) return null;
+      }
+      return row;
+    }
+
+    function shiftWaveRowRanges(svg, context, index, delta) {
+      // Handlers hold references to these entries, so move offsets in place.
+      const { sourceMap, groupMap } = context;
+      sourceMap[index].end += delta;
+      for (let i = index + 1; i < sourceMap.length; i++) {
+        sourceMap[i].start += delta;
+        sourceMap[i].end += delta;
+      }
+      for (const group of groupMap) {
+        if (group.rowEnd >= index) group.end += delta;
+        if (group.rowStart <= index) continue;
+        group.start += delta;
+        group.labelStart += delta;
+        group.labelEnd += delta;
+      }
+      if (groupMap.length) svg.querySelectorAll('[data-vwd-group-label]').forEach(el => {
+        const group = groupMap[Number(el.dataset.vwdGroupIndex)];
+        if (!group || group.rowStart <= index) return;
+        el.dataset.vwdGroupLabelStart = String(group.labelStart);
+        el.dataset.vwdGroupLabelEnd = String(group.labelEnd);
+      });
+    }
+
     function waveRowRedrawCandidate(text, parameterRevision) {
       const previous = lastRenderedWaveText;
       const index = selectedSignalIndex;
       const viewport = bigWaveViewportState.window;
-      if (!viewport || !previous || !lastRenderedWaveShape || previous.length !== text.length || index < 0
+      if (!viewport || !previous || !lastRenderedWaveShape || index < 0
           || previous !== waveInteractionContext?.text || parameterRevision !== lastRenderedParameterRevision
           || lastRenderedWaveShape.document !== editingWaveDocumentName
           || lastRenderedWaveShape.library !== currentWaveLibraryId
@@ -11502,8 +11588,12 @@ ${lines.join('\n')}`;
       const entry = waveInteractionContext.sourceMap[index];
       const oldWave = entry?.signal.wave;
       if (!state?.refreshSource || !state.loaded.has(index) || !oldWave || typeof oldWave !== 'string'
-          || oldWave !== viewport.rows[index]?.fullWave || entry.signal.scope || entry.signal.children
+          || entry.path === null || oldWave !== viewport.rows[index]?.fullWave || entry.signal.scope || entry.signal.children
           || state.source.config?.hbounds || Number(entry.signal.period ?? 1) !== 1 || Number(entry.signal.phase ?? 0)) return null;
+      if (previous.length !== text.length) {
+        const row = resizedWaveRow(previous, text, entry);
+        return row && { svg, state, index, wave: row.wave, viewport, row };
+      }
       const field = findTopLevelPropertyValueRange(previous.slice(entry.start, entry.end), 'wave');
       if (!field) return null;
       const start = entry.start + field.valueStart + 1;
@@ -11530,16 +11620,26 @@ ${lines.join('\n')}`;
       const draw = lanes[index]?.querySelector('[id^="wavelane_draw_"]');
       const rows = flattenSignals(renderSource.signal);
       if (!draw?.__vwdRenderContext || rows.length !== state.rows.length) return false;
+      if (candidate.row) {
+        const row = rows[index];
+        const height = Number(draw.getAttribute('data-vwd-data-height')) || 20;
+        if (height !== 20 + window.VisualWaveDromWaveGeometry.dataRowExtraHeight(
+            row, null, null, renderSource.config?.hscale)) return false;
+        if (row.wave.length !== state.rows[index].wave.length && !rows.some((other, i) =>
+            i !== index && other.wave?.length === next.size && Number(other.period ?? 1) === 1
+              && !Number(other.phase))) return false;
+      }
       hideWaveCellTooltip();
-      state.source = renderSource;
-      state.rows = rows;
-      state.refreshSource(source, fullSource);
       const context = waveInteractionContext;
       const entry = context.sourceMap[index];
       // A substring of the editor text can retain the entire previous document.
-      entry.signal = { ...entry.signal, wave: next.rows[index].fullWave };
+      entry.signal = candidate.row || { ...entry.signal, wave: next.rows[index].fullWave };
+      state.source = renderSource;
+      state.rows = rows;
+      state.refreshSource(source, fullSource);
       Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index, wave));
       drawWaveRowBatch(svg, state, [{ index, draw, signal: rows[index] }]);
+      if (candidate.row) shiftWaveRowRanges(svg, context, index, text.length - context.text.length);
       signalSourceMapCacheText = groupSourceMapCacheText = context.text = text;
       signalSourceMapCache = context.sourceMap;
       groupSourceMapCache = context.groupMap;
@@ -14267,8 +14367,8 @@ ${lines.join('\n')}`;
       const unitWidth = getWaveUnitWidth(jsonText, parsedSource);
       waveInteractionContext = { revision: waveInteractionRevision, text: jsonText, unitWidth,
         sourceMap, groupMap: context ? context.groupMap : buildGroupSourceMap(jsonText) };
-      const maxBoundaryIndex = getConnectionPickBoundaryIndex(sourceMap);
-      const maxWaveColumnCount = Math.max(1, getMaxWaveBoundaryIndex(sourceMap));
+      let maxWaveColumnCount = Math.max(1, getMaxWaveBoundaryIndex(sourceMap));
+      let maxBoundaryIndex = Math.max(MIN_CONNECTION_PICK_BOUNDARIES, maxWaveColumnCount);
       const renderedBoundaryIndex = bigWaveViewportState.enabled && bigWaveViewportState.window
         ? bigWaveViewportState.window.size
         : maxBoundaryIndex;
@@ -14729,24 +14829,26 @@ ${lines.join('\n')}`;
 
         const drawGroup = laneDrawGroup;
         if (drawGroup) {
-          const parameterData = Array.isArray(entry.signal.data) ? entry.signal.data : normalizeWaveDataValues(entry.signal.data);
           const arrayLabelSlots = entry.signal.scope?.arrayGroup
             ? arrayDisplaySlots(renderContext.wave) : null;
-          const bindDataTexts = (texts = drawGroup.querySelectorAll('text')) => texts.forEach((textEl, dataIdx) => {
-            const localIndex = dataIdx + (drawGroup.__vwdDataOffset || 0);
-            const slot = arrayLabelSlots ? arrayLabelSlots[localIndex] : localIndex;
-            const fullDataIndex = renderContext.dataIndices
-              && Number.isInteger(renderContext.dataIndices[slot])
-              ? renderContext.dataIndices[slot]
-              : slot;
-            textEl.setAttribute('data-vwd-data-index', String(fullDataIndex));
-            if (!arrayLabelSlots) {
-              window.VisualWaveDromParameters.decorateText(
-                textEl, parameterData[fullDataIndex], documentSource || parsedSource
-              );
-            }
-            textEl.classList.add('wave-data-text');
-          });
+          const bindDataTexts = (texts = drawGroup.querySelectorAll('text')) => {
+            const parameterData = Array.isArray(entry.signal.data) ? entry.signal.data : normalizeWaveDataValues(entry.signal.data);
+            texts.forEach((textEl, dataIdx) => {
+              const localIndex = dataIdx + (drawGroup.__vwdDataOffset || 0);
+              const slot = arrayLabelSlots ? arrayLabelSlots[localIndex] : localIndex;
+              const fullDataIndex = renderContext.dataIndices
+                && Number.isInteger(renderContext.dataIndices[slot])
+                ? renderContext.dataIndices[slot]
+                : slot;
+              textEl.setAttribute('data-vwd-data-index', String(fullDataIndex));
+              if (!arrayLabelSlots) {
+                window.VisualWaveDromParameters.decorateText(
+                  textEl, parameterData[fullDataIndex], documentSource || parsedSource
+                );
+              }
+              textEl.classList.add('wave-data-text');
+            });
+          };
           drawGroup.__vwdBindDataTexts = bindDataTexts;
           if (rowState) drawGroup.__vwdRenderContext = renderContext;
           bindDataTexts();
@@ -14759,6 +14861,8 @@ ${lines.join('\n')}`;
         rowState.refreshSource = (source, resolved) => {
           documentSource = source;
           parsedSource = resolved;
+          maxWaveColumnCount = Math.max(1, getMaxWaveBoundaryIndex(sourceMap));
+          maxBoundaryIndex = Math.max(MIN_CONNECTION_PICK_BOUNDARIES, maxWaveColumnCount);
           labelRows = resolved !== source ? flattenSignals(resolved.signal) : null;
         };
         // A row keeps its event handlers when its glyphs are evicted. Only
@@ -21682,6 +21786,9 @@ ${lines.join('\n')}`;
         shape: lastRenderedWaveShape, rowWindow: { ...activeWaveRowWindow },
         viewport: { enabled, documentKey, fullSource, metrics, window: windowMeta, start, size }
       };
+      // The parked SVG owns its mutable ranges, even if the next document has identical text.
+      waveInteractionContext = null;
+      clearWaveSourceMaps();
     }
 
     function restoreSuspendedWaveEditor(cached) {
@@ -26452,7 +26559,7 @@ ${lines.join('\n')}`;
       if (!ensureVimWaveCursor(true)) return false;
 
       let sourceMap = [];
-      try { sourceMap = buildSignalSourceMap(editor.value); } catch (_e) { return false; }
+      try { sourceMap = getValidatedSignalSourceMap(editor.value); } catch (_e) { return false; }
       const entry = sourceMap[selectedSignalIndex];
       if (!entry || !canEditWaveCells(entry.signal)) return false;
 
@@ -26470,10 +26577,7 @@ ${lines.join('\n')}`;
       const editRow = signalForWaveEdit(text, entry);
       let updatedSignal = Object.assign({}, editRow.signal, { wave: newWave });
       updatedSignal = preserveWaveDataLabelsAfterInsert(updatedSignal, wave, insertCol, insertion);
-      const newObjStr = formatSignalObject(updatedSignal, text, entry.start, editRow.codec);
-      const newText = text.slice(0, entry.start) + newObjStr + text.slice(entry.end);
-      applyEditorChange(newText, entry.start, entry.start + newObjStr.length);
-      scheduleFormatAfterWaveChange();
+      applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
       setSelectedSignal(selectedSignalIndex, insertCol + length);
       refreshVimWaveSelection();
       vwdDebugLog('vim', {
