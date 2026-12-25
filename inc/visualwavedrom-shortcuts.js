@@ -255,6 +255,9 @@
         name.textContent = item.label;
         row.appendChild(name);
         for (let index = 0; index < 2; index++) {
+          const label = document.createElement('label');
+          const caption = document.createElement('span');
+          caption.textContent = index ? '备用' : '主要';
           const input = document.createElement('input');
           input.type = 'text';
           input.className = 'modal-input';
@@ -263,7 +266,7 @@
           input.autocomplete = 'off';
           input.spellcheck = false;
           input.maxLength = 50;
-          input.setAttribute('aria-label', item.label + (index ? '备用快捷键' : '主要快捷键'));
+          input.setAttribute('aria-label', item.label + caption.textContent + '快捷键');
           input.title = '输入键名，例如 T、Ctrl+G、Shift+Tab；留空取消绑定';
           input.addEventListener('input', () => {
             draft[item.id][index] = input.value;
@@ -271,7 +274,8 @@
             modal.querySelector('#wave-shortcut-status').textContent = '';
             updateWarnings();
           });
-          row.appendChild(input);
+          label.append(caption, input);
+          row.appendChild(label);
         }
         list.appendChild(row);
       });

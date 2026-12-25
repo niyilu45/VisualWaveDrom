@@ -11,11 +11,13 @@
   const MAX_DIRECT_COLUMNS = 800;
   const LIVE_INK_CHUNK_POINTS = 256;
   const LARGE_WINDOW_COLUMNS = 320;
+  const CURSOR_HEADER_HEIGHT = 20;
   const MIN_SCALE = 0.05;
   const MAX_SCALE = 3;
   // Windows Chromium benefits from reusing the SVG raster during zoom.
   // On software compositors (notably Linux) forcing layers can be slower.
   const USE_WHEEL_ZOOM_LAYER = root.navigator?.userAgentData?.platform === 'Windows';
+  const PREVIEW_PIXELS = 5 * 1024 * 1024;
   const HISTORY_LIMIT = 100;
   const DEFAULT_STEP_TITLE = '演讲步骤';
   const POINTER_CLEAR_STORAGE_KEY = 'visualwavedrom.presenter.pointerClearMode.v1';
@@ -406,6 +408,94 @@
     }
   }
 
+  // Give each number an absolute x (a separate SVG text chunk). Short
+  // runs avoid the cost of reshaping an entire row on every zoom in Firefox.
+  function batchNumericLabels(svg) {
+    const ns = svg.namespaceURI;
+    let total = 0;
+    for (const draw of svg.querySelectorAll('g[id^="wavelane_draw_"]')) {
+      if (draw.childElementCount < 32) continue;
+      let group, count, transform, y;
+      for (const label of draw.querySelectorAll('text[data-vwd-cell]')) {
+        const child = label.firstChild;
+        const matrix = label.getAttribute('transform');
+        const baseline = label.getAttribute('y');
+        // Keep styled parameters, multiline data, and individually scaled
+        // values as separate nodes, including their whitespace and hints.
+        if (!child || child.nextSibling || label.attributes.length !== (matrix ? 6 : 5)
+            || (child.nodeType !== 3 && (child.localName !== 'tspan' || child.hasAttributes()
+              || child.childElementCount)) || !/^[-+]?\d+(?:\.\d+)?$/.test(child.textContent)) {
+          group = null;
+          continue;
+        }
+        const span = child.nodeType === 3 ? document.createElementNS(ns, 'tspan') : child;
+        span.setAttribute('x', label.getAttribute('x'));
+        span.setAttribute('data-vwd-cell', label.getAttribute('data-vwd-cell'));
+        if (child !== span) span.appendChild(child);
+        if (!group || count >= 48 || matrix !== transform || baseline !== y) {
+          group = label;
+          group.removeAttribute('data-vwd-cell');
+          transform = matrix;
+          y = baseline;
+          count = 0;
+        }
+        if (span.parentNode !== group) group.appendChild(span);
+        if (label !== group) label.remove();
+        count++;
+        total++;
+      }
+    }
+    return total;
+  }
+
+  // WebKit can return the entire text run for tspan.getBBox(). Only in
+  // the export copy, restore independent labels inside the selected columns
+  // before measuring them. Read all lane matrices before modifying the SVG.
+  function unpackFocusLabels(svg, focus) {
+    const spans = svg.querySelectorAll('tspan[data-vwd-cell]');
+    if (!spans.length) return;
+    const matrices = new Map();
+    for (const span of spans) {
+      const draw = span.parentNode.parentNode;
+      if (!matrices.has(draw)) matrices.set(draw, draw.getCTM());
+    }
+    for (const span of spans) {
+      const group = span.parentNode;
+      const m = matrices.get(group.parentNode);
+      const cell = span.getAttribute('data-vwd-cell');
+      const [left, right] = cell.split(' ', 2).map(Number);
+      if (m && (m.e + m.a * right <= focus.x || m.e + m.a * left >= focus.x + focus.width)) {
+        span.remove();
+      } else {
+        const label = group.cloneNode(false);
+        label.setAttribute('x', span.getAttribute('x'));
+        label.setAttribute('data-vwd-cell', cell);
+        span.removeAttribute('x');
+        span.removeAttribute('data-vwd-cell');
+        label.appendChild(span);
+        group.before(label);
+      }
+      if (!group.firstChild) group.remove();
+    }
+  }
+
+  // Reserve space once per fresh SVG. Keep the group transform on the
+  // referenced element so frozen group names move with the lanes too.
+  function reserveCursorHeader(svg) {
+    const waves = svg.querySelector('g[id^="waves_"]');
+    const view = svg.viewBox.baseVal;
+    if (!waves || !view.height) return;
+    const height = view.height + CURSOR_HEADER_HEIGHT;
+    for (const node of waves.children) {
+      if (node.localName === 'rect') node.setAttribute('height', height);
+      else if (node.localName === 'g') {
+        node.setAttribute('transform', 'translate(0 ' + CURSOR_HEADER_HEIGHT + ') ' + (node.getAttribute('transform') || ''));
+      }
+    }
+    svg.setAttribute('viewBox', [view.x, view.y, view.width, height].join(' '));
+    svg.setAttribute('height', height);
+  }
+
   function getSvgMetrics(svg) {
     const viewBox = svg && svg.viewBox && svg.viewBox.baseVal;
     let width = viewBox && viewBox.width > 0 ? viewBox.width : parseFloat(svg && svg.getAttribute('width'));
@@ -474,6 +564,170 @@
     return '<button type="button" class="presenter-button ' + (extraClass || '')
       + '" data-action="' + action + '" title="' + title + '">'
       + icon(iconName) + '<span>' + label + '</span></button>';
+  }
+
+  // Firefox reshapes thousands of numbers on every scale change. Rasterize
+  // just the current page in short bands, keeping the SVG paint order intact.
+  function zoomBand(node, first, end, crop) {
+    if (node.localName !== 'svg' && !/^(waves|lanes|wavegaps)_/.test(node.id)
+        && !(crop && /^wavelane_/.test(node.id))) return node.cloneNode(true);
+    const copy = node.cloneNode(false);
+    for (const child of node.children) {
+      const row = /^(?:wavelane|wavegap)_(\d+)_/.exec(child.id);
+      if (row && (+row[1] < first || +row[1] >= end)) continue;
+      // Only plain numeric chunks are ordered by x. Do not cull custom labels.
+      if (crop && child.localName === 'text' && child.firstElementChild?.hasAttribute('data-vwd-cell')) {
+        const matrix = child.getCTM();
+        if (matrix && matrix.a > 0 && !matrix.b && !matrix.c) {
+          const left = Number(child.firstElementChild.getAttribute('data-vwd-cell').split(' ')[0]);
+          const right = Number(child.lastElementChild.getAttribute('data-vwd-cell').split(' ')[1]);
+          if (matrix.e + left * matrix.a > crop.x + crop.width || matrix.e + right * matrix.a < crop.x) continue;
+        }
+      }
+      copy.appendChild(zoomBand(child, first, end, crop));
+    }
+    return copy;
+  }
+
+  async function paintZoomArea(view, box, scale, job) {
+    const { svg, laneBounds: lanes } = view;
+    const canvas = document.createElement('canvas');
+    job.buffers.push(canvas);
+    const width = canvas.width = Math.max(1, Math.floor(box.width * scale));
+    const height = canvas.height = Math.max(1, Math.floor(box.height * scale));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, width, height);
+    const unit = box.height / height;
+    const serializer = new XMLSerializer();
+    const language = svg.getAttribute('lang') || svg.getAttribute('xml:lang') || svg.ownerDocument.documentElement.lang;
+    // Multiline rows lock the stroke to the SVG viewport. For a raster
+    // preview that viewport is in bitmap pixels, not the original SVG units.
+    const widths = new Map();
+    for (const shape of svg.querySelectorAll('defs [style*="non-scaling-stroke"]')) {
+      const key = shape.getAttribute('class');
+      if (!key || widths.has(key)) continue;
+      const stroke = root.getComputedStyle(shape);
+      widths.set(key, stroke.stroke === 'none' ? null : parseFloat(stroke.strokeWidth) / unit);
+    }
+    let top = 0;
+    const crop = box.width < view.svgMetrics.width ? box : null;
+    const batch = crop ? 8 : 4;
+    for (let first = 0; first < lanes.length && top < height; first += batch) {
+      const end = Math.min(first + batch, lanes.length);
+      const bottom = end === lanes.length ? height : Math.min(height, Math.round((lanes[end].y - 5 - box.y) / unit));
+      if (bottom <= top) continue;
+      await new Promise(resolve => {
+        if (crop) setTimeout(resolve, 0);
+        else if (root.requestIdleCallback) root.requestIdleCallback(resolve, { timeout: 150 });
+        else setTimeout(resolve, 16);
+      });
+      if (job.cancelled) return;
+      const band = zoomBand(svg, first, end, crop);
+      // Standalone SVG images otherwise lose the page's fallback font selection.
+      if (language) {
+        band.setAttribute('lang', language);
+        band.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:lang', language);
+      }
+      if (widths.size) {
+        for (const shape of band.querySelectorAll('[style*="non-scaling-stroke"]')) {
+          const stroke = widths.get(shape.getAttribute('class'));
+          if (Number.isFinite(stroke)) shape.style.strokeWidth = stroke + 'px';
+        }
+      }
+      band.style.cssText = 'text-rendering:geometricPrecision';
+      band.setAttribute('width', width);
+      band.setAttribute('height', bottom - top);
+      band.setAttribute('viewBox', [box.x, box.y + top * unit, box.width, (bottom - top) * unit].join(' '));
+      band.setAttribute('preserveAspectRatio', 'none');
+      const xml = serializer.serializeToString(band);
+      const url = URL.createObjectURL(new Blob([xml], { type: 'image/svg+xml' }));
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        if (job.cancelled) return;
+        ctx.drawImage(image, 0, top);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      top = bottom;
+    }
+    return canvas;
+  }
+
+  async function buildZoomPreview(view, preview) {
+    const box = view.svgMetrics;
+    const scale = Math.min(0.75, 8192 / Math.max(box.width, box.height),
+      Math.sqrt(PREVIEW_PIXELS / (box.width * box.height)));
+    if (scale < 0.1) return null;
+    const canvas = await paintZoomArea(view, box, scale, preview);
+    if (!canvas) return null;
+    // Both panes share one decoded image. Never swap in a partial preview.
+    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+    canvas.width = 0;
+    if (!blob || view.zoomPreview !== preview) return;
+    const url = URL.createObjectURL(blob);
+    try {
+      const images = [new Image(), new Image()];
+      for (const image of images) {
+        image.className = 'presenter-zoom-preview';
+        image.alt = '';
+        image.src = url;
+      }
+      await Promise.all(images.map(image => image.decode()));
+      return { images, scale };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // At reading scale, prepare only the visible parts of the page. Both
+  // panes together have the same pixel budget as the overview.
+  function zoomArea({ viewport, surfaceOrigin }, scale, box, pad) {
+    const x = viewport.scrollLeft - surfaceOrigin.left;
+    const y = viewport.scrollTop - surfaceOrigin.top;
+    const left = Math.max(0, (x - pad) / scale);
+    const top = Math.max(0, (y - pad) / scale);
+    const right = Math.min(box.width, (x + viewport.clientWidth + pad) / scale);
+    const bottom = Math.min(box.height, (y + viewport.clientHeight + pad) / scale);
+    return { left, top, right, bottom, x: left + box.x, y: top + box.y, width: right - left, height: bottom - top };
+  }
+
+  function coversZoomArea(view, panes) {
+    const detail = view.zoomDetail;
+    if (!detail?.images || panes.length !== detail.areas.length ||
+        view.scale * root.devicePixelRatio > detail.scale * 1.2) return false;
+    return panes.every((pane, index) => {
+      const area = detail.areas[index];
+      const rect = zoomArea(pane, view.scale, view.svgMetrics, 0);
+      return rect.left >= area.left && rect.top >= area.top && rect.right <= area.right && rect.bottom <= area.bottom;
+    });
+  }
+
+  async function buildZoomDetail(view, detail) {
+    const panes = view.split ? view.split.visiblePanes() : [view];
+    const areas = panes.map(pane => zoomArea(pane, view.scale, view.svgMetrics, 60));
+    if (areas.some(a => a.width <= 0 || a.height <= 0)) return;
+    const density = view.scale * root.devicePixelRatio;
+    const pixels = areas.reduce((sum, a) => sum + a.width * a.height, 0);
+    const scale = Math.min(density * 2.25, Math.sqrt(PREVIEW_PIXELS / pixels));
+    if (scale < density || areas.some(a => Math.max(a.width, a.height) * scale > 8192)) return;
+    const images = await Promise.all(areas.map(async area => {
+      const canvas = await paintZoomArea(view, area, scale, detail);
+      if (!canvas) return;
+      canvas.className = 'presenter-zoom-preview';
+      for (const key of ['left', 'top', 'width', 'height']) canvas.style[key] = area[key] + 'px';
+      return canvas;
+    }));
+    if (!detail.cancelled) Object.assign(detail, { areas, scale, images });
+  }
+
+  function discardPreview(job) {
+    if (!job) return;
+    job.cancelled = true;
+    clearTimeout(job.timer);
+    for (const canvas of job.buffers || []) canvas.width = 0;
   }
 
   class PresenterView {
@@ -1433,6 +1687,7 @@
     }
 
     async renderWave(options) {
+      this.resetWheelZoom();
       const opts = options || {};
       const sequence = ++this.renderSequence;
       const previousView = opts.preserveView ? {
@@ -1453,14 +1708,7 @@
         if (!root.WaveDrom || typeof root.WaveDrom.RenderWaveForm !== 'function') {
           throw new Error('WaveDrom 渲染模块未加载');
         }
-        root.WaveDrom.RenderWaveForm(0, source, prefix, false);
-        const svg = this.display.querySelector('svg');
-        if (!svg) throw new Error('WaveDrom 未生成波形 SVG');
-        this.alignRenderedWave(svg, source);
-        if (root.VisualWaveDromParameters) {
-          root.VisualWaveDromParameters.decorate(this.display, this.source, this.renderWindow);
-        }
-        batchWaveStrokes(svg);
+        const svg = this.prepareWave(prefix, source, this.display, this.source, this.renderWindow);
         this.svg = svg;
         this.svgMetrics = getSvgMetrics(svg);
         svg.style.width = this.svgMetrics.width + 'px';
@@ -1498,6 +1746,19 @@
         this.drawAnnotations();
         this.updateWindowControls();
         this.hideStageMessage();
+        if (this.numericCount >= 6000 && this.numericCount <= 50000 && /Firefox\//.test(root.navigator.userAgent)
+            && !svg.querySelector('image, foreignObject')) {
+          const preview = this.zoomPreview = { buffers: [] };
+          preview.timer = setTimeout(async () => {
+            // Decoding can be unavailable. Leave the live SVG in place.
+            const result = await buildZoomPreview(this, preview).catch(() => null);
+            if (this.zoomPreview === preview) {
+              discardPreview(preview);
+              this.zoomPreview = result;
+              this.scheduleZoomDetail();
+            }
+          }, 350);
+        }
         return true;
       } catch (error) {
         this.svg = null;
@@ -1514,20 +1775,48 @@
       }
     }
 
+    prepareWave(prefix, source, display, parameterSource, parameterWindow) {
+      const rows = this.adapter.projectRows?.(source, LARGE_WINDOW_COLUMNS);
+      const projection = rows?.repeated.size ? rows : null;
+      root.WaveDrom.RenderWaveForm(0, projection ? projection.source : source, prefix, false);
+      const svg = display.querySelector('svg');
+      if (!svg) throw new Error('WaveDrom 未生成波形 SVG');
+      // A freshly rendered export and a clone of the screen must use the
+      // same stroke joins and geometry, including labels split by a gap.
+      svg.setAttribute('data-vwd-focusable', '1');
+      this.alignRenderedWave(svg, source, projection);
+      if (root.VisualWaveDromParameters && parameterSource) {
+        root.VisualWaveDromParameters.decorate(display, parameterSource, parameterWindow);
+      }
+      batchWaveStrokes(svg);
+      const count = batchNumericLabels(svg);
+      if (display === this.display) this.numericCount = count;
+      reserveCursorHeader(svg);
+      return svg;
+    }
+
     collectGeometry() {
       const lanes = getLaneGroups(this.svg);
-      this.laneBounds = lanes.map(getElementBounds);
-      const drawBounds = lanes.map(function (lane) {
-        return getElementBounds(lane.querySelector('[id^="wavelane_draw_"]'));
+      // Measure the grid, not the ink. A flat signal has zero ink height
+      // and clock arrows can protrude to the left of the first cycle.
+      const socket = this.svg.querySelector('defs #socket rect');
+      const unit = Number(socket?.getAttribute('width')) || 20;
+      const rowHeight = Number(socket?.getAttribute('height')) || 20;
+      const tick = this.svg.querySelector('[id^="gmarks_"] line[id^="gmark_1_"]');
+      const scale = Math.max(1, Math.min(100, Math.round(Number(this.renderSource?.config?.hscale)) || 1));
+      this.cycleWidth = Number(tick?.getAttribute('x1')) || 2 * unit * scale;
+      this.laneBounds = lanes.map(lane => {
+        const origin = lane.getCTM();
+        if (!origin) return getElementBounds(lane);
+        const draw = lane.querySelector('[id^="wavelane_draw_"]');
+        // WaveDrom reserves one socket after the plot, and shifts the
+        // grid half a unit for crisp lines. This also works with marks off.
+        const width = this.svgMetrics.width - (origin.e - 0.5) - unit;
+        const height = Number(draw?.getAttribute('data-vwd-data-height')) || rowHeight;
+        return { x: origin.e, y: origin.f, width: Math.max(0, width), height };
       });
-      const fallback = {
-        x: this.svgMetrics.x,
-        y: this.svgMetrics.y,
-        width: this.svgMetrics.width,
-        height: this.svgMetrics.height
-      };
-      this.plotBounds = unionBounds(drawBounds, fallback);
-      if (this.plotBounds.width < 1) this.plotBounds = fallback;
+      this.plotBounds = unionBounds(this.laneBounds, this.svgMetrics);
+      if (this.plotBounds.width < 1) this.plotBounds = { ...this.svgMetrics };
       this.buildFrozenLabels();
     }
 
@@ -1576,6 +1865,7 @@
 
     updateFrozenLabels() {
       this.forEachPane(() => this.updateFrozenPaneLabels());
+      this.scheduleZoomDetail();
     }
 
     updateFrozenPaneLabels() {
@@ -1652,9 +1942,26 @@
         originY: originY, height: height, width: width };
     }
 
+    fitScale() {
+      const panes = this.split ? this.split.visiblePanes() : [this];
+      let scale = 2.2;
+      for (const { viewport } of panes) {
+        scale = Math.min(scale, Math.max(1, viewport.clientWidth - 58) / this.svgMetrics.width,
+          Math.max(1, viewport.clientHeight - 46) / this.svgMetrics.height);
+      }
+      return scale;
+    }
+
+    limitScale(scale) {
+      // The normal zoom floor must not crop a wide page in a narrow pane.
+      const floor = scale < MIN_SCALE ? Math.min(MIN_SCALE, this.fitScale()) : MIN_SCALE;
+      return clamp(scale, floor, MAX_SCALE);
+    }
+
     setScale(scale, centerContent, options) {
       const settings = options || {};
-      this.scale = clamp(scale, MIN_SCALE, MAX_SCALE);
+      if (!settings.deferViewportSync && this.wheelZoomTimer) this.finishWheelZoom();
+      this.scale = this.limitScale(scale);
       this.forEachPane(() => this.setPaneScale(centerContent));
       if (this.annotations.marks.some((mark) => isShapeKind(mark.kind))) this.scheduleAnnotationDraw();
       if (!settings.deferViewportSync) {
@@ -1691,10 +1998,8 @@
 
     fitToWindow(showMessage) {
       if (!this.svg || !this.svgMetrics) return;
-      const widthScale = Math.max(1, this.viewport.clientWidth - 58) / this.svgMetrics.width;
-      const heightScale = Math.max(1, this.viewport.clientHeight - 46) / this.svgMetrics.height;
       this.fitMode = true;
-      this.setScale(Math.min(widthScale, heightScale, 2.2), true);
+      this.setScale(this.fitScale(), true);
       if (showMessage) this.showToast('已适应当前窗口');
     }
 
@@ -1721,20 +2026,83 @@
       });
     }
 
+    scheduleZoomDetail() {
+      const overview = this.zoomPreview;
+      if (!overview?.images) return;
+      const panes = this.split ? this.split.visiblePanes() : [this];
+      // Panning before the zoom timeout must not expose a blank strip.
+      if (this.wheelZoomTimer) {
+        if (this.activeZoomImages === overview.images || coversZoomArea(this, panes)) return;
+        this.finishWheelZoom();
+      }
+      const reading = this.scale * root.devicePixelRatio > overview.scale * 1.15;
+      if (reading && coversZoomArea(this, panes)) return;
+      discardPreview(this.zoomDetail);
+      this.zoomDetail = null;
+      if (!reading) return;
+      const detail = this.zoomDetail = { buffers: [] };
+      detail.timer = setTimeout(() => {
+        buildZoomDetail(this, detail).catch(() => {
+          discardPreview(detail);
+          if (this.zoomDetail === detail) this.zoomDetail = null;
+        });
+      }, 95);
+    }
+
+    finishWheelZoom() {
+      clearTimeout(this.wheelZoomTimer);
+      this.wheelZoomTimer = 0;
+      this.app?.classList.remove('is-wheel-zooming');
+      if (this.activeZoomImages) {
+        for (const pane of this.split?.panes || [this]) pane.display.classList.remove('is-previewing');
+        for (const image of this.activeZoomImages) image.remove();
+        this.activeZoomImages = null;
+      }
+    }
+
+    resetWheelZoom() {
+      cancelAnimationFrame(this.wheelZoomFrame);
+      this.wheelZoomFrame = 0;
+      this.pendingWheelZoom = null;
+      this.finishWheelZoom();
+      discardPreview(this.zoomDetail);
+      this.zoomDetail = null;
+      discardPreview(this.zoomPreview);
+      this.zoomPreview = null;
+    }
+
+    beginWheelZoom(panes, scale) {
+      const overview = this.zoomPreview;
+      const images = overview?.images && scale * root.devicePixelRatio <= overview.scale * 1.15
+        ? overview.images : coversZoomArea(this, panes) ? this.zoomDetail.images : null;
+      if (this.activeZoomImages && this.activeZoomImages !== images) this.finishWheelZoom();
+      if (images && !this.activeZoomImages) {
+        this.activeZoomImages = images;
+        panes.forEach(({ display }, index) => {
+          display.after(images[index]);
+          display.classList.add('is-previewing');
+        });
+      }
+      if (USE_WHEEL_ZOOM_LAYER || images) {
+        if (images === overview?.images && this.zoomDetail) {
+          discardPreview(this.zoomDetail);
+          this.zoomDetail = null;
+        }
+        clearTimeout(this.wheelZoomTimer);
+        this.wheelZoomTimer = setTimeout(() => {
+          this.finishWheelZoom();
+          this.scheduleZoomDetail();
+        }, 200);
+      }
+    }
+
     applyWheelZoom(pending) {
-      const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.scale * Math.exp(-pending.pixels * 0.0016)));
+      const scale = this.limitScale(this.scale * Math.exp(-pending.pixels * 0.0016));
       if (scale === this.scale) return;
       const panes = this.split ? this.split.visiblePanes() : [this];
       const source = panes.find(pane => pane.viewport === pending.viewport);
       if (!source) return;
-      if (USE_WHEEL_ZOOM_LAYER) {
-        if (!this.wheelZoomTimer) this.app.classList.add('is-wheel-zooming');
-        clearTimeout(this.wheelZoomTimer);
-        this.wheelZoomTimer = setTimeout(() => {
-          this.wheelZoomTimer = 0;
-          this.app.classList.remove('is-wheel-zooming');
-        }, 200);
-      }
+      if (USE_WHEEL_ZOOM_LAYER && !this.wheelZoomTimer) this.app.classList.add('is-wheel-zooming');
       const ratio = scale / this.scale;
       const rect = pending.viewport.getBoundingClientRect();
       // Scale the wave, not its centered margins. Keep the other pane centered
@@ -1754,6 +2122,9 @@
           top: (top + y - surfaceOrigin.top) * ratio - y + clamp(dy * ratio, -0.5, 0.5)
         };
       });
+      // Suppress the first expensive SVG layout before changing its transform.
+      // The post-scroll check in scheduleZoomDetail revalidates both panes.
+      this.beginWheelZoom(panes, scale);
       this.setScale(scale, false, { deferViewportSync: true });
       for (const anchor of anchors) {
         const { viewport, surfaceOrigin } = anchor.pane;
@@ -1797,11 +2168,18 @@
       if (total <= MAX_DIRECT_COLUMNS) return;
       const maxStart = Math.max(0, total - this.windowSize);
       const current = clamp(this.windowStart, 0, maxStart);
-      const next = clamp(current + direction * this.windowSize, 0, maxStart);
+      // A partial last page overlaps the previous one. Undo that overlap
+      // when going back, except when a live edit clipped a longer step:
+      // in that case move a full window from the currently visible start.
+      const lastPage = current === maxStart && current === this.windowStart;
+      const next = lastPage && direction < 0
+        ? Math.max(0, (Math.ceil(current / this.windowSize) - 1) * this.windowSize)
+        : clamp(current + direction * this.windowSize, 0, maxStart);
       if (next === current) return;
       this.windowStart = next;
-      await this.renderWave({ preserveView: false });
-      this.showToast('已显示列 ' + (this.renderWindow.start + 1) + '-' + this.renderWindow.end);
+      if (await this.renderWave({ preserveView: false })) {
+        this.showToast('已显示列 ' + (this.renderWindow.start + 1) + '-' + this.renderWindow.end);
+      }
     }
 
     setTool(tool, force) {
@@ -2022,6 +2400,9 @@
       }
       const prefix = 'presenter-capture-' + (++this.copySequence) + '-';
       const host = document.createElement('div');
+      // Match the live view's font metrics before WaveDrom measures names
+      // and fits labels, even when the export regenerates the full SVG.
+      host.className = 'presenter-wave-display';
       host.style.cssText = 'position:fixed;left:-100000px;top:0;opacity:0;pointer-events:none';
       document.body.appendChild(host);
       try {
@@ -2030,20 +2411,15 @@
           const display = document.createElement('div');
           display.id = prefix + '0';
           host.appendChild(display);
-          root.WaveDrom.RenderWaveForm(0, cloneValue(request.source), prefix, false);
-          svg = display.querySelector('svg');
-          if (!svg) throw new Error('missing-waveform');
-          this.alignRenderedWave(svg, request.source);
-          if (root.VisualWaveDromParameters && request.parameterSource) {
-            root.VisualWaveDromParameters.decorate(display, request.parameterSource,
-              fullRender ? null : request.parameterWindow);
-          }
+          svg = this.prepareWave(prefix, cloneValue(request.source), display, request.parameterSource,
+            fullRender ? null : request.parameterWindow);
         } else {
           host.appendChild(svg);
         }
         const snapshot = new PresenterView({});
         snapshot.svg = svg;
         snapshot.svgMetrics = getSvgMetrics(svg);
+        snapshot.renderSource = request.source;
         snapshot.renderWindow = fullRender ? { start: 0, end: request.total, size: request.total } : request.window;
         snapshot.rowKeys = request.rowKeys;
         snapshot.rowKeyIndices = new Map(request.rowKeys.map((key, index) => [key, index]));
@@ -2065,10 +2441,12 @@
           const last = focus.mode === 'columns' ? request.rowKeys.length - 1 : Math.max(snapshot.resolveAnchorRow(focus.start), snapshot.resolveAnchorRow(focus.end));
           for (let row = first; row <= last; row++) focusRows.push(row);
         }
+        const bounds = snapshot.getFocusBounds();
+        if (request.mode === 'focus' && bounds) unpackFocusLabels(svg, bounds);
         return root.VisualWaveDromPresenterExport.compose({
           svg: svg, overlay: snapshot.overlay, metrics: snapshot.svgMetrics, plot: snapshot.plotBounds,
           names: getLaneGroups(svg).map((lane) => getElementBounds(lane.querySelector('text.info'))),
-          focus: snapshot.getFocusBounds(), focusRows: focusRows
+          focus: bounds, focusRows: focusRows
         }, request.mode);
       } finally {
         host.remove();
@@ -2602,8 +2980,7 @@
       const rowIndex = this.laneIndexFromY(point.y);
       const lane = this.laneBounds[rowIndex];
       return {
-        cycle: this.renderWindow.start + (point.x - this.plotBounds.x)
-          / Math.max(1, this.plotBounds.width) * Math.max(1, this.renderWindow.size),
+        cycle: this.renderWindow.start + (point.x - this.plotBounds.x) / this.cycleWidth,
         rowIndex: rowIndex,
         rowKey: this.rowKeys[rowIndex] || '',
         offsetY: point.y - (lane ? lane.y + lane.height / 2 : this.svgMetrics.y)
@@ -2613,8 +2990,7 @@
     pointFromAnchor(anchor) {
       const lane = !this.anchorBelowRows(anchor) && this.laneBounds[this.resolveAnchorRow(anchor)];
       return {
-        x: this.plotBounds.x + (anchor.cycle - this.renderWindow.start)
-          / Math.max(1, this.renderWindow.size) * this.plotBounds.width,
+        x: this.plotBounds.x + (anchor.cycle - this.renderWindow.start) * this.cycleWidth,
         y: lane ? lane.y + lane.height / 2 + anchor.offsetY : this.svgMetrics.y + this.svgMetrics.height + 1
       };
     }
@@ -2914,16 +3290,14 @@
 
     cycleFromX(x) {
       if (!this.plotBounds || !this.renderWindow) return 0;
-      const ratio = clamp((x - this.plotBounds.x) / Math.max(1, this.plotBounds.width), 0, 1);
-      const cycle = this.renderWindow.start + ratio * Math.max(1, this.renderWindow.size);
+      const cycle = this.renderWindow.start + clamp(x - this.plotBounds.x, 0, this.plotBounds.width) / this.cycleWidth;
       return Math.round(cycle * 2) / 2;
     }
 
     xFromCycle(cycle) {
       if (!this.plotBounds || !this.renderWindow || !Number.isFinite(cycle)) return null;
-      if (cycle < this.renderWindow.start || cycle > this.renderWindow.end) return null;
-      const ratio = (cycle - this.renderWindow.start) / Math.max(1, this.renderWindow.size);
-      return this.plotBounds.x + ratio * this.plotBounds.width;
+      const offset = (cycle - this.renderWindow.start) * this.cycleWidth;
+      return offset < 0 || offset > this.plotBounds.width ? null : this.plotBounds.x + offset;
     }
 
     laneIndexFromY(y) {
@@ -3127,8 +3501,10 @@
         const focus = this.annotations.focus;
         if (drag.kind === 'focus' && focus) {
           if (focus.mode === 'columns' && focus.start.cycle === focus.end.cycle) {
-            focus.start.cycle = clamp(Math.floor(focus.start.cycle), 0, Math.max(0, this.renderWindow.end - 1));
-            focus.end.cycle = Math.min(this.renderWindow.end, focus.start.cycle + 1);
+            const start = this.renderWindow.start;
+            const end = start + this.plotBounds.width / this.cycleWidth;
+            focus.start.cycle = clamp(Math.floor(focus.start.cycle), start, Math.max(start, end - 1));
+            focus.end.cycle = Math.min(end, focus.start.cycle + 1);
           } else if (focus.mode === 'rectangle') {
             const start = this.pointFromAnchor(focus.start);
             const end = this.pointFromAnchor(focus.end);
@@ -3375,10 +3751,13 @@
       });
       line.dataset.cursor = name;
       this.overlay.appendChild(line);
-      const labelY = Math.max(this.svgMetrics.y + 9, plot.y - 8);
+      const labelY = this.svgMetrics.y + CURSOR_HEADER_HEIGHT / 2;
+      const labelX = this.annotations.cursorA === this.annotations.cursorB
+        ? x + (name === 'A' ? -9 : 9) : x;
       this.overlay.appendChild(createSvgElement('rect', {
         class: 'presenter-cursor-label-bg cursor-' + lower,
-        x: x - 8,
+        'data-cursor-x': x,
+        x: labelX - 8,
         y: labelY - 8,
         width: 16,
         height: 16,
@@ -3386,7 +3765,8 @@
       }));
       const text = createSvgElement('text', {
         class: 'presenter-cursor-label presenter-cursor-label-text',
-        x: x,
+        'data-cursor-x': x,
+        x: labelX,
         y: labelY
       });
       text.textContent = name;
@@ -3901,6 +4281,7 @@
 
     destroy() {
       this.destroyed = true;
+      this.resetWheelZoom();
       if (this.notesMedia) this.notesMedia.removeEventListener('change', this.onNotesSizeChange);
       if (this.split) this.split.destroy();
       if (this.gifController) this.gifController.abort();
@@ -3915,13 +4296,7 @@
       cancelAnimationFrame(this.annotationFrame);
       cancelAnimationFrame(this.viewportFrame);
       cancelAnimationFrame(this.resizeFrame);
-      cancelAnimationFrame(this.wheelZoomFrame);
-      clearTimeout(this.wheelZoomTimer);
-      this.wheelZoomTimer = 0;
-      this.app?.classList.remove('is-wheel-zooming');
       this.viewportFrame = 0;
-      this.wheelZoomFrame = 0;
-      this.pendingWheelZoom = null;
       this.hideLaser();
       this.clearPointerStroke();
       if (this.resizeObserver) this.resizeObserver.disconnect();

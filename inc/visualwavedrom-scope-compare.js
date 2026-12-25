@@ -1742,7 +1742,7 @@
     }
 
     snapColumn(column, total = this.result.total) {
-      return Math.max(0, Math.min(Math.round(column * 2) / 2, Math.ceil(total * 2) / 2 - 0.5));
+      return Math.max(0, Math.min(Math.round(column * 2) / 2, global.VisualWaveDromScopeWorkerCore.lastCursorColumn(total)));
     }
 
     selectCursor(name) {

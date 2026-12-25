@@ -59,6 +59,7 @@ type importCatalog struct {
 }
 
 type importManager struct {
+	tempDir       string
 	rootDir       string
 	importRootDir string
 	schemeDir     string
@@ -1555,7 +1556,10 @@ func (m *importManager) runUploaded(
 		return nil, errors.New("uploaded waveform data file exceeds 128 MB")
 	}
 	uploadedName := safeUploadName(fileName)
-	tempDirectory, err := os.MkdirTemp("", "visualwavedrom-import-")
+	if err := checkCacheSpace(m.tempDir, int64(len(data))); err != nil {
+		return nil, err
+	}
+	tempDirectory, err := os.MkdirTemp(m.tempDir, "visualwavedrom-import-")
 	if err != nil {
 		return nil, err
 	}
@@ -1580,7 +1584,10 @@ func (m *importManager) runTableUploaded(
 		return nil, errors.New("uploaded waveform table file exceeds 128 MB")
 	}
 	uploadedName := safeUploadName(fileName)
-	tempDirectory, err := os.MkdirTemp("", "visualwavedrom-table-import-")
+	if err := checkCacheSpace(m.tempDir, int64(len(data))); err != nil {
+		return nil, err
+	}
+	tempDirectory, err := os.MkdirTemp(m.tempDir, "visualwavedrom-table-import-")
 	if err != nil {
 		return nil, err
 	}

@@ -140,6 +140,20 @@
     }
   }
 
+  function glyphPathAt(d, x) {
+    // The 0-to-Z and X-to-Z glyphs switch from relative lines to an
+    // absolute cubic. Only the latter's coordinates need the X offset.
+    let prefix = '';
+    if (d[0] === 'm') {
+      const cubic = d.indexOf('C');
+      prefix = 'M' + x + ',0';
+      if (cubic < 0) return prefix + d;
+      prefix += d.slice(0, cubic);
+      d = d.slice(cubic);
+    }
+    return prefix + d.replace(/([\d.]+),/g, (_, dx) => (x + Number(dx)) + ',');
+  }
+
   function repeatedGlyphPaths(svg, first, second, count) {
     // Keep only the last length per glyph pair. Paths come from the active
     // skin; unknown geometry must fall back to the individual use elements.
@@ -149,7 +163,7 @@
     const group = document.createElementNS(SVG_NS, 'g');
     const pair = first === second ? [first] : [first, second];
     for (const [offset, ref] of pair.entries()) {
-      const glyph = svg.getElementById(ref);
+      const glyph = (svg.__vwdPreviewSkin || svg).getElementById(ref);
       if (!glyph?.children.length || glyph.hasAttribute('transform')) return null;
       for (const part of glyph.children) {
         const d = part.getAttribute('d');
@@ -158,10 +172,7 @@
         const path = part.cloneNode(false);
         let run = '';
         for (let i = offset; i < 2 * count; i += pair.length) {
-          const x = 20 * i;
-          // Relative moves start a new glyph; absolute pairs need only an X offset.
-          run += d[0] === 'm' ? 'M' + x + ',0' + d
-            : d.replace(/(\d+),/g, (_, dx) => (x + Number(dx)) + ',');
+          run += glyphPathAt(d, 20 * i);
         }
         path.setAttribute('d', run);
         group.appendChild(path);
@@ -171,15 +182,61 @@
     return group.cloneNode(true);
   }
 
+  // Even a short run of alternating levels creates hundreds of shadow
+  // paths for unknowns. Keep the original subpaths, grouped by stroke.
+  function batchLogicBand(draw, uses, hrefs) {
+    const svg = draw.ownerSVGElement;
+    const skinName = svg.__vwdRowRenderState.source?.config?.skin;
+    if ((skinName && skinName !== 'default') || draw.__vwdClipX
+        || draw.childElementCount !== uses.length
+        || !hrefs.every(ref => /^(000|111|xxx|zzz|[01xz]m[01xz]|[pn]clk)$/.test(ref))) return false;
+    const skin = svg.__vwdPreviewSkin || svg;
+    const glyphs = svg.__vwdLogicGlyphs ||= new Map();
+    const strokes = new Map();
+    for (let i = 0; i < uses.length; i++) {
+      const x = 20 * i;
+      if (uses[i].getAttribute('transform') !== (i ? 'translate(' + x + ')' : null)) return false;
+      const ref = hrefs[i];
+      let parts = glyphs.get(ref);
+      if (!parts) {
+        const glyph = skin.getElementById(ref);
+        if (!glyph?.children.length || glyph.hasAttribute('transform')) return false;
+        parts = [];
+        for (const part of glyph.children) {
+          const d = part.getAttribute('d'), style = part.getAttribute('class');
+          if (part.localName !== 'path' || part.id || part.hasAttribute('transform')
+              || (style !== 's1' && style !== 's2')
+              || !/^(?:M[\d., ]+|m[-\d., c]+)(?:C [\d., ]+)?$/.test(d)) return false;
+          parts.push({ part, style, d });
+        }
+        glyphs.set(ref, parts);
+      }
+      for (const { part, style, d } of parts) {
+        if (!strokes.has(style)) strokes.set(style, { path: part.cloneNode(false), d: '' });
+        strokes.get(style).d += glyphPathAt(d, x);
+      }
+    }
+    const band = document.createElementNS(SVG_NS, 'g');
+    for (const { path, d } of strokes.values()) {
+      path.setAttribute('d', d);
+      band.appendChild(path);
+    }
+    draw.replaceChildren(band);
+    return true;
+  }
+
   function batchGlyphRuns(draw, uses, hrefs) {
     const svg = draw.ownerSVGElement;
     // Only combine pairs on the regular 20-unit grid. Keep individually
     // transformed endpoints, gaps, text and hit targets intact.
-    if (uses.length < 12) return;
+    if (uses.length < 12 || batchLogicBand(draw, uses, hrefs)) return;
     for (let i = 0; i + 1 < uses.length; i++) {
       const first = hrefs[i];
       const match = /^vmv-([2-9])-\1$/.exec(first);
-      const second = match ? 'vvv-' + match[1] : first === 'pclk' ? 'nclk' : first === 'nclk' ? 'pclk'
+      // Explicit repeats have a transition glyph, unlike a run of dots.
+      // Keep that glyph (including the small notch on 0m0 and 1m1).
+      const repeat = /^([01xz])m\1$/.exec(first);
+      const second = repeat ? repeat[1].repeat(3) : match ? 'vvv-' + match[1] : first === 'pclk' ? 'nclk' : first === 'nclk' ? 'pclk'
         : /^(000|111|xxx|zzz|vvv-[2-9])$/.test(first) ? first : null;
       if (!second || hrefs[i + 1] !== second || (match && !i)) continue;
       const shift = match ? TRANSITION_OFFSET_X : 0;
@@ -188,7 +245,9 @@
       let end = i;
       while (end + 1 < uses.length && hrefs[end] === first && hrefs[end + 1] === second
           && regular(end) && regular(end + 1)) end += 2;
-      if (end - i >= (match ? 24 : 12)) {
+      // A flat bus glyph alone contains a fill plus two rails. Even four
+      // adjacent copies cost more to instantiate than the three joined paths.
+      if (end - i >= (match ? 24 : DATA_STABLE_RE.test(first) ? 4 : 12)) {
         const band = repeatedGlyphPaths(svg, first, second, (end - i) / 2);
         if (band) {
           band.setAttribute('transform', 'translate(' + (20 * i + shift) + ' 0)');
@@ -200,7 +259,94 @@
     }
   }
 
-  function alignLane(draw, getClipId, gapGroup, signal, xmin) {
+  function busFillPath(left, right, previousLevel, nextLevel) {
+    const x1 = left ? left + 3 : 0;
+    let path = 'M' + (previousLevel === '1' ? left - 3 : x1) + ' 0H';
+    if (nextLevel === '1') path += (right + 3) + 'l-6 20';
+    else if (nextLevel === '0') path += (right - 3) + 'l6 20';
+    else if (nextLevel === 'v') path += (right - 3) + 'l3 10 -3 10';
+    else path += right + 'V20';
+    path += 'H' + (previousLevel === '0' ? left - 3 : x1);
+    return path + (previousLevel === 'v' ? 'l-3 -10Z' : 'Z');
+  }
+
+  // In a dense bus, instantiating every SVG use (including its shadow tree
+  // and clipped transition tail) dominates layout. Combine the default
+  // skin's fills by colour and draw the two rails through each crossing.
+  function batchDataBand(draw, uses, hrefs, signal) {
+    const svg = draw.ownerSVGElement;
+    const state = svg?.__vwdRowRenderState;
+    if (!state || uses.length < 12 || draw.__vwdClipX
+        || draw.__vwdPeriod !== 1 || !/^(?:vvv-[2-9]|000|111)$/.test(hrefs[0])) return false;
+    if (hrefs[0][0] !== 'v' && !hrefs.some(ref => DATA_STABLE_RE.test(ref))) return false;
+    // A chart with multiline data owns its skin. Compact the other lanes
+    // using those definitions, but keep stretched strokes on their own row.
+    if (!svg.__vwdPreviewSkin) {
+      const skinName = state.source?.config?.skin;
+      if (skinName && skinName !== 'default') return false;
+      if (Number(draw.getAttribute('data-vwd-data-height')) > 20 || dataRowExtraHeight(signal)) return false;
+    }
+    const skin = svg.__vwdPreviewSkin || svg;
+    const fills = new Map();
+    let left = 0, glyph = hrefs[0], previousLevel = '';
+    let top = glyph === '000' ? '' : 'M0 0';
+    let bottom = glyph === '111' ? '' : 'M0 20';
+    for (let i = 0; i <= uses.length; i++) {
+      const last = i === uses.length;
+      const next = hrefs[i + 1];
+      const level = glyph[0], nextLevel = next?.[0];
+      if (!last) {
+        if (uses[i].getAttribute('transform') !== (i ? 'translate(' + (20 * i) + ')' : null)) return false;
+        if (hrefs[i] === glyph) continue;
+        if (!/^(?:vvv-[2-9]|000|111)$/.test(next)) return false;
+        if (level !== 'v' && nextLevel !== 'v') return false;
+        const crossing = level + 'm' + nextLevel
+          + (level === 'v' ? '-' + glyph[4] : '') + (nextLevel === 'v' ? '-' + next[4] : '');
+        if (hrefs[i] !== crossing) return false;
+      }
+      const right = i * 20;
+      // Between buses a single binary level continues one rail. The
+      // opposite rail ends at that level and restarts at the next bus.
+      if (level !== 'v') {
+        if (level === '1') {
+          top += 'H' + (last ? right : right + 3);
+          if (!last) bottom += 'M' + (right - 3) + ' 0l6 20';
+        } else {
+          bottom += 'H' + (last ? right : right + 3);
+          if (!last) top += 'M' + (right - 3) + ' 20l6 -20';
+        }
+      } else {
+        const fill = busFillPath(left, right, previousLevel, nextLevel);
+        fills.set(glyph, (fills.get(glyph) || '') + fill);
+        const end = 'H' + (last ? right : right - 3);
+        top += end;
+        bottom += end;
+        if (nextLevel === '1') bottom += 'l6 -20';
+        else if (nextLevel === '0') top += 'l6 20';
+        else if (nextLevel === 'v') [top, bottom] = [bottom + 'l6 -20', top + 'l6 20'];
+      }
+      if (last) break;
+      left = right;
+      previousLevel = level;
+      glyph = next;
+    }
+    const band = document.createElementNS(SVG_NS, 'g');
+    for (const [ref, d] of fills) {
+      const fill = skin.getElementById(ref)?.firstElementChild?.cloneNode(false);
+      if (fill?.localName !== 'path') return false;
+      fill.setAttribute('d', d);
+      band.appendChild(fill);
+    }
+    const rails = skin.getElementById(glyph)?.lastElementChild?.cloneNode(false);
+    if (rails?.localName !== 'path') return false;
+    rails.setAttribute('d', top + bottom);
+    band.appendChild(rails);
+    draw.insertBefore(band, uses[0]);
+    for (const use of uses) use.remove();
+    return true;
+  }
+
+  function alignLane(draw, getClipId, gapGroup, signal, xmin, hscale) {
     if (!draw || draw.getAttribute(ALIGNED_ATTRIBUTE) === '1') return { transitions: 0, labels: 0 };
 
     draw.__vwdPeriod = Number(signal?.period) || 1;
@@ -209,6 +355,17 @@
       return node.namespaceURI === SVG_NS && node.localName === 'use';
     });
     const hrefs = uses.map(getHref);
+    // Slicing replaces a leading "|" with the preceding state. Restore
+    // just its mask at WaveDrom's first cycle centre before fitting labels.
+    if (signal?._vwdLeadingGap && gapGroup && uses.length) {
+      const scale = Math.min(100, Math.max(1, Math.round(Number(hscale)) || 1));
+      const x = 20 * (draw.__vwdPeriod * scale - 2 * (Number(signal.phase) || 0) - xmin);
+      const marker = document.createElementNS(SVG_NS, 'use');
+      marker.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#gap');
+      marker.setAttribute('transform', 'translate(' + x + ')');
+      gapGroup.prepend(marker);
+    }
+    const batched = batchDataBand(draw, uses, hrefs, signal);
     // The crossing moves left by 6 units. The preceding flat data block
     // must end there too, otherwise its fill and rails protrude into the X.
     function beforeCrossing(index) {
@@ -217,6 +374,7 @@
     // Each data run is made of 20-unit stable glyphs plus its leading
     // transition. Use the rendered run, including phase and fractional periods.
     const areas = [];
+    const forFocus = draw.ownerSVGElement?.hasAttribute('data-vwd-focusable');
     const gaps = gapGroup?.children;
     const origin = gaps?.length ? localTransform(draw)?.e || 0 : 0;
     let runStart = -1, gapIndex = 0, hasShortCell = false;
@@ -231,7 +389,11 @@
         if (x > left) (positions ||= []).push(x);
         gapIndex++;
       }
-      areas.push(labelArea(left, right, positions));
+      const area = labelArea(left, right, positions);
+      // A cloned presentation can later be cropped across this cell.
+      // Retain only its own gap positions; other rows never affect it.
+      if (forFocus) area.cell = [left, right, ...(positions || [])].join(' ');
+      areas.push(area);
       runStart = -1;
     }
     let transitions = 0;
@@ -246,7 +408,7 @@
       }
       if (DATA_STABLE_RE.test(href)) {
         if (runStart < 0) runStart = index;
-        if (beforeCrossing(index)) {
+        if (!batched && beforeCrossing(index)) {
           // At the very left edge there is no preceding block to overlap.
           appendTransform(use, index ? 'translate(' + TRANSITION_OFFSET_X + ' 0)' : 'scale(' + TRANSITION_TAIL_X / 20 + ' 1)');
         }
@@ -256,10 +418,11 @@
       if (!DATA_TRANSITION_RE.test(href)) return;
       // A half-cycle cell can consist solely of its incoming transition.
       if (DATA_ENTRY_RE.test(href)) runStart = index;
+      transitions += 1;
+      if (batched) return;
       // A shifted flat block already starts at the end of this crossing.
       if (!beforeCrossing(index + 1)) appendTransitionTail(draw, use, uses[index + 1], getClipId());
       appendTransform(use, 'translate(' + TRANSITION_OFFSET_X + ' 0)');
-      transitions += 1;
     });
 
     endRun(uses.length);
@@ -279,9 +442,10 @@
       if (!area) return;
       label.setAttribute('x', String(area.x));
       label.__vwdDataWidth = area.width;
+      if (area.cell) label.setAttribute('data-vwd-cell', area.cell);
     });
 
-    if (draw.ownerSVGElement?.__vwdRowRenderState
+    if (!batched && draw.ownerSVGElement?.__vwdRowRenderState
         && !hasShortCell && !(signal?._vwdDataLineCount > 1)
         && !labels.some(label => /\r|\n/.test(label.textContent))) {
       batchGlyphRuns(draw, uses, hrefs);
@@ -415,7 +579,7 @@
     return typeof value === 'string' && /[\r\n]/.test(value) ? value.split(/\r\n?|\n/).length : 1;
   }
 
-  function fitDataLabels(texts) {
+  function fitDataLabels(texts, edgeLabels) {
     const transforms = [];
     for (const text of texts) {
       const width = text.__vwdDataWidth;
@@ -440,7 +604,36 @@
       const dy = overflowY ? height / 2 - (box.y + box.height / 2) * sy : 0;
       transforms.push([text, 'matrix(' + [sx, 0, 0, sy, x * (1 - sx), dy].join(' ') + ')']);
     }
+    // Measure edge labels before the first text transform invalidates layout.
+    if (edgeLabels) fitEdgeLabelBackgrounds(edgeLabels);
     for (const [text, transform] of transforms) text.setAttribute('transform', transform);
+  }
+
+  function restoreLabelBreaks(text, value) {
+    const styled = Array.isArray(value);
+    const raw = styled ? dataLabelContent(value) : value;
+    if (typeof raw !== 'string' || !/[\r\n]/.test(raw)) return;
+    const original = raw.replace(/\r\n?/g, '\n');
+    if (text.textContent === original) return;
+    if (!styled) {
+      text.textContent = original;
+      return;
+    }
+    // WaveDrom can trim newlines at tspan boundaries. Put the breaks back
+    // without replacing its styled elements or interpreting the label as markup.
+    if (text.textContent.replace(/\n/g, '') !== original.replace(/\n/g, '')) return;
+    const walker = text.ownerDocument.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+    let start = 0, node;
+    while ((node = walker.nextNode())) {
+      const length = node.data.replace(/\n/g, '').length;
+      let end = start;
+      for (let n = 0; n < length && end < original.length; end++) {
+        if (original[end] !== '\n') n++;
+      }
+      node.data = original.slice(start, end);
+      start = end;
+    }
+    if (start < original.length) text.append(original.slice(start));
   }
 
   function splitTextLines(node) {
@@ -496,17 +689,16 @@
 
   function alignRow(draw, signal, pendingLabels) {
     const svg = draw.ownerSVGElement;
+    const source = svg.__vwdRowRenderState?.source;
     draw.removeAttribute(ALIGNED_ATTRIBUTE);
     alignLane(draw, function () {
       return svg.__vwdRowTailClip || (svg.__vwdRowTailClip = createTailClip(svg));
     }, svg.querySelector('#' + draw.id.replace('wavelane_draw_', 'wavegap_')),
-      signal, leftClipHalfCycles(svg.__vwdRowRenderState?.source));
+      signal, leftClipHalfCycles(source), source?.config?.hscale);
     const texts = Array.from(draw.children).filter(function (child) { return child.localName === 'text'; });
     texts.forEach(function (text, index) {
       const value = Array.isArray(signal.data) && signal.data[index + draw.__vwdDataOffset];
-      if (typeof value === 'string' && /[\r\n]/.test(value)) {
-        text.replaceChildren(document.createTextNode(value.replace(/\r\n|\r/g, '\n')));
-      }
+      restoreLabelBreaks(text, value);
     });
     const height = Math.max(20, Number(draw.getAttribute('data-vwd-data-height')) || 20);
     if (height > 20) layoutRowDraw(draw, texts, height);
@@ -515,26 +707,74 @@
     } else fitDataLabels(texts);
   }
 
-  // Rows in one horizontal window share a skin and scale. Cache only unbound
-  // drawings whose geometry is fully specified by the wave string.
+  // Slicing replaces an initial "|" with its underlying state. A masked
+  // first cell has different label geometry even when the strings match.
+  function rowTemplateKey(signal) {
+    return signal?._vwdLeadingGap ? '!' + signal.wave : signal?.wave;
+  }
+
+  // Rows in one horizontal window share a skin and scale.
+  function canTemplateRow(signal, labelLimit = 160) {
+    const { wave } = signal;
+    const data = signal.data ?? [];
+    return Number(signal.period ?? 1) === 1 && Number(signal.phase ?? 0) === 0
+      && !(signal._vwdDataLineCount > 1)
+      && typeof wave === 'string' && wave.length > 0 && wave.length <= 320 && /^[01xzpPnN.=2-9|]+$/.test(wave)
+      && Array.isArray(data) && data.length <= labelLimit && data.length === (wave.match(/[=2-9]/g) || []).length
+      // Short plain bus tokens share the same text structure as numbers.
+      // Keep markup, parameter expressions and multiline labels on the full renderer.
+      && data.every(v => typeof v === 'string' && v.length <= 32 && /^[A-Za-z0-9._:+-]+$/.test(v));
+  }
+
+  // Horizontal motion revisits different phases of a short periodic bus.
+  // Bound both the shape count and the number of cached columns per SVG.
+  function canCacheShape(templates, wave) {
+    return templates.size < (wave.length <= 64 ? 36 : 12);
+  }
+
+  // Scrolling a dense bus often changes only the text. Both the
+  // renderer's plain tspan and a restored template's text node are safe here.
+  function updatePlainLabels(row, labels) {
+    const { previousSignal, signal, draw } = row;
+    if (rowTemplateKey(previousSignal) !== rowTemplateKey(signal) || !signal.data?.length
+        || !canTemplateRow(previousSignal) || draw.__vwdDataOffset) return false;
+    const texts = draw.querySelectorAll('text');
+    if (texts.length !== signal.data.length) return false;
+    const values = [];
+    for (const text of texts) {
+      if (!text.__vwdDataWidth || text.childNodes.length !== 1 || text.hasAttribute('data-parameter-hint')) return false;
+      let value = text.firstChild;
+      if (value.localName === 'tspan' && !value.hasAttributes() && value.childNodes.length === 1) value = value.firstChild;
+      if (value.nodeType !== Node.TEXT_NODE || value.data !== previousSignal.data[values.length]) return false;
+      values.push(value);
+    }
+    row.texts = texts;
+    values.forEach((value, i) => {
+      if (value.data === signal.data[i]) return;
+      value.data = signal.data[i];
+      texts[i].removeAttribute('transform');
+      labels.push(texts[i]);
+    });
+    return true;
+  }
+
   function restoreRowTemplate(row, labels) {
     const { draw, signal } = row;
     const state = draw.ownerSVGElement.__vwdRowRenderState;
-    const { wave } = signal;
-    const data = signal.data ?? [];
-    if (!state || state.source.config?.hbounds || Number(signal.period ?? 1) !== 1
-        || Number(signal.phase ?? 0) !== 0 || signal._vwdDataLineCount > 1
-        || Number(draw.getAttribute('data-vwd-data-height')) > 20
-        || typeof wave !== 'string' || !wave || wave.length > 320 || !/^[01xzpPnN.=2-9|]+$/.test(wave)
-        || !Array.isArray(data) || data.length > 160 || data.length !== (wave.match(/[=2-9]/g) || []).length
-        || !data.every(v => typeof v === 'string' && v.length <= 32 && /^[-+]?\d+(?:\.\d+)?$/.test(v))) return false;
+    if (!state || state.source.config?.hbounds || Number(draw.getAttribute('data-vwd-data-height')) > 20
+        || !canTemplateRow(signal, state.labelLimit)) return false;
+    if (updatePlainLabels(row, labels)) return true;
+    const { wave, data = [] } = signal;
     const templates = state.rowTemplates ||= new Map();
-    const template = templates.get(wave);
-    const needsGap = wave.includes('|');
-    const gap = needsGap && draw.ownerSVGElement.getElementById(draw.id.replace('wavelane_draw_', 'wavegap_'));
+    const template = templates.get(rowTemplateKey(signal));
+    const needsGap = signal._vwdLeadingGap || wave.includes('|');
+    // Editing an already drawn row can reuse a gap-free template over a
+    // previous "|". Its mask lives outside the drawing we replace below.
+    const replaceGap = needsGap || (template && state.loaded.has(row.index));
+    const gap = replaceGap && draw.ownerSVGElement.getElementById(draw.id.replace('wavelane_draw_', 'wavegap_'));
     if (needsGap && !gap) return false;
     if (!template) {
-      if (templates.size < 12) {
+      if (canCacheShape(templates, wave)) {
         row.templates = templates;
         row.gap = gap;
       }
@@ -546,24 +786,27 @@
     row.texts.forEach((text, i) => {
       text.__vwdDataWidth = template.widths[i];
       const value = text.firstChild;
-      if (fontsReady && value.data === data[i]) return;
+      if (template.fitted && fontsReady && value.data === data[i]) return;
       value.data = data[i];
       text.removeAttribute('transform');
       labels.push(text);
     });
     draw.replaceChildren(copy);
-    if (gap) gap.replaceChildren(...Array.from(template.gap.cloneNode(true).childNodes));
+    if (needsGap) gap.replaceChildren(...Array.from(template.gap.cloneNode(true).childNodes));
+    else if (gap?.firstChild) gap.replaceChildren();
     return true;
   }
 
-  function rememberRowTemplate({ draw, signal, templates, gap }) {
-    if (!templates || templates.size >= 12 || templates.has(signal.wave)) return;
+  function rememberRowTemplate({ draw, signal, templates, gap }, fitted) {
+    if (!templates || !canCacheShape(templates, signal.wave)) return;
+    const key = rowTemplateKey(signal);
+    if (templates.has(key)) return;
     const texts = Array.from(draw.querySelectorAll('text'));
     if (texts.length !== (signal.data?.length || 0) || texts.some((text, i) =>
       !text.__vwdDataWidth || text.childNodes.length !== 1 || text.firstChild.localName !== 'tspan'
       || text.firstChild.hasAttributes() || text.firstChild.childNodes.length !== 1
       || text.firstChild.firstChild.data !== signal.data[i])) return;
-    // Plain numeric labels need no nested tspan. Keep each text element
+    // Plain labels need no nested tspan. Keep each text element
     // addressable for measurement, parameter decoration and inline edits.
     const fragment = document.createDocumentFragment();
     for (const child of draw.childNodes) {
@@ -573,16 +816,26 @@
         fragment.appendChild(label);
       } else fragment.appendChild(child.cloneNode(true));
     }
-    templates.set(signal.wave, { draw: fragment, gap: gap && gap.cloneNode(true),
+    templates.set(key, { draw: fragment, gap: gap && gap.cloneNode(true), fitted,
       widths: texts.map(text => text.__vwdDataWidth) });
   }
 
-  function alignRows(rows, labels = []) {
+  function cacheVisibleRow(draw, signal) {
+    if (draw.__vwdFitOnReveal) return;
+    const svg = draw.ownerSVGElement;
+    const needsGap = signal._vwdLeadingGap || signal.wave.includes('|');
+    const gap = needsGap && svg.getElementById(draw.id.replace('wavelane_draw_', 'wavegap_'));
+    if (needsGap && !gap) return;
+    const templates = svg.__vwdRowRenderState.rowTemplates ||= new Map();
+    rememberRowTemplate({ draw, signal, templates, gap }, false);
+  }
+
+  function alignRows(rows, labels = [], initialLayout = false, edgeLabels) {
     // Measuring one row after each DOM insertion forces a layout of every
     // visible SVG use. Finish all geometry writes before the first getBBox.
     for (const row of rows) alignRow(row.draw, row.signal, labels);
-    fitDataLabels(labels);
-    for (const row of rows) rememberRowTemplate(row);
+    if (!initialLayout) fitDataLabels(labels, edgeLabels);
+    for (const row of rows) rememberRowTemplate(row, !initialLayout);
   }
 
   function dataRowExtraHeight(signal, texts, resolveLabel) {
@@ -621,7 +874,69 @@
     return signals;
   }
 
-  function layoutMultilineData(svg, signals, edgeLabels) {
+  function rowHeightMapper(rows) {
+    // Retain the vertical offsets, not the initial window's label nodes.
+    const bands = rows.map(({ top, offset, added }) => ({ top, offset, added }));
+    return function (y) {
+      let low = 0, high = bands.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (bands[middle].top <= y) low = middle + 1;
+        else high = middle;
+      }
+      const row = bands[low - 1];
+      if (!row) return y;
+      return y + row.offset + Math.min(20, y - row.top) * row.added / 20;
+    };
+  }
+
+  function moveOrigin(group, mapper) {
+    const matrix = localTransform(group);
+    appendTransform(group, 'translate(0 ' + (mapper(matrix.f) - matrix.f) + ')');
+  }
+
+  function layoutMultilineArcs(svg, edgeLabels, mapY) {
+    const endpoints = new Map();
+    svg.querySelectorAll('[id^="wavearcs_"] > path').forEach(function (path) {
+      const geometry = readPathGeometry(path);
+      endpoints.set(path, geometry?.simple ? geometry : {
+        from: path.getPointAtLength(0).y, to: path.getPointAtLength(path.getTotalLength()).y,
+        remap: geometry?.remap
+      });
+    });
+    svg.querySelectorAll('[id^="wavearcs_"]').forEach(function (arcs) {
+      const movedLabels = new Set();
+      Array.from(arcs.children).forEach(function (child) {
+        if (child.localName === 'path') {
+          const { from, to, remap } = endpoints.get(child);
+          const mappedFrom = mapY(from), mappedTo = mapY(to);
+          // An edge spans rows, but does not stretch independently at every intermediate row.
+          const edgeY = Math.abs(to - from) < 0.000001
+            ? function (y) { return y + mappedFrom - from; }
+            : function (y) { return mappedFrom + (y - from) * (mappedTo - mappedFrom) / (to - from); };
+          remap?.(edgeY);
+          const label = child.nextElementSibling;
+          if (edgeLabels.has(label)) { moveOrigin(label, edgeY); movedLabels.add(label); }
+        } else if (child.localName === 'g' && child.hasAttribute('transform') && !movedLabels.has(child)) {
+          moveOrigin(child, mapY);
+        }
+      });
+    });
+  }
+
+  function refreshWaveArcs(svg, source, rendered) {
+    const current = svg.querySelector('[id^="wavearcs_"]');
+    const next = rendered.querySelector('[id^="wavearcs_"]');
+    if (!current || !next) throw new Error('Missing WaveDrom edge group');
+    // Keep the aligned parent above the gap masks; replace only its content.
+    current.replaceChildren(...Array.from(next.childNodes));
+    const labels = collectEdgeLabels(svg, source);
+    const mapY = svg.__vwdRowRenderState?.mapY;
+    if (mapY) layoutMultilineArcs(svg, labels, mapY);
+    return labels;
+  }
+
+  function layoutMultilineData(svg, signals, edgeLabels, gapsByDrawId) {
     if (svg.getAttribute('data-vwd-multiline-layout') === '1') return;
     svg.setAttribute('data-vwd-multiline-layout', '1');
     let extra = 0;
@@ -633,10 +948,7 @@
       const data = signals[index] && signals[index].data;
       texts.forEach(function (text, dataIndex) {
         const value = Array.isArray(data) && data[dataIndex + (draw.__vwdDataOffset || 0)];
-        // WaveDrom collapses empty lines; the data array is the lossless source.
-        if (typeof value === 'string' && /[\r\n]/.test(value)) {
-          text.replaceChildren(document.createTextNode(value.replace(/\r\n|\r/g, '\n')));
-        }
+        restoreLabelBreaks(text, value);
       });
       const top = localTransform(lane).f;
       const added = dataRowExtraHeight(signals[index], texts);
@@ -666,27 +978,14 @@
         delete name.__vwdNameBounds;
       }
     });
-    const mapY = function (y) {
-      let low = 0, high = rows.length;
-      while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (rows[middle].top <= y) low = middle + 1;
-        else high = middle;
-      }
-      const row = rows[low - 1];
-      if (!row) return y;
-      return y + row.offset + Math.min(20, y - row.top) * row.added / 20;
-    };
+    const mapY = rowHeightMapper(rows);
+    if (svg.__vwdRowRenderState) svg.__vwdRowRenderState.mapY = mapY;
     const lanes = rows[0].lane.parentNode;
     const laneY = localTransform(lanes).f;
     const mapRootY = function (y) { return laneY + mapY(y - laneY); };
-    function moveOrigin(group, mapper) {
-      const matrix = localTransform(group);
-      appendTransform(group, 'translate(0 ' + (mapper(matrix.f) - matrix.f) + ')');
-    }
-    svg.querySelectorAll('[id^="wavegap_"]').forEach(function (gap, index) {
-      const row = rows[index];
-      if (!row) return;
+    rows.forEach(function (row) {
+      const gap = gapsByDrawId.get(row.draw?.id);
+      if (!gap) return;
       // The gap glyph spans y=-2..22. Keep its two-unit overhang on both sides.
       const scale = (row.height + 4) / 24;
       const shift = row.offset + 2 * (scale - 1);
@@ -706,32 +1005,7 @@
       const box = path.getBBox();
       return { path, geometry, center: box.y + box.height / 2 };
     });
-    const endpoints = new Map();
-    svg.querySelectorAll('[id^="wavearcs_"] > path').forEach(function (path) {
-      const geometry = readPathGeometry(path);
-      endpoints.set(path, geometry?.simple ? geometry : {
-        from: path.getPointAtLength(0).y, to: path.getPointAtLength(path.getTotalLength()).y,
-        remap: geometry?.remap
-      });
-    });
-    svg.querySelectorAll('[id^="wavearcs_"]').forEach(function (arcs) {
-      const movedLabels = new Set();
-      Array.from(arcs.children).forEach(function (child) {
-        if (child.localName === 'path') {
-          const { from, to, remap } = endpoints.get(child);
-          const mappedFrom = mapY(from), mappedTo = mapY(to);
-          // An edge spans rows, but does not stretch independently at every intermediate row.
-          const edgeY = Math.abs(to - from) < 0.000001
-            ? function (y) { return y + mappedFrom - from; }
-            : function (y) { return mappedFrom + (y - from) * (mappedTo - mappedFrom) / (to - from); };
-          remap?.(edgeY);
-          const label = child.nextElementSibling;
-          if (edgeLabels.has(label)) { moveOrigin(label, edgeY); movedLabels.add(label); }
-        } else if (child.localName === 'g' && child.hasAttribute('transform') && !movedLabels.has(child)) {
-          moveOrigin(child, mapY);
-        }
-      });
-    });
+    layoutMultilineArcs(svg, edgeLabels, mapY);
     for (const { geometry } of brackets) geometry?.remap(mapRootY);
     const shifts = [];
     for (const { path, geometry, center } of brackets) {
@@ -798,7 +1072,7 @@
     group.replaceChildren(tile, grid);
   }
 
-  function alignDataTransitions(svg, source) {
+  function alignDataTransitions(svg, source, fillRepeated) {
     if (!svg || typeof svg.querySelectorAll !== 'function') {
       return { lanes: 0, transitions: 0, labels: 0, arcGroups: 0 };
     }
@@ -808,19 +1082,27 @@
       if (!clipId) clipId = createTailClip(svg);
       return clipId;
     };
-    const gapGroups = svg.querySelectorAll('[id^="wavegap_"]');
+    // WaveDrom omits gap groups for rows without a wave string. Match both
+    // the signal index and the render suffix, never the order of SVG groups.
+    const gapsByDrawId = new Map();
+    svg.querySelectorAll('[id^="wavegap_"]').forEach(function (gap) {
+      gapsByDrawId.set(gap.id.replace(/^wavegap_/, 'wavelane_draw_'), gap);
+    });
     const signals = signalRows(source);
     const xmin = leftClipHalfCycles(source);
     Array.from(svg.querySelectorAll('[id^="wavelane_draw_"]')).forEach(function (draw, index) {
-      const result = alignLane(draw, getClipId, gapGroups[index], signals[index], xmin);
+      const result = alignLane(draw, getClipId, gapsByDrawId.get(draw.id), signals[index], xmin, source?.config?.hscale);
       if (!result.transitions && !result.labels) return;
       totals.lanes += 1;
       totals.transitions += result.transitions;
       totals.labels += result.labels;
     });
+    // Insert repeated lanes before measuring any labels. Otherwise their SVG
+    // glyphs invalidate the layout just measured for the first copy and edges.
+    if (fillRepeated) fillRepeated();
     totals.arcGroups = alignWaveArcs(svg);
     const edgeLabels = collectEdgeLabels(svg, source);
-    const rows = layoutMultilineData(svg, signals, edgeLabels);
+    const rows = layoutMultilineData(svg, signals, edgeLabels, gapsByDrawId);
     if (svg.__vwdRowRenderState && rows) tileCycleGrid(svg);
     // Measure the final labels in one layout after the glyphs are in place.
     fitEdgeLabelBackgrounds(edgeLabels);
@@ -837,9 +1119,14 @@
 
   return {
     alignRow: alignRow,
+    rowTemplateKey: rowTemplateKey,
+    canTemplateRow: canTemplateRow,
+    cacheVisibleRow: cacheVisibleRow,
     restoreRowTemplate: restoreRowTemplate,
     alignRows: alignRows,
+    refreshWaveArcs: refreshWaveArcs,
     fitDataLabels: fitDataLabels,
+    labelArea: labelArea,
     dataRowExtraHeight: dataRowExtraHeight,
     alignDataTransitions: alignDataTransitions,
     isDataTransition: function (href) {

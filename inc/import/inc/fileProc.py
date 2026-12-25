@@ -145,9 +145,11 @@ def _normalize_value(value, options):
         mapped = mapped.lower()
 
     value_mode = str(options.get("valueMode") or "auto").lower()
+    # In a numeric file a literal 2..9 is a sample, not an unlabelled
+    # WaveDrom colour. Explicit waveform mode and mapped symbols stay literal.
     if value_mode == "data" or (
-        value_mode == "auto" and options.get("arrayElement") and mapped in "23456789"
-        and len(mapped) == 1
+        value_mode == "auto" and len(mapped) == 1 and mapped in "23456789"
+        and (raw not in state_map or options.get("arrayElement"))
     ):
         return "=", mapped
     if len(mapped) == 1 and mapped in WAVE_SYMBOLS:
@@ -825,7 +827,7 @@ def _complete_scalar_signal(parsed_signal, points, options):
                 "digital" if numeric_states.issubset(set([0, 1])) else "analog"
             )
     else:
-        symbols_only = all(
+        symbols_only = not data_values and all(
             len(str(point["value"])) == 1
             and str(point["value"]) in WAVE_SYMBOLS
             for point in points

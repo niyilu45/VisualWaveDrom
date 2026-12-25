@@ -26,14 +26,14 @@
       if (presenterActive) document.documentElement.classList.add('presenter-bootstrap-document');
     })();
   </script>
-  <script src="inc/visualwavedrom-settings.js?v=class-count-v2"></script>
-  <script src="inc/visualwavedrom-sidebar.js?v=responsive-dock-v2"></script>
+  <script src="inc/visualwavedrom-settings.js?v=cache-location-v1"></script>
+  <script src="inc/visualwavedrom-sidebar.js?v=responsive-dock-v3"></script>
   <link rel="stylesheet" href="inc/codemirror.css?v=5.65.21">
-  <link rel="stylesheet" href="inc/visualwavedrom.css?v=column-layout-v1">
+  <link rel="stylesheet" href="inc/visualwavedrom.css?v=column-scroll-v3">
   <link rel="stylesheet" href="inc/visualwavedrom-scope.css?v=cursor-readout-v4">
   <link rel="stylesheet" href="inc/visualwavedrom-scope-compare.css?v=compare-cycle-width-v3">
-  <link rel="stylesheet" href="inc/visualwavedrom-presenter.css?v=presenter-translate-v1">
-  <link rel="stylesheet" href="inc/visualwavedrom-settings.css?v=shortcut-scope-v1">
+  <link rel="stylesheet" href="inc/visualwavedrom-presenter.css?v=presenter-zoom-v2">
+  <link rel="stylesheet" href="inc/visualwavedrom-settings.css?v=cache-location-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-version.css?v=20260912-local-version-v1">
     <link rel="stylesheet" href="inc/visualwavedrom-parameters.css?v=parameter-row-numbers-v4">
 </head>
@@ -962,7 +962,7 @@
           <output id="ui-font-size" aria-live="polite"></output>
         </div>
         <div class="ui-settings-font-controls">
-          <input type="range" id="ui-font-scale" min="80" max="200" step="5" value="100">
+          <input type="range" id="ui-font-scale" min="80" max="200" step="1" value="100">
           <label class="ui-settings-number">
             <input type="number" id="ui-font-percent" aria-label="字体大小百分比" min="80" max="200" step="1" value="100" inputmode="numeric">
             <span>%</span>
@@ -971,6 +971,7 @@
         <div id="ui-settings-status" class="ui-settings-status" role="status" hidden></div>
         <button type="button" class="modal-btn ui-settings-shortcuts" id="ui-settings-shortcuts" aria-haspopup="dialog" aria-controls="wave-shortcut-modal">快捷键</button>
         <button type="button" class="modal-btn" id="ui-settings-undo-cache" aria-haspopup="dialog" aria-controls="undo-cache-dialog">撤销缓存</button>
+        <button type="button" class="modal-btn" id="ui-settings-cache" aria-haspopup="dialog" aria-controls="cache-dialog">缓存管理</button>
         <button type="button" class="modal-btn" id="ui-settings-version" aria-haspopup="dialog" aria-controls="tool-version-modal">版本管理</button>
       </div>
       <div class="modal-footer">
@@ -979,6 +980,33 @@
       </div>
     </div>
   </div>
+
+  <dialog id="cache-dialog" class="modal-dialog" aria-labelledby="cache-title">
+    <form id="cache-form">
+      <div class="modal-header" id="cache-title">缓存管理</div>
+      <div class="modal-body">
+        <div id="cache-current"></div>
+        <div class="cache-meters">
+          <div>缓存占用<strong id="cache-size"></strong></div>
+          <div>可回收空间<strong id="cache-unused"></strong></div>
+          <div>磁盘可用<strong id="cache-free"></strong></div>
+        </div>
+        <label for="cache-directory">缓存存放目录</label>
+        <div class="cache-path">
+          <input type="text" class="modal-input" id="cache-directory" required spellcheck="false" autocomplete="off">
+          <button class="modal-btn" type="button" id="cache-pick">选择目录</button>
+          <button class="modal-btn" type="button" id="cache-reset">恢复默认</button>
+        </div>
+        <div id="cache-target"></div>
+        <div id="cache-status" role="status" aria-live="polite"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" type="button" id="cache-clean" title="回收空闲空间和过期临时文件，保留草稿、有效撤销和预设">清理缓存</button>
+        <button class="modal-btn" type="button" id="cache-close">关闭</button>
+        <button class="modal-btn modal-btn-primary" type="submit" id="cache-save">保存目录</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="undo-cache-dialog" class="modal-dialog" aria-labelledby="undo-cache-title">
     <form id="undo-cache-form">
@@ -1036,31 +1064,31 @@
 
     <script src="inc/skins/default.js?v=20260712"></script>
     <script src="inc/wavedrom.min.js?v=20260712"></script>
-    <script src="inc/visualwavedrom-wave-geometry.js?v=explicit-row-height-v1"></script>
+    <script src="inc/visualwavedrom-wave-geometry.js?v=leading-gap-cache-v1"></script>
     <script src="inc/codemirror.js?v=5.65.21"></script>
     <script src="inc/codemirror-javascript.js?v=5.65.21"></script>
     <script src="inc/codemirror-vim.js?v=5.65.21"></script>
     <script src="inc/fflate-0.8.3.js"></script>
     <script src="inc/visualwavedrom-sqlite-browser.js?v=linked-file-v1"></script>
     <script src="inc/visualwavedrom-vim.js?v=vim-visual-block-v3"></script>
-    <script src="inc/visualwavedrom-bigdata.js?v=document-transfer-v1"></script>
+    <script src="inc/visualwavedrom-bigdata.js?v=sparse-runs-v1"></script>
     <script src="inc/visualwavedrom-json-bigdata.js?v=parameter-numbers-v1"></script>
     <script src="inc/visualwavedrom-formula.js?v=import-span-v1"></script>
-    <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-padding-v2"></script>
-    <script src="inc/visualwavedrom-scope-worker.js?v=number-scan-v1"></script>
-    <script src="inc/visualwavedrom-scope-compare.js?v=compare-scroll-progress-v3"></script>
+    <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-runs-v1"></script>
+    <script src="inc/visualwavedrom-scope-worker.js?v=clock-runs-v1"></script>
+    <script src="inc/visualwavedrom-scope-compare.js?v=cursor-end-v1"></script>
     <script src="inc/visualwavedrom-scope-labels.js?v=point-marks-v4"></script>
     <script src="inc/visualwavedrom-scope-signal-filter.js?v=scope-pair-filter-v1"></script>
-    <script src="inc/visualwavedrom-scope.js?v=pan-viewport-v2"></script>
+    <script src="inc/visualwavedrom-scope.js?v=scope-cursor-bands-v1"></script>
     <script src="inc/visualwavedrom-presenter-notes.js?v=20260831-presenter-notes-v1"></script>
-    <script src="inc/visualwavedrom-presenter-export.js?v=focus-axis-v2"></script>
+    <script src="inc/visualwavedrom-presenter-export.js?v=focus-axis-v3"></script>
     <script src="inc/gifenc.js?v=1.0.3"></script>
     <script src="inc/visualwavedrom-presenter-gif.js?v=20260831-presenter-gif-v1"></script>
     <script src="inc/visualwavedrom-presenter-shortcuts.js?v=20260831-presenter-shortcuts-v1"></script>
     <script src="inc/visualwavedrom-presenter-split.js?v=presenter-translate-v1"></script>
-    <script src="inc/visualwavedrom-presenter.js?v=presenter-translate-v2"></script>
+    <script src="inc/visualwavedrom-presenter.js?v=presenter-zoom-v6"></script>
     <script src="inc/visualwavedrom-import-collection.js?v=table-header-v3"></script>
-    <script src="inc/visualwavedrom-shortcuts.js?v=shortcut-scope-v1"></script>
+    <script src="inc/visualwavedrom-shortcuts.js?v=responsive-shortcuts-v2"></script>
   <div class="modal-overlay" id="tool-version-modal" hidden>
     <div class="modal-dialog tool-version-dialog" role="dialog" aria-modal="true" aria-labelledby="tool-version-title">
       <div class="modal-header" id="tool-version-title">版本管理</div>
@@ -1092,15 +1120,15 @@
   </div>
     <script src="inc/visualwavedrom-version.js"></script>
     <script src="inc/visualwavedrom-version-ui.js?v=20260912-local-version-v1"></script>
-    <script src="inc/visualwavedrom-wave-clipboard.js?v=structured-slot-v2"></script>
+    <script src="inc/visualwavedrom-wave-clipboard.js?v=peer-sync-v1"></script>
     <script src="inc/visualwavedrom-image-clipboard.js?v=clipboard-formats-v2"></script>
     <script src="inc/visualwavedrom-parameter-matrix.js?v=parameter-sync-v1"></script>
     <script src="inc/visualwavedrom-parameter-matrix-view.js?v=parameter-sync-v1"></script>
-    <script src="inc/visualwavedrom-parameters.js?v=parameter-save-v1"></script>
+    <script src="inc/visualwavedrom-parameters.js?v=parameter-hover-v3"></script>
     <script src="inc/visualwavedrom-timing-core.js?v=timing-exact-v3"></script>
-    <script src="inc/visualwavedrom-timing.js?v=timing-bands-v9"></script>
+    <script src="inc/visualwavedrom-timing.js?v=timing-wheel-v10"></script>
     <script src="inc/visualwavedrom-import-rtl.js?v=rtl-indexed-v4"></script>
     <script src="inc/visualwavedrom-undo-archive.js?v=restore-undo-v1"></script>
-    <script src="inc/visualwavedrom-app.js?v=linked-file-v1"></script>
+    <script src="inc/visualwavedrom-app.js?v=cache-storage-v1"></script>
 </body>
 </html>

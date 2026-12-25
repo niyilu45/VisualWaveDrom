@@ -13,6 +13,7 @@
   const labelPattern = new RegExp('(?:' + parameterToken.source + '|\\S)+', 'g');
   const dataLineCounts = new WeakMap();
   const dataPrefixes = new WeakMap();
+  const nodeIndexes = new WeakMap();
   const DATA_BLOCK_SIZE = 256;
 
   const documentMediaType = 'application/vnd.visualwavedrom.document-v1';
@@ -230,19 +231,24 @@
     return value;
   }
 
-  function changePointValueAt(changePoints, index, numberText) {
-    if (!changePoints || !Array.isArray(changePoints.indices)
-        || !Array.isArray(changePoints.values)) return undefined;
-    if (index >= (numberText?.(changePoints.totalSamples) ?? changePoints.totalSamples)) return 'x';
+  function firstChangeAfter(changePoints, index, numberText) {
     let low = 0;
     let high = Math.min(changePoints.indices.length, changePoints.values.length);
     while (low < high) {
-      const middle = (low + high) >> 1;
+      const middle = Math.floor((low + high) / 2);
       const position = changePoints.indices[middle];
       if (Number(numberText?.(position) ?? position) <= index) low = middle + 1;
       else high = middle;
     }
-    return low > 0 ? changePoints.values[low - 1] : 'x';
+    return low;
+  }
+
+  function changePointValueAt(changePoints, index, numberText) {
+    if (!changePoints || !Array.isArray(changePoints.indices)
+        || !Array.isArray(changePoints.values)) return undefined;
+    if (index >= (numberText?.(changePoints.totalSamples) ?? changePoints.totalSamples)) return 'x';
+    const next = firstChangeAfter(changePoints, index, numberText);
+    return next > 0 ? changePoints.values[next - 1] : 'x';
   }
 
   function scopeValueAtColumn(signal, column, cursor) {
@@ -264,6 +270,10 @@
   function scopeDataLabel(signal, column, cursor) {
     const raw = scopeValueAtColumn(signal, column, cursor);
     const value = cursor?.numberText?.(raw) ?? raw;
+    return formatScopeLabel(signal, value, cursor);
+  }
+
+  function formatScopeLabel(signal, value, cursor) {
     if (value === undefined) return null;
     let text = value == null || value === '' || (typeof value === 'number' && !Number.isFinite(value))
       ? 'x'
@@ -295,33 +305,90 @@
     return found ? labels : null;
   }
 
-  function sparseWaveSlice(signal, start, end) {
+  // Walk visible runs, not elapsed cycles. At duplicate timestamps the last
+  // sample wins, and equal adjacent samples belong to the same segment.
+  function* sparseRuns(points, start, end, backwards = false) {
+    if (start >= end) return;
+    const { indices, values } = points;
+    const size = Math.min(indices.length, values.length);
+    let next = firstChangeAfter(points, backwards ? end - 1 : start);
+    let boundary = backwards ? end : start;
+    let value = values[next - 1] ?? 'x';
+    while (backwards ? next > 0 : next < size) {
+      const at = Math.ceil(indices[backwards ? next - 1 : next]);
+      if (!(at > start && at < end)) break;
+      if (backwards) {
+        do { next--; } while (next > 0 && Math.ceil(indices[next - 1]) === at);
+      } else {
+        do { next++; } while (next < size && Math.ceil(indices[next]) === at);
+      }
+      const adjacent = values[next - 1] ?? 'x';
+      if (String(value) === String(adjacent)) continue;
+      yield backwards ? { start: at, end: boundary, value } : { start: boundary, end: at, value };
+      boundary = at;
+      value = adjacent;
+    }
+    yield backwards ? { start, end: boundary, value } : { start: boundary, end, value };
+  }
+
+  function sparseMotionColumn(points, column, direction, count, maxColumn) {
+    const backwards = direction === 'previous-change';
+    const start = backwards ? 0 : Math.max(0, column);
+    const end = Math.min(points.totalSamples, backwards ? column : maxColumn + 1);
+    for (const run of sparseRuns(points, start, end, backwards)) {
+      const target = direction === 'end-change' ? run.end - 1 : run.start;
+      if (target !== column && --count === 0) return target;
+    }
+    return backwards ? 0 : maxColumn;
+  }
+
+  function sparseWaveSlice(signal, start, end, clipboard = false) {
     const points = sparsePointData(signal);
     if (!points) return null;
-    const wave = [], data = [];
+    const scope = signal.scope;
+    const alternateSamples = isSampleSequence(scope.values) || isSampleSequence(scope.samples)
+      || (scope.sampleStep != null && Number(scope.sampleStep) !== 1);
+    const data = [];
+    let wave = '';
     let previous;
-    for (let column = start; column < end; column++) {
-      const value = column < points.totalSamples ? changePointValueAt(points, column) : 'x';
-      const text = String(value == null ? 'x' : value);
-      const token = /^(x|z)$/i.test(text) || (!signal.scope.sparseImport.data && /^[01]$/.test(text))
-        ? text.toLowerCase() : '=';
-      if (column > start && previous === text) wave.push('.');
-      else {
-        wave.push(token);
-        if (token === '=') data.push(scopeDataLabel(signal, column));
+    const stop = Math.min(end, points.totalSamples);
+    for (const run of sparseRuns(points, start, stop)) {
+      const text = String(run.value);
+      const token = /^(x|z)$/i.test(text) || (!scope.sparseImport.data && /^[01]$/.test(text)) ? text.toLowerCase() : '=';
+      wave += token + '.'.repeat(run.end - run.start - 1);
+      if (token === '=') {
+        const value = alternateSamples ? scopeDataLabel(signal, run.start) : formatScopeLabel(signal, run.value);
+        data.push(clipboard ? { offset: run.start - start, value: value ?? '' } : value);
       }
       previous = text;
     }
-    return { wave: wave.join(''), data };
+    const tail = end - Math.max(start, stop);
+    if (tail > 0) wave += (previous === 'x' ? '.' : 'x') + '.'.repeat(tail - 1);
+    return clipboard ? { text: wave, dataSlots: data } : { wave, data };
   }
 
-  function findContinuationSource(wave, column) {
-    const value = String(wave || '');
-    for (let index = Math.min(column, value.length - 1); index >= 0; index -= 1) {
-      const token = value[index];
-      if (token !== '.' && token !== '|') return { token: token, column: index };
+  function waveIndex(signal, wave) {
+    let index = dataPrefixes.get(signal);
+    if (!index || index.wave !== wave) {
+      index = { wave, counts: [0], head: -1, through: -1 };
+      dataPrefixes.set(signal, index);
     }
-    return null;
+    return index;
+  }
+
+  function findContinuationSource(signal, wave, column) {
+    // The last resolved run can span millions of dots. A nearby window
+    // needs to search only the new columns, in either scroll direction.
+    const index = wave.length >= DATA_BLOCK_SIZE ? waveIndex(signal, wave) : null;
+    const through = index && column >= index.head ? index.through : -1;
+    let head = column;
+    while (head > through && (wave[head] === '.' || wave[head] === '|')) head--;
+    if (index) {
+      if (through >= 0 && head <= through) head = index.head;
+      index.head = head;
+      index.through = Math.max(column, through);
+    }
+    return head < 0 ? null : { token: wave[head], column: head };
   }
 
   // Cache counts at block boundaries only. Scrolling doesn't need an object
@@ -330,17 +397,17 @@
     let column = 0;
     let count = 0;
     if (end >= DATA_BLOCK_SIZE) {
-      let index = dataPrefixes.get(signal);
-      if (!index || index.wave !== wave) {
-        index = { wave, counts: [0] };
-        dataPrefixes.set(signal, index);
-      }
+      const index = waveIndex(signal, wave);
       const block = Math.min(Math.floor(end / DATA_BLOCK_SIZE), index.counts.length - 1);
       column = block * DATA_BLOCK_SIZE;
       count = index.counts[block];
       while (column + DATA_BLOCK_SIZE <= end) {
         const limit = column + DATA_BLOCK_SIZE;
-        for (; column < limit; column++) if (DATA_TOKEN_RE.test(wave[column])) count++;
+        // Avoid a regular expression call per column on the first distant jump.
+        for (; column < limit; column++) {
+          const code = wave.charCodeAt(column);
+          if (code === 61 || (code >= 50 && code <= 57)) count++; // '=' or '2'..'9'
+        }
         index.counts.push(count);
       }
     }
@@ -350,8 +417,8 @@
 
   function dataSlotAtColumn(signal, column) {
     const wave = signal.wave || '';
-    if (column < 0 || column >= wave.length) return null;
-    const head = findContinuationSource(wave, column);
+    if (!Number.isInteger(column) || column < 0 || column >= wave.length) return null;
+    const head = findContinuationSource(signal, wave, column);
     if (!head || !DATA_TOKEN_RE.test(head.token)) return null;
     return { col: head.column, dataIdx: countDataBefore(signal, wave, head.column) };
   }
@@ -360,17 +427,17 @@
     const fullWave = typeof signal.wave === 'string' ? signal.wave : '';
     let renderedWave = fullWave.slice(start, end);
     const dataIndices = [];
-    // A leading gap is a marker, not the source of the dots after it.
-    const first = renderedWave.search(/[^|]/);
-    const continuation = first >= 0 && renderedWave[first] === '.' ? findContinuationSource(fullWave, start) : null;
+    // WaveDrom needs the actual state in the first cell. A bare "|" makes
+    // it start an unknown run, even if the original row was a clock or bus.
+    const continuation = /^[.|]/.test(renderedWave) ? findContinuationSource(signal, fullWave, start) : null;
     if (continuation) {
-      continuation.offset = first;
-      renderedWave = renderedWave.slice(0, first) + continuation.token + renderedWave.slice(first + 1);
+      continuation.offset = 0;
+      renderedWave = continuation.token + renderedWave.slice(1);
     }
 
     if (DATA_TOKEN_RE.test(renderedWave)) {
       const continuesData = continuation && DATA_TOKEN_RE.test(continuation.token);
-      let index = countDataBefore(signal, fullWave, start) - (continuesData ? 1 : 0);
+      let index = countDataBefore(signal, fullWave, continuesData ? continuation.column : start);
       for (let i = 0; i < renderedWave.length; i++) {
         if (DATA_TOKEN_RE.test(renderedWave[i])) dataIndices.push(index++);
       }
@@ -382,6 +449,39 @@
       continuation: continuation,
       dataIndices: dataIndices
     };
+  }
+
+  function labelBreaks(value) {
+    if (typeof value === 'string') return /[\r\n]/.test(value) ? value.split(/\r\n?|\n/).length - 1 : 0;
+    if (!Array.isArray(value)) return 0;
+    // Styled labels contain nested tspans. Attribute objects are not text.
+    let count = 0;
+    for (const part of value) count += labelBreaks(part);
+    return count;
+  }
+
+  function usedDataLines(signal, wave) {
+    if (!wave) return 1;
+    const data = signal.data;
+    const cached = dataLineCounts.get(data);
+    if (cached && (cached.wave === null || cached.wave === wave)) return cached.lines;
+    // Count only far enough to prove a taller label has a matching data
+    // cell. A single label may be followed by millions of continuation dots.
+    let lines = 1, slots = 0, heads;
+    labels: for (let i = 0; i < data.length; i++) {
+      const next = labelBreaks(data[i]) + 1;
+      if (next <= lines) continue;
+      heads ||= /[2-9=]+/g;
+      while (slots <= i) {
+        const run = heads.exec(wave);
+        if (!run) break labels;
+        slots += run[0].length;
+      }
+      lines = next;
+    }
+    // Single-line arrays can share their answer even when the wave changes.
+    dataLineCounts.set(data, { wave: heads ? wave : null, lines });
+    return lines;
   }
 
   function sliceSignalObject(signal, start, end, rows) {
@@ -396,20 +496,14 @@
 
     if (Object.prototype.hasOwnProperty.call(signal, 'wave')) {
       copy.wave = waveSlice.wave;
+      if (waveSlice.continuation && waveSlice.fullWave[start] === '|') copy._vwdLeadingGap = true;
     }
     if (typeof signal.node === 'string') {
       copy.node = signal.node.slice(start, end);
     }
     if (Array.isArray(signal.data) || typeof signal.data === 'string') {
       if (Array.isArray(signal.data)) {
-        let count = dataLineCounts.get(signal.data);
-        if (count === undefined) {
-          count = 1;
-          signal.data.forEach(function (value) {
-            if (typeof value === 'string' && /[\r\n]/.test(value)) count = Math.max(count, value.split(/\r\n|\r|\n/).length);
-          });
-          dataLineCounts.set(signal.data, count);
-        }
+        const count = usedDataLines(signal, waveSlice.fullWave);
         if (count > 1) copy._vwdDataLineCount = count;
       }
       const dataValues = Array.isArray(signal.data) ? signal.data : normalizeDataValues(signal.data);
@@ -473,22 +567,28 @@
     };
   }
 
-  function collectNodePositions(rows) {
+  function collectNodePositions(signals, rows) {
+    // Cache coordinates, not sliced row objects: those belong to one window.
+    const cached = nodeIndexes.get(signals);
+    if (cached && cached.nodes.length === rows.length
+        && rows.every((row, i) => row.fullNode === cached.nodes[i])) return cached.positions;
     const positions = new Map();
+    const marker = /[a-zA-Z0-9]/g;
     rows.forEach(function (row, rowIndex) {
-      const node = String(row.fullNode || '');
-      for (let column = 0; column < node.length; column += 1) {
-        if (/[a-zA-Z0-9]/.test(node[column]) && !positions.has(node[column])) {
-          positions.set(node[column], { row: row, rowIndex: rowIndex, column: column });
-        }
+      const node = row.fullNode;
+      marker.lastIndex = 0;
+      while (marker.test(node)) {
+        const column = marker.lastIndex - 1;
+        if (!positions.has(node[column])) positions.set(node[column], { rowIndex, column });
       }
     });
+    if (Array.isArray(signals)) nodeIndexes.set(signals, { nodes: rows.map(row => row.fullNode), positions });
     return positions;
   }
 
-  function placeBoundaryNode(position, nodeId, start, end) {
-    if (!position || !position.row || !position.row.signal || end <= start) return false;
-    const row = position.row;
+  function placeBoundaryNode(rows, position, nodeId, start, end) {
+    if (!position || end <= start) return false;
+    const row = rows[position.rowIndex];
     const size = end - start;
     const fromLeft = position.column < start;
     let node = String(row.signal.node || '').padEnd(size, '.').slice(0, size);
@@ -504,7 +604,7 @@
 
   function sliceEdges(source, renderedSource, rows, start, end) {
     if (!Array.isArray(source.edge)) return { edgeIndexes: [], crossingEdges: [] };
-    const nodePositions = collectNodePositions(rows);
+    const nodePositions = source.edge.length ? collectNodePositions(source.signal, rows) : null;
     const edges = [];
     const edgeOptions = [];
     const edgeIndexes = [];
@@ -528,10 +628,10 @@
       let fromReady = fromVisible;
       let toReady = toVisible;
       if (intersectsWindow && !fromVisible) {
-        fromReady = placeBoundaryNode(fromPosition, endpoints.from, start, end);
+        fromReady = placeBoundaryNode(rows, fromPosition, endpoints.from, start, end);
       }
       if (intersectsWindow && !toVisible) {
-        toReady = placeBoundaryNode(toPosition, endpoints.to, start, end);
+        toReady = placeBoundaryNode(rows, toPosition, endpoints.to, start, end);
       }
       if (fromReady && toReady) {
         edges.push(edge);
@@ -626,6 +726,7 @@
     documentMediaType,
     readDocumentResponse,
     sparsePointData: sparsePointData,
+    sparseMotionColumn: sparseMotionColumn,
     sparseWaveSlice: sparseWaveSlice,
     scopeDataLabel: scopeDataLabel,
     dataLabelsFromScope: dataLabelsFromScope,

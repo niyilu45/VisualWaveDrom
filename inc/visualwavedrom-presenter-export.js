@@ -117,13 +117,65 @@
     return { layer, margin: Math.ceil(margin) };
   }
 
+  // A long bus may extend far beyond the selection. Fit its label once
+  // within the visible part of the cell, not the width of the whole row.
+  function fitFocusData(svg, clone, panel) {
+    const geometry = root.VisualWaveDromWaveGeometry;
+    if (!geometry?.labelArea) return;
+    const selector = 'text[data-vwd-cell]';
+    const copies = clone.querySelectorAll(selector);
+    let draw, matrix;
+    svg.querySelectorAll(selector).forEach((text, index) => {
+      if (draw !== text.parentNode) {
+        draw = text.parentNode;
+        matrix = draw.getCTM();
+      }
+      if (!matrix || !(matrix.a > 0)) return;
+      const [left, right, ...gaps] = text.getAttribute('data-vwd-cell').split(' ').map(Number);
+      const start = Math.max(left, (panel.x - matrix.e) / matrix.a);
+      const end = Math.min(right, (panel.x + panel.width - matrix.e) / matrix.a);
+      if (start === left && end === right) return;
+      const target = copies[index];
+      if (end <= start) { target.remove(); return; }
+      const area = geometry.labelArea(start, end, gaps.filter(x => x > start && x < end));
+      const center = Number(text.getAttribute('x'));
+      const box = text.getBBox();
+      const transform = text.getAttribute('transform') || '';
+      const width = 2 * Math.max(center - box.x, box.x + box.width - center)
+        * Math.abs(text.getCTM().a / matrix.a);
+      const scale = width > area.width ? area.width / width : 1;
+      target.setAttribute('transform', 'translate(' + area.x + ' 0) scale(' + scale
+        + ' 1) translate(' + -center + ' 0) ' + transform);
+    });
+  }
+
   function compose(snapshot, mode) {
     const geometry = layout(snapshot, mode);
     const document = snapshot.svg.ownerDocument;
     const waveClone = snapshot.svg.cloneNode(true);
-    const axis = mode === 'focus'
-      ? extractFocusAxis(snapshot.svg, waveClone, geometry.panels[geometry.panels.length - 1]) : null;
-    if (axis) geometry.width += 2 * axis.margin;
+    const plotPanel = geometry.panels[geometry.panels.length - 1];
+    const axis = mode === 'focus' ? extractFocusAxis(snapshot.svg, waveClone, plotPanel) : null;
+    const annotationClone = cloneAnnotations(snapshot.overlay, mode === 'step');
+    if (axis) {
+      fitFocusData(snapshot.svg, waveClone, plotPanel);
+      // Badges belong to the time axis. Clipping them with the wave would
+      // split a boundary badge between the signal names and the plot.
+      annotationClone.querySelectorAll('[data-cursor-x]').forEach((node) => {
+        node.remove();
+        const x = Number(node.getAttribute('data-cursor-x'));
+        const y = Number(node.getAttribute('y'));
+        if (x < plotPanel.x || x > plotPanel.x + plotPanel.width
+            || y < plotPanel.y || y > plotPanel.y + plotPanel.height) return;
+        axis.layer.appendChild(node);
+        if (node.localName === 'rect') {
+          const left = Number(node.getAttribute('x'));
+          const right = left + Number(node.getAttribute('width'));
+          axis.margin = Math.max(axis.margin, Math.ceil(Math.max(plotPanel.x - left,
+            right - plotPanel.x - plotPanel.width) + 2 - PADDING));
+        }
+      });
+      geometry.width += 2 * axis.margin;
+    }
     const prefix = 'presenter-export-' + (++sequence) + '-';
     const svg = element(document, 'svg', {
       xmlns: SVG_NS, 'xmlns:xlink': XLINK_NS,
@@ -134,7 +186,6 @@
     const wave = element(document, 'g', { id: prefix + 'wave' });
     const marks = element(document, 'g', { id: prefix + 'marks' });
     while (waveClone.firstChild) wave.appendChild(waveClone.firstChild);
-    const annotationClone = cloneAnnotations(snapshot.overlay, mode === 'step');
     while (annotationClone.firstChild) marks.appendChild(annotationClone.firstChild);
     defs.appendChild(wave);
     defs.appendChild(marks);
@@ -145,8 +196,13 @@
       const clipId = prefix + 'clip-' + index;
       const clip = element(document, 'clipPath', { id: clipId, clipPathUnits: 'userSpaceOnUse' });
       const namesOnly = index === 0 && geometry.panels.length > 1;
+      // The first clock arrow can protrude three units into the names.
+      // Keep it intact at cycle zero, and out of later crops.
+      if (axis && !namesOnly && panel.x === snapshot.plot.x) {
+        clip.appendChild(element(document, 'rect', { ...panel, x: panel.x - 4, width: 4 }));
+      }
       clip.appendChild(element(document, 'rect', namesOnly
-        ? { ...panel, width: Math.max(0, panel.width - 1) } : panel));
+        ? { ...panel, width: Math.max(0, panel.width - 4) } : panel));
       defs.appendChild(clip);
       const translated = element(document, 'g', { transform: 'translate(' + (x - panel.x) + ' ' + (PADDING - panel.y) + ')' });
       const cropped = element(document, 'g', { 'clip-path': 'url(#' + clipId + ')' });

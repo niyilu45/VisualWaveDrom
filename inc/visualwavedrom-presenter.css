@@ -451,6 +451,18 @@ body.presenter-wave-view > .scope-bootstrap {
   will-change: transform;
 }
 
+.presenter-wave-display.is-previewing {
+  opacity: 0;
+}
+
+.presenter-zoom-preview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .presenter-wave-display,
 .presenter-wave-display > div {
   position: relative;

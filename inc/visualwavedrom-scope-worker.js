@@ -12,7 +12,7 @@ const FormulaEngine = global.VisualWaveDromFormula || null;
 
 if (typeof document === 'undefined' && typeof global.importScripts === 'function') {
   global.importScripts('visualwavedrom-json-bigdata.js?v=number-scan-v1');
-  global.importScripts('visualwavedrom-scope-compare-core.js?v=compare-padding-v2');
+  global.importScripts('visualwavedrom-scope-compare-core.js?v=compare-runs-v1');
 }
 const scopeJson = global.VisualWaveDromJsonBigData || (typeof require === 'function'
   ? require('./visualwavedrom-json-bigdata.js') : null);
@@ -295,6 +295,12 @@ function sessionCursorStep() {
   return 0.5;
 }
 
+function lastCursorColumn(total, step = sessionCursorStep()) {
+  // Subtracting an epsilon from a large RTL timestamp can round back to the exclusive end.
+  const last = (Math.ceil(total / step) - 1) * step;
+  return Math.max(0, last < total ? last : total - 1);
+}
+
 function sampleColumn(row, sampleIndex) {
   return Math.max(0, Number(sampleIndex) || 0) * rowSampleStep(row);
 }
@@ -480,6 +486,9 @@ function busNumber(value) {
 // Use the same scan for bus and analog defaults, without expanding sparse gaps.
 function numericRange(row) {
   const values = row.scopeValues || row.changePoints?.values || row.samples;
+  if (!values && row.segments instanceof DigitalRuns) {
+    return { min: 0, max: row.segments.codes.includes(1) ? 1 : 0, floating: false, negative: false };
+  }
   const candidates = values || row.segments || [];
   let min = 0, max = 0, floating = false, negative = false;
   for (let index = 0; index < candidates.length; index += 1) {
@@ -968,10 +977,38 @@ function pushSegment(segments, segment) {
   segments.push(segment);
 }
 
-function clockStates(symbol) {
-  return String(symbol || '').toLowerCase() === 'p'
-    ? ['1', '0']
-    : ['0', '1'];
+// All consumers see the same half-open runs. Large digital lanes keep a
+// single boundary array, shared with the edge navigator, and one byte per run.
+const digitalStates = '01xz';
+class DigitalRuns {
+  constructor(starts, codes, end) {
+    this.length = codes.length;
+    this.codes = new Uint8Array(codes);
+    starts.push(end);
+    // Float32 represents half cycles exactly only up to 2^23 cycles.
+    this.starts = end <= 0x800000 ? new Float32Array(starts) : new Float64Array(starts);
+  }
+
+  indexAt(column) {
+    let low = 0, high = this.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (this.starts[mid + 1] <= column) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  at(index) {
+    if (index < 0) index += this.length;
+    if (index < 0 || index >= this.length) return undefined;
+    const state = digitalStates[this.codes[index]];
+    return { start: this.starts[index], end: this.starts[index + 1], kind: 'digital', state, value: state };
+  }
+
+  *[Symbol.iterator]() {
+    for (let i = 0; i < this.length; i++) yield this.at(i);
+  }
 }
 
 function pushClockRange(ranges, column, symbol) {
@@ -980,7 +1017,8 @@ function pushClockRange(ranges, column, symbol) {
     last.end = column + 1;
     return;
   }
-  ranges.push({ start: column, end: column + 1, symbol });
+  const offset = last ? last.offset + (last.end - last.start) : 0;
+  ranges.push({ start: column, end: column + 1, symbol, offset });
 }
 
 function busLabelText(value) {
@@ -992,13 +1030,18 @@ function busLabelText(value) {
   return value.slice(start).map(busLabelText).join('');
 }
 
-function parseWaveSegments(signal) {
+function parseWaveSegments(signal, valueSegments) {
   const wave = String(signal.wave || '');
   const labels = Array.isArray(signal.data) ? signal.data.map(busLabelText)
     : typeof signal.data === 'string' ? signal.data.match(/\S+/g) || [] : [];
+  // A sampled source replaces the WaveDrom geometry, but still uses its
+  // label table and original extent.
+  if (valueSegments) {
+    return { wave, ...valueSegments, clockRanges: [], gaps: [], valueTable: inferredValueTable(labels) };
+  }
+  const compact = wave.length >= 1024 && !/[2-9=]/.test(wave);
   const segments = [];
   const transitions = [];
-  const clockEdges = [];
   const clockRanges = [];
   const gaps = [];
   let dataIndex = 0;
@@ -1006,6 +1049,14 @@ function parseWaveSegments(signal) {
   let clockMode = '';
 
   function emit(start, end, next, continuation) {
+    if (compact) {
+      if (!segments.length || current.state !== next.state) {
+        segments.push(digitalStates.indexOf(next.state));
+        transitions.push(start);
+      }
+      current = next;
+      return;
+    }
     const changed = current.kind !== next.kind
       || current.state !== next.state
       || current.value !== next.value;
@@ -1023,26 +1074,14 @@ function parseWaveSegments(signal) {
   }
 
   function emitClock(column, symbol) {
-    const states = clockStates(symbol);
-    const positive = String(symbol).toLowerCase() === 'p';
-    emit(column, column + 0.5, {
-      kind: 'digital',
-      state: states[0],
-      value: states[0]
-    });
-    emit(column + 0.5, column + 1, {
-      kind: 'digital',
-      state: states[1],
-      value: states[1]
-    });
-    clockEdges.push({
-      column,
-      edge: positive ? 'rising' : 'falling',
-      marked: symbol === symbol.toUpperCase()
-    });
+    const positive = symbol === 'p' || symbol === 'P';
+    emit(column, column + 0.5, positive ? high : low);
+    emit(column + 0.5, column + 1, positive ? low : high);
     pushClockRange(clockRanges, column, symbol);
   }
 
+  const high = { kind: 'digital', state: '1', value: '1' };
+  const low = { kind: 'digital', state: '0', value: '0' };
   for (let column = 0; column < wave.length; column += 1) {
     const character = wave[column];
     const lower = character.toLowerCase();
@@ -1074,11 +1113,11 @@ function parseWaveSegments(signal) {
   if (!segments.length) {
     segments.push({ start: 0, end: 1, kind: 'digital', state: 'x', value: 'x' });
   }
+  const runs = compact ? new DigitalRuns(transitions, segments, wave.length) : null;
   return {
     wave,
-    segments,
-    transitions,
-    clockEdges,
+    segments: runs || segments,
+    transitions: runs ? runs.starts.subarray(/^[. |]/.test(wave) ? 1 : 0, runs.length) : transitions,
     clockRanges,
     gaps,
     valueTable: inferredValueTable(labels)
@@ -1185,7 +1224,6 @@ function setFormulaOutput(row, values, changePoints, sampleStep) {
     : segmentsFromScopeValues(values, sampleStep);
   row.segments = generated.segments;
   row.transitions = generated.transitions;
-  row.clockEdges = [];
   row.clockRanges = [];
   row.gaps = [];
   row.samples = null;
@@ -1243,7 +1281,7 @@ function analogRange(samples) {
 }
 
 const BASE_ROW_CACHE_FIELDS = [
-  'mode', 'detectedMode', 'wave', 'segments', 'transitions', 'clockEdges',
+  'mode', 'detectedMode', 'wave', 'segments', 'transitions',
   'clockRanges', 'gaps', 'samples', 'exactSamples', 'scopeValues', 'changePoints', 'sampleStep',
   'initialTransition', 'analogLevels', 'range', 'busFormat', 'valueTable',
   'analogFormat', 'rowHeight', 'unit', 'sampleTransitionCache',
@@ -1379,7 +1417,7 @@ function createFormulaReusePlan(rows, analysis, totalColumns, previousSession) {
 }
 
 const FORMULA_DERIVED_ROW_FIELDS = [
-  'segments', 'transitions', 'clockEdges', 'clockRanges', 'gaps', 'samples',
+  'segments', 'transitions', 'clockRanges', 'gaps', 'samples',
   'scopeValues', 'changePoints', 'sampleStep', 'initialTransition', 'analogLevels', 'range',
   'sampleTransitionCache', 'analogCache', 'conditionTransitionCache'
 ];
@@ -1603,6 +1641,9 @@ async function createSession(content, transientState, previousSession, parameter
     appended.add(rowId);
   });
   let totalColumns = 1;
+  // Identical unlabeled clocks can have millions of half-cycle segments.
+  // Only share read-only geometry within this load, not row settings or samples.
+  const waveGeometry = new Map();
   const rows = orderedFlat.map((row, rowIndex) => {
     const rowId = row.rowId || ('source:' + rowIndex);
     const sourceIndex = Number.isInteger(row.sourceIndex) ? row.sourceIndex : rowIndex;
@@ -1615,7 +1656,6 @@ async function createSession(content, transientState, previousSession, parameter
       totalColumns = Math.max(totalColumns, baseRowColumnCount(restored));
       return restored;
     }
-    let parsedWave = parseWaveSegments(row.source);
     const scopeValues = getScopeValues(source, row, sourceIndex);
     const changePoints = getScopeChangePoints(source, row, sourceIndex);
     const localScope = row.source.scope && typeof row.source.scope === 'object'
@@ -1626,15 +1666,21 @@ async function createSession(content, transientState, previousSession, parameter
       changePoints?.sampleStep ?? localScope?.sampleStep ?? row.source.sampleStep ?? globalScope?.sampleStep,
       1
     );
+    let parsedWave;
     if (scopeValues || changePoints) {
       const valueSegments = changePoints
         ? segmentsFromChangePoints(changePoints)
         : segmentsFromScopeValues(scopeValues, sampleStep);
-      parsedWave = Object.assign({}, parsedWave, valueSegments, {
-        clockEdges: [],
-        clockRanges: [],
-        gaps: []
-      });
+      parsedWave = parseWaveSegments(row.source, valueSegments);
+    } else if (row.source.data?.length) {
+      parsedWave = parseWaveSegments(row.source);
+    } else {
+      const wave = String(row.source.wave || '');
+      parsedWave = waveGeometry.get(wave);
+      if (!parsedWave) {
+        parsedWave = parseWaveSegments(row.source);
+        waveGeometry.set(wave, parsedWave);
+      }
     }
     const sampleData = getAnalogSamples(source, row, sourceIndex, !!(parsedWave.wave || scopeValues || changePoints));
     const analogSamples = sampleData?.samples || null;
@@ -1645,7 +1691,9 @@ async function createSession(content, transientState, previousSession, parameter
     const mode = requestedMode === 'analog' ? 'analog' : detectedMode;
     const dataRow = { samples: analogSamples, exactSamples: sampleData?.exactSamples,
       scopeValues, changePoints, segments: parsedWave.segments };
-    const range = numericRange(dataRow);
+    const range = analogSamples || scopeValues || changePoints
+      ? numericRange(dataRow)
+      : (parsedWave.numericRange ||= numericRange(dataRow));
     const analogFormat = getAnalogFormat(source, row, sourceIndex, dataRow, range);
     // Keep raw values for the bus. Decode them only for the requested analog format.
     const rowColumns = Math.max(
@@ -1670,7 +1718,6 @@ async function createSession(content, transientState, previousSession, parameter
       wave: parsedWave.wave,
       segments: parsedWave.segments,
       transitions: parsedWave.transitions,
-      clockEdges: parsedWave.clockEdges,
       clockRanges: parsedWave.clockRanges,
       gaps: parsedWave.gaps,
       samples: analogSamples,
@@ -1679,7 +1726,7 @@ async function createSession(content, transientState, previousSession, parameter
       changePoints,
       sampleStep,
       initialTransition: !parsedWave.wave.length
-        || parsedWave.transitions.some((column) => Math.abs(column) < 1e-9),
+        || parsedWave.transitions[0] === 0,
       sampleTransitionCache: analogSamples && scopeValues
         ? new Map([['numeric', parsedWave.transitions]])
         : new Map(),
@@ -2035,7 +2082,7 @@ function scopeArrayGroups(rows) {
       index: anchor, rowId: 'array:' + group.name, name: group.name, sourceName: group.name,
       source: { scope: first.source.scope }, path: null, groups: first.groups, mode: 'bus',
       detectedMode: 'bus', wave: '', segments: [], transitions: [], clockRanges: [],
-      clockEdges: [], gaps: [], sampleStep: first.sampleStep, busFormat: first.busFormat,
+      gaps: [], sampleStep: first.sampleStep, busFormat: first.busFormat,
       analogFormat: first.analogFormat, arrayGroup: { ...metadata, index: -1 }
     });
     group.members.forEach((member, index) => {
@@ -2089,7 +2136,7 @@ function scopeArrayBoundaries(group, total, session) {
       if (value !== previous) add(segment.start);
       previous = value;
     }
-    if (previous !== 'x' && row.segments.length) add(row.segments[row.segments.length - 1].end);
+    if (previous !== 'x' && row.segments.length) add(row.segments.at(-1).end);
   });
   const sorted = Array.from(boundaries).sort((a, b) => a - b);
   session.arrayBoundaries.set(group, sorted);
@@ -2197,6 +2244,7 @@ function normalizedFormulaKey(value) {
 }
 
 function findFirstSegment(segments, position) {
+  if (segments instanceof DigitalRuns) return segments.indexAt(position);
   let low = 0;
   let high = segments.length - 1;
   let answer = segments.length;
@@ -2212,30 +2260,50 @@ function findFirstSegment(segments, position) {
   return answer;
 }
 
-function pointEventsInWindow(events, start, end, width) {
-  if (!events || !events.length) return [];
-  let low = 0;
-  let high = events.length;
+function firstEvent(events, column) {
+  let low = 0, high = events.length;
   while (low < high) {
-    const middle = (low + high) >> 1;
-    const column = typeof events[middle] === 'number'
-      ? events[middle]
-      : events[middle].column;
-    if (column < start) low = middle + 1;
+    const middle = (low + high) >>> 1;
+    if (events[middle] < column) low = middle + 1;
     else high = middle;
   }
-  const first = low;
-  while (low < events.length) {
-    const column = typeof events[low] === 'number' ? events[low] : events[low].column;
-    if (column >= end) break;
-    low += 1;
-  }
-  const count = low - first;
+  return low;
+}
+
+function pointEventsInWindow(events, start, end, width) {
+  if (!events?.length) return [];
+  const first = firstEvent(events, start), stop = firstEvent(events, end);
+  const count = stop - first;
   const limit = windowPixelBudget(width);
-  if (count <= limit) return events.slice(first, low);
+  if (count <= limit) return events.slice(first, stop);
   const result = [];
   for (let index = 0; index < limit; index += 1) {
     result.push(events[first + Math.floor(index * count / limit)]);
+  }
+  return result;
+}
+
+// Each clock range contributes one edge per cycle. Sample by ordinal so
+// discontinuous clock bursts retain the same marks as a full edge list.
+function clockEdgesInWindow(ranges, start, end, width) {
+  if (!ranges?.length) return [];
+  let index = findFirstSegment(ranges, start);
+  if (index === ranges.length) return [];
+  const ordinal = (range, column) => range.offset + clamp(Math.ceil(column) - range.start, 0, range.end - range.start);
+  const first = ordinal(ranges[index], start);
+  const last = ranges[Math.min(ranges.length - 1, findFirstSegment(ranges, end))];
+  const count = ordinal(last, end) - first;
+  const limit = Math.min(count, windowPixelBudget(width));
+  const result = [];
+  for (let i = 0; i < limit; i++) {
+    const edge = first + Math.floor(i * count / limit);
+    while (index + 1 < ranges.length && ranges[index + 1].offset <= edge) index++;
+    const range = ranges[index];
+    result.push({
+      column: range.start + (edge - range.offset),
+      edge: range.symbol.toLowerCase() === 'p' ? 'rising' : 'falling',
+      marked: range.symbol === range.symbol.toUpperCase()
+    });
   }
   return result;
 }
@@ -2429,9 +2497,48 @@ function busLabelFormatter(row, busFormat) {
   };
 }
 
-function rowSegmentsInWindow(row, start, end, width, mode, busFormat) {
-  const decorations = {
-    clockEdges: pointEventsInWindow(row.clockEdges, start, end, width),
+// At overview scale, aggregate the four digital states without allocating
+// a display object for every half cycle. Keep the first/last edge per pixel.
+function digitalBuckets(runs, first, start, end, width, formatBus) {
+  const { starts, codes } = runs;
+  const pixels = windowPixelBudget(width);
+  let limit = firstEvent(starts, end);
+  // The terminal boundary starts a virtual X when another lane is longer.
+  if (limit > runs.length && codes[runs.length - 1] === 2) limit--;
+  if (limit - first <= pixels) return null;
+  const labels = formatBus && ['0', '1', 'z'].map(formatBus);
+  if (labels && (labels.some(label => !label) || new Set(labels).size < 3)) return null;
+  const result = [];
+  const span = end - start;
+  let index = first;
+  for (let x = 0; x < pixels; x++) {
+    const left = start + span * x / pixels;
+    const right = start + span * (x + 1) / pixels;
+    while (index + 1 < limit && starts[index + 1] <= left) index++;
+    let mask = 1 << (codes[index] ?? 2);
+    let from = index + 1;
+    while (index + 1 < limit && starts[index + 1] < right) {
+      mask |= 1 << (codes[++index] ?? 2);
+    }
+    let to = index;
+    if (starts[from] <= left + 1e-7) from++;
+    if (starts[to] >= right - 1e-7) to--;
+    const changes = Math.max(0, to - from + 1);
+    // Bits 0..3 represent 0, 1, X and Z respectively. Only X is unknown on a bus.
+    const known = labels ? mask & 11 : 0;
+    const value = !known ? '' : known === 1 ? labels[0] : known === 2 ? labels[1] : known === 8 ? labels[2] : '*';
+    result.push({
+      start: left, end: right, high: !labels && !!(mask & 2), low: !labels && !!(mask & 1),
+      unknown: !!(mask & (labels ? 4 : 12)), bus: !!known, value, changes,
+      eventStart: changes ? starts[from] : null, eventEnd: changes ? starts[to] : null
+    });
+  }
+  return result;
+}
+
+function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDecorations) {
+  const decorations = mode === 'bus' && omitBusDecorations ? {} : {
+    clockEdges: clockEdgesInWindow(row.clockRanges, start, end, width),
     gaps: pointEventsInWindow(row.gaps, start, end, width)
   };
   const formatBus = mode === 'bus' ? busLabelFormatter(row, busFormat) : null;
@@ -2452,8 +2559,12 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat) {
   } else {
     selected = [];
     const first = findFirstSegment(row.segments, start);
+    if (row.segments instanceof DigitalRuns) {
+      const buckets = digitalBuckets(row.segments, first, start, end, width, formatBus);
+      if (buckets) return { kind: 'buckets', items: buckets, ...decorations };
+    }
     for (let index = first; index < row.segments.length; index += 1) {
-      const segment = row.segments[index];
+      const segment = row.segments.at(index);
       if (segment.start >= end) break;
       const visibleStart = Math.max(start, segment.start);
       const visibleEnd = Math.min(end, segment.end);
@@ -2800,12 +2911,12 @@ function sparseAnalogWindow(row, start, end, width) {
   return { kind: 'points', interpolation: 'linear', items, unknowns, range: row.range, sampleEnd: covered };
 }
 
-function delayedRowWindow(row, start, end, width, mode, total, busFormat, delay, sourceLength, pack) {
+function delayedRowWindow(row, start, end, width, mode, total, busFormat, delay, sourceLength, options = {}) {
   const analog = mode === 'analog' && (row.samples || row.sparseAnalog);
   const render = (from, to, pixels) => row.sparseAnalog && mode === 'analog'
     ? sparseAnalogWindow(row, from, to, pixels)
-    : analog ? analogWindow(row, from, to, pixels, Math.max(1, total - delay), pack)
-      : rowSegmentsInWindow(row, from, to, pixels, mode, busFormat);
+    : analog ? analogWindow(row, from, to, pixels, Math.max(1, total - delay), options.packWindow)
+      : rowSegmentsInWindow(row, from, to, pixels, mode, busFormat, options.omitBusDecorations);
   if (!delay) return render(start, end, width);
   const first = Math.max(start, delay);
   const last = Math.min(end, sourceLength + delay);
@@ -2846,7 +2957,7 @@ function delayedRowWindow(row, start, end, width, mode, total, busFormat, delay,
     if (first > start) data.items.unshift(unknown(start, first));
     if (delay > 0 && last < end) data.items.push(unknown(last, end));
   }
-  data.gaps = data.gaps?.map((column) => column + delay);
+  if (data.gaps) data.gaps = data.gaps.map((column) => column + delay);
   if (data.clockEdges) data.clockEdges = data.clockEdges.map((edge) => ({ ...edge, column: edge.column + delay }));
   return data;
 }
@@ -2946,7 +3057,7 @@ async function createWindow(payload, session = activeSession, comparisonCancelle
       const delay = rowDelay(session, row);
       const data = delayedRowWindow(analogRow, start, end, width, mode, total,
         payload.busFormats && payload.busFormats[index] || row.busFormat, delay, sourceLengthForDelay(row, session, delay),
-        payload.packWindow);
+        payload);
       if (mode === 'analog') data.range = resolveAnalogDisplayRange(analogRow.range,
         payload.analogFormats && payload.analogFormats[index] || row.analogFormat);
       rows.push({ index, mode, data });
@@ -2961,8 +3072,7 @@ async function createWindow(payload, session = activeSession, comparisonCancelle
 
 function segmentAt(row, column) {
   const index = findFirstSegment(row.segments, column);
-  if (index >= row.segments.length) return row.segments[row.segments.length - 1];
-  return row.segments[index];
+  return row.segments.at(Math.min(index, row.segments.length - 1));
 }
 
 function singleFormulaSamplePhase(row) {
@@ -3028,6 +3138,14 @@ function analogRowForFormat(row, requestedFormat) {
       const token = exact?.[index];
       samples[index] = parseAnalogValueNormalized(
         token && !Number.isSafeInteger(value) && Number.isInteger(value) ? token : value, format);
+    }
+  } else if (row.segments instanceof DigitalRuns) {
+    const { codes, starts } = row.segments;
+    const levels = Array.from(digitalStates, state => parseAnalogValueNormalized(state, format));
+    let run = 0;
+    for (let i = 0; i < samples.length; i++) {
+      if (starts[run + 1] <= i * sampleStep) run++;
+      samples[i] = levels[codes[run]];
     }
   } else if (!changePointSamples) {
     samples.fill(Number.NaN);
@@ -3428,7 +3546,7 @@ function inspectCursor(payload) {
   const column = clamp(
     finiteNumber(payload.column) || 0,
     0,
-    Math.max(0, activeSession.totalColumns - 1e-7)
+    lastCursorColumn(activeSession.totalColumns)
   );
   const modes = payload.modes || {};
   const busFormats = payload.busFormats || {};
@@ -3549,7 +3667,7 @@ function segmentValueColumn(row, column, direction, mode, target) {
   if (direction > 0) {
     let index = findFirstSegment(row.segments, column + epsilon);
     for (; index < row.segments.length; index += 1) {
-      const segment = row.segments[index];
+      const segment = row.segments.at(index);
       if (segment.start <= column + epsilon) continue;
       if (segmentMatchesValue(segment, mode, target)) return segment.start;
     }
@@ -3558,7 +3676,7 @@ function segmentValueColumn(row, column, direction, mode, target) {
   let index = findFirstSegment(row.segments, Math.max(0, column - epsilon));
   if (index >= row.segments.length) index = row.segments.length - 1;
   for (; index >= 0; index -= 1) {
-    const segment = row.segments[index];
+    const segment = row.segments.at(index);
     if (segment.start >= column - epsilon) continue;
     if (segmentMatchesValue(segment, mode, target)) return segment.start;
   }
@@ -3608,7 +3726,8 @@ function snapCursor(payload) {
   );
   const row = activeSession.rows[rowIndex];
   if (!row) return { rowIndex: 0, column: 0, source: 'column' };
-  const maximum = Math.max(0, activeSession.totalColumns - 1e-7);
+  const cursorStep = sessionCursorStep(activeSession);
+  const maximum = lastCursorColumn(activeSession.totalColumns, cursorStep);
   const column = clamp(finiteNumber(payload.column) || 0, 0, maximum);
   const mode = payload.mode || row.mode;
   const candidates = [];
@@ -3619,13 +3738,8 @@ function snapCursor(payload) {
     if (transition != null) candidates.push({ column: transition + delay, source: 'transition' });
   }
 
-  const cursorStep = sessionCursorStep(activeSession);
-  const lastGridColumn = Math.max(
-    0,
-    Math.floor((maximum + 1e-9) / cursorStep) * cursorStep
-  );
   candidates.push({
-    column: clamp(Math.round(column / cursorStep) * cursorStep, 0, lastGridColumn),
+    column: clamp(Math.round(column / cursorStep) * cursorStep, 0, maximum),
     source: cursorStep <= 0.5 + 1e-9 ? 'half-cycle' : 'cycle'
   });
   const valid = candidates.filter((candidate) => (
@@ -3667,13 +3781,15 @@ function conditionSeries(row, mode, analogFormat, packed = false) {
     };
   }
   const segments = row.segments;
+  const packedDigital = segments instanceof DigitalRuns;
   return {
     count: segments.length, segments,
     step: row.changePoints || row.scopeValues ? rowSampleStep(row) : rowCursorStep(row),
     end: segments.at(-1)?.end || 0,
     indexAt: column => findFirstSegment(segments, column),
-    columnAt: index => segments[index].start,
-    valueAt: index => analog ? analog.sparseAnalog[index] : segmentConditionValue(segments[index], mode)
+    columnAt: index => packedDigital ? segments.starts[index] : segments[index].start,
+    valueAt: index => packedDigital ? digitalStates[segments.codes[index]]
+      : analog ? analog.sparseAnalog[index] : segmentConditionValue(segments[index], mode)
   };
 }
 
@@ -3714,7 +3830,7 @@ function conditionSequenceColumn(series, column, direction, sequence, phase, end
       const index = series.indexAt(origin + (start + offset) * step);
       if (sequence[offset](series.valueAt(index))) continue;
       // This same offset will keep failing until it leaves the current run.
-      const run = series.segments?.[index];
+      const run = series.segments?.at(index);
       if (!run) start += direction;
       else if (direction > 0) start = Math.ceil((run.end - origin) / step) - offset;
       else start = Math.ceil((run.start - origin) / step) - offset - 1;
@@ -3851,7 +3967,7 @@ function navigateOneCursorStep(payload, session) {
   const column = clamp(
     finiteNumber(payload.column) || 0,
     0,
-    Math.max(0, session.totalColumns - 1e-7)
+    lastCursorColumn(session.totalColumns)
   );
   const direction = Number(payload.direction) < 0 ? -1 : 1;
   const delay = rowDelay(session, row);
@@ -4622,7 +4738,7 @@ function knownSourceEnd(row, length) {
     return Math.min(length, (index + 1) * rowSampleStep(row));
   }
   for (let index = row.segments.length - 1; index >= 0; index -= 1) {
-    const segment = row.segments[index];
+    const segment = row.segments.at(index);
     if (segment.kind !== 'digital' || segment.state !== 'x') return Math.min(length, segment.end);
   }
   return 0;
@@ -4742,7 +4858,7 @@ function comparisonNextBoundary(row, column, session, delay = rowDelay(session, 
   const indices = row.changePoints?.indices;
   if (!indices) {
     // Ordinary WaveDrom data (including the half-cycles of clocks) already has runs.
-    const segment = row.segments[findFirstSegment(row.segments, raw + 1e-7)];
+    const segment = row.segments.at(findFirstSegment(row.segments, raw + 1e-7));
     return Math.min(length, segment?.end ?? length) + delay;
   }
   const step = rowSampleStep(row);
@@ -4808,15 +4924,19 @@ async function comparisonWindow(request) {
   const cancelled = () => !snapshot || comparison !== snapshot || request.generation !== snapshot.generation
     || request.windowToken != null && request.windowToken <= (snapshot.cancelledWindowToken || 0);
   if (cancelled()) return { cancelled: true };
-  const pairs = request.pairIndices
-    ? request.pairIndices.map(index => snapshot.pairs[index])
-    : snapshot.pairs.slice(request.rowStart, request.rowEnd)
-        .filter(pair => !request.collapsedPairs?.has(pair.name) && !request.filteredPairs?.has(pair.name));
+  const pairIndices = request.pairIndices || [];
+  if (!request.pairIndices) {
+    const end = Math.min(request.rowEnd ?? snapshot.pairs.length, snapshot.pairs.length);
+    for (let i = Math.max(0, request.rowStart || 0); i < end; i++) {
+      const { name } = snapshot.pairs[i];
+      if (!request.collapsedPairs?.has(name) && !request.filteredPairs?.has(name)) pairIndices.push(i);
+    }
+  }
   const data = [];
   for (const side of ['left', 'right']) {
     const session = snapshot[side];
     const window = request.start >= session.totalColumns ? { rows: [] } : await createWindow(Object.assign({}, request, {
-      rowIndices: pairs.map((pair) => pair[side]).filter((index) => index >= 0),
+      rowIndices: pairIndices.map(index => snapshot.pairs[index][side]).filter(index => index >= 0),
       modes: request[side + 'Modes'], busFormats: request[side + 'BusFormats'], analogFormats: request[side + 'AnalogFormats']
     }), session, cancelled);
     if (cancelled() || window.cancelled) return { cancelled: true };
@@ -4826,15 +4946,14 @@ async function comparisonWindow(request) {
   const span = Math.max(1e-9, request.end - request.start);
   const errors = [];
   let sliceStarted = performance.now();
-  for (const pair of pairs) {
+  for (const pair of pairIndices) {
     if (cancelled()) return { cancelled: true };
-    const first = findFirstSegment(pair.intervals, request.start);
-    let limit = findFirstSegment(pair.intervals, request.end);
-    if (pair.intervals[limit]?.start < request.end) limit++;
+    const runs = snapshot.pairs[pair].intervals;
+    const first = runs.firstEndingAfter(request.start);
+    const limit = runs.startCount(request.end, false);
     if (limit - first <= width * 2) {
       for (let index = first; index < limit; index++) {
-        const error = pair.intervals[index];
-        errors.push({ pair: error.pair, start: error.start, end: error.end });
+        errors.push({ pair, start: runs.startAt(index), end: runs.endAt(index) });
       }
     } else {
       // Sample display pixels only; keep exact intervals for inspection and navigation.
@@ -4842,11 +4961,11 @@ async function comparisonWindow(request) {
       for (let x = 0; x <= width; x += 1) {
         const left = request.start + x / width * span;
         const right = request.start + (x + 1) / width * span;
-        if (pair.intervals[index]?.end <= left) index = findFirstSegment(pair.intervals, left);
-        const hit = x < width && index < limit && pair.intervals[index].start < right;
+        if (index < limit && runs.endAt(index) <= left) index = runs.firstEndingAfter(left);
+        const hit = x < width && index < limit && runs.startAt(index) < right;
         if (hit && firstPixel < 0) firstPixel = x;
         if (!hit && firstPixel >= 0) {
-          errors.push({ pair: pair.intervals[first].pair, start: request.start + firstPixel / width * span, end: left });
+          errors.push({ pair, start: request.start + firstPixel / width * span, end: left });
           firstPixel = -1;
         }
       }
@@ -4869,77 +4988,72 @@ function swapComparison(generation) {
     [pair.left, pair.right] = [pair.right, pair.left];
     pair.diagnostics = [pair.diagnostics[1], pair.diagnostics[0]];
   });
-  comparison.errors.forEach(error => {
-    [error.leftValue, error.rightValue] = [error.rightValue, error.leftValue];
-  });
   return { generation: comparison.generation };
+}
+
+function comparisonError(pair, at, position) {
+  const { intervals, left, right } = comparison.pairs[pair];
+  const start = intervals.startAt(at);
+  const column = position ?? start;
+  const error = {
+    pair, start, end: intervals.endAt(at), reason: intervals.reasonAt(at),
+    index: comparison.errors.rank(start, pair),
+    leftValue: comparisonValue(comparison.left.rows[left], column, comparison.left),
+    rightValue: comparisonValue(comparison.right.rows[right], column, comparison.right)
+  };
+  if (position != null) error.position = position;
+  return error;
 }
 
 function findComparisonDifference(request) {
   if (!comparison || request.generation !== comparison.generation) return null;
-  // Reuse the global start order and each row's non-overlapping intervals.
-  // Building another list of every run on the first click can stall large comparisons.
-  const { errors, pairs } = comparison;
-  const lowerBound = (start, inclusive) => {
-    let low = 0, high = errors.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (errors[middle].start < start || (!inclusive && errors[middle].start === start)) low = middle + 1;
-      else high = middle;
-    }
-    return low;
-  };
+  const { pairs } = comparison;
   const previous = request.direction < 0;
-  let index = lowerBound(Number(request.column), previous || !request.hasCursor);
+  let column = Number(request.column);
   let remaining = clamp(Math.floor(request.count || 1), 1, 32);
   let selected = null;
-  while (remaining > 0 && (previous ? index > 0 : index < errors.length)) {
-    const start = errors[previous ? index - 1 : index].start;
-    const first = previous ? lowerBound(start, true) : index;
-    const stop = previous ? index : lowerBound(start, false);
-    index = previous ? first : stop;
-    // One stop per timestamp, preferring visible rows in either direction.
-    let hit = null;
-    for (let i = first; i < stop; i++) {
-      const error = errors[i];
-      const pair = pairs[error.pair];
-      const at = findFirstSegment(pair.intervals, start);
-      // A change in reason (e.g. value -> length) is not a new run.
-      if (at > 0 && pair.intervals[at - 1].end === start) continue;
-      if (!hit) hit = error;
-      if (!request.filteredPairs?.has(pair.name)) {
-        hit = error;
-        break;
+  // Merge only the requested stops. Long differences on one row must not
+  // hide short runs on another, and a tied cycle is visited just once.
+  while (remaining-- > 0) {
+    let best = null;
+    for (let pair = 0; pair < pairs.length; pair++) {
+      const { intervals, name } = pairs[pair];
+      if (!intervals.length) continue;
+      let at = previous ? intervals.startCount(column, false) - 1
+        : intervals.startCount(column, request.hasCursor || !!selected);
+      // A change in reason (value -> length) does not start a new run.
+      while (at > 0 && at < intervals.length && intervals.endAt(at - 1) === intervals.startAt(at)) {
+        at += previous ? -1 : 1;
+      }
+      if (at < 0 || at >= intervals.length) continue;
+      const start = intervals.startAt(at);
+      if (!best || (previous ? start > best.start : start < best.start)
+          || (start === best.start && best.hidden && !request.filteredPairs?.has(name))) {
+        best = { pair, at, start, hidden: request.filteredPairs?.has(name) };
       }
     }
-    if (hit) {
-      selected = hit;
-      remaining--;
-    }
+    if (!best) break;
+    selected = best;
+    column = best.start;
   }
   if (!selected) return null;
-  const intervals = pairs[selected.pair].intervals;
-  let end = selected.end;
-  let next = findFirstSegment(intervals, end);
-  while (intervals[next]?.start === end) end = intervals[next++].end;
-  return { ...selected, runStart: selected.start, runEnd: end };
+  const { pair, at } = selected;
+  const intervals = pairs[pair].intervals;
+  const error = comparisonError(pair, at);
+  let end = error.end;
+  for (let i = at + 1; i < intervals.length && intervals.startAt(i) === end; i++) end = intervals.endAt(i);
+  return { ...error, runStart: error.start, runEnd: end };
 }
 
 function inspectComparison(request) {
   if (!comparison || request.generation !== comparison.generation) return null;
   const pair = comparison.pairs[request.pair];
   if (!pair) return null;
-  const left = comparison.left.rows[pair.left];
-  const right = comparison.right.rows[pair.right];
-  // The tag belongs to the cursor, not the start of the sample containing it.
-  // comparisonValue applies each side's own sample step and delay.
   const position = Math.floor(Number(request.column) * 2) / 2;
   if (!Number.isFinite(position) || position < 0 || position >= comparison.total) return null;
-  const error = pair.intervals[findFirstSegment(pair.intervals, position)];
-  if (!error || position < error.start || position >= error.end) return null;
-  return Object.assign({}, error, { position,
-    leftValue: comparisonValue(left, position, comparison.left),
-    rightValue: comparisonValue(right, position, comparison.right) });
+  const at = pair.intervals.firstEndingAfter(position);
+  if (at >= pair.intervals.length || position < pair.intervals.startAt(at)) return null;
+  return comparisonError(request.pair, at, position);
 }
 
 function comparisonSignalsAtColumn(request) {
@@ -4948,8 +5062,8 @@ function comparisonSignalsAtColumn(request) {
   if (!Number.isFinite(column) || column < 0 || column >= comparison.total) return [];
   const names = [];
   for (const pair of comparison.pairs) {
-    const interval = pair.intervals[findFirstSegment(pair.intervals, column)];
-    if (interval && interval.start <= column) names.push(pair.name);
+    const at = pair.intervals.firstEndingAfter(column);
+    if (at < pair.intervals.length && pair.intervals.startAt(at) <= column) names.push(pair.name);
   }
   return names;
 }
@@ -4994,8 +5108,9 @@ async function handleRequest(message) {
         ? navigateCursor(request, comparison[request.side === 'right' ? 'right' : 'left'])
         : { found: false };
     } else if (request.type === 'compare-error') {
-      result = comparison && comparison.generation === request.generation
-        ? comparison.errors[request.index] || null : null;
+      const hit = comparison && comparison.generation === request.generation
+        ? comparison.errors.locate(request.index) : null;
+      result = hit ? comparisonError(hit.pair, hit.at) : null;
     } else if (request.type === 'compare-difference') {
       result = findComparisonDifference(request);
     } else if (request.type === 'cancel-window') {
@@ -5191,6 +5306,7 @@ if (typeof document === 'undefined' && global && typeof global.postMessage === '
 } else if (global) {
   global.VisualWaveDromScopeWorkerCore = {
     handleRequest,
+    lastCursorColumn,
     unpackWindowResult,
     captureSignalConfigs,
     restoreSignalConfigs,

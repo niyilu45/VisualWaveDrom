@@ -27,7 +27,6 @@
       + '<circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/>'
       + '<circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>';
     const parameterPage = () => document.body.classList.contains('parameter-page-active');
-    let narrow = window.innerWidth <= 1040;
     const app = document.getElementById('app');
     const shade = app.querySelector('.compact-panel-shade');
     const toggles = app.querySelectorAll('.compact-panels button');
@@ -76,10 +75,17 @@
       if (control.getClientRects().length) control.focus({ preventScroll: true });
     }
 
-    function render() {
-      const single = parameterPage();
+    function viewportLayout() {
+      if (parameterPage()) return 'single';
       // A temporary tab layout must not replace the user's saved desktop layout.
-      const mode = single ? 'single' : narrow && state.mode === 'horizontal' ? 'tabs' : state.mode;
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      if (state.mode === 'horizontal' && (window.innerWidth <= 1040 || window.innerWidth < 48 * rem)) return 'tabs';
+      if (state.mode === 'vertical' && window.innerHeight < 14 * rem) return 'tabs';
+      return state.mode;
+    }
+
+    function render(mode = viewportLayout()) {
+      const single = mode === 'single';
       panels.forEach(panel => {
         if (panel.content.getClientRects().length) panel.scrollTop = panel.content.scrollTop;
       });
@@ -254,18 +260,19 @@
       if (drag && drag.pointerId === null && !targets.contains(event.target)) finish(null);
     }, true);
     window.addEventListener('blur', () => finish(null));
-    window.addEventListener('resize', () => {
+    function adaptLayout() {
       finish(null);
       if (app.dataset.panel && window.innerWidth > 700) showPanel(null);
-      const next = window.innerWidth <= 1040;
-      if (next !== narrow) {
+      const next = viewportLayout();
+      if (next !== sidebar.dataset.layout) {
         const focused = document.activeElement;
         const title = focused && focused.matches('.sidebar-panel-handle, .sidebar-dock-tab');
-        narrow = next;
-        render();
+        render(next);
         if (title && !focused.getClientRects().length) focusTitle(state.active);
       }
-    });
+    }
+    window.addEventListener('resize', adaptLayout);
+    window.addEventListener('vwd-ui-font-change', adaptLayout);
     window.addEventListener('vwd-directory-page-change', () => { finish(null); showPanel(null); render(); });
     render();
   }

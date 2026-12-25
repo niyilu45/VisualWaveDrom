@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=number-scan-v1';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=clock-runs-v1';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -37,6 +37,7 @@
   const preferBusTiles = firefox || windowsWebKit;
   const BUS_TILE_CELLS = 16;
   const MIN_TILED_RUN = 64;
+  const BUS_LABEL_WIDTH = 38;
 
   function scopeStartupElapsedMs() {
     const state = global.__visualWaveDromScopeBootstrap;
@@ -791,6 +792,8 @@
       if (this.closed) return Promise.reject(new Error('Scope window closed'));
       const requestId = ++this.sequence;
       const request = Object.assign({}, payload || {}, { type, requestId });
+      // Only digital traces draw clock and gap markers, never bus traces.
+      if (type === 'window' || type === 'compare-window') request.omitBusDecorations = true;
       if (this.worker) {
         if ((type === 'window' || type === 'compare-window') && this.fallback?.unpackWindowResult) {
           request.packWindow = true;
@@ -960,6 +963,7 @@
       this.viewportPaintDeferred = false;
       this.plotBaseCanvas = null;
       this.plotBaseCacheKey = '';
+      this.plotOverlayBands = null;
       this.plotBaseRevision = 0;
       this.plotPanBuffer = null;
       this.plotPanBufferTimer = 0;
@@ -5188,13 +5192,20 @@
       if (preferReadablePlot) canvas.getContext('2d', { willReadFrequently: true });
     }
 
-    restoreCanvasBase(context, base) {
+    restoreCanvasBase(context, base, bands) {
       // CSS size times fractional DPR can exceed the integer backing size.
       // Copy matching backing stores 1:1, then restore the overlay transform.
       context.save();
       context.setTransform(1, 0, 0, 1, 0, 0);
-      context.clearRect(0, 0, base.width, base.height);
-      context.drawImage(base, 0, 0);
+      if (bands) {
+        for (const [x, y, w, h] of bands) {
+          context.clearRect(x, y, w, h);
+          context.drawImage(base, x, y, w, h, x, y, w, h);
+        }
+      } else {
+        context.clearRect(0, 0, base.width, base.height);
+        context.drawImage(base, 0, 0);
+      }
       context.restore();
     }
 
@@ -5653,13 +5664,14 @@
       if (zoomIn) {
         // Avoid preparing detail that will soon be outside the shrinking view.
         width = Math.min(fullWidth, ZOOM_PREVIEW_WIDTH);
-      } else if (zoomOut && (viewportWidth > 1600 || viewportSpan > viewportWidth * DENSE_ZOOM_CYCLES_PER_PIXEL)) {
-        // Thin only moving previews, gradually from 4 to 12 cycles per pixel.
+      } else if (zoomOut) {
+        // Bound the entire prefetch, even on narrow screens. A near-detail
+        // viewport plus both margins can otherwise hit the 8192px ceiling.
         const scale = clamp(6 * viewportWidth / viewportSpan, 0.5, 1.5);
         const limit = viewportWidth > ZOOM_PREVIEW_WIDTH
           ? clamp(Math.floor(65536 / (2 + Math.ceil(this.plotViewport.clientHeight / DEFAULT_ROW_HEIGHT))), 960, ZOOM_PREVIEW_WIDTH)
           : ZOOM_PREVIEW_WIDTH;
-        width = Math.min(Math.round(viewportWidth * scale), limit);
+        width = Math.min(width, Math.round(viewportWidth * scale), limit);
       }
       return {
         start,
@@ -5935,6 +5947,7 @@
 
     async requestWindow(zoomPreview = '') {
       if (this.destroyed || !this.meta || !this.plotViewport.clientWidth) return;
+      const endingZoom = this.zoomPreview && !zoomPreview;
       // A queued frame must not replace a full refresh with a smaller
       // zoom preview and discard the rows ready for vertical scrolling.
       if (!zoomPreview) {
@@ -5943,6 +5956,11 @@
       }
       const config = this.windowRequestConfig(zoomPreview);
       const key = this.windowRequestKey(config);
+      // A quick reversal can reuse the original data without a worker reply.
+      // Repaint once without Firefox's temporary bus outlines.
+      if (firefox && endingZoom && this.windowData?.viewportKey === key) {
+        this.draw({ plotOnly: true });
+      }
       // Zooming A -> B -> A can leave the earlier A on screen. Never let a
       // refill of that cache cancel the new A's first visible batch.
       if (this.windowBuildKey === key && this.windowBuildPromise) return this.windowBuildPromise;
@@ -6263,6 +6281,8 @@
       const data = rowResult.data;
       const mode = rowResult.mode;
       const inset = flush ? 0.75 : 5;
+      const movingBus = firefox && mode === 'bus' && this.zoomPreview && !flush
+        && context.canvas === this.plotCanvas;
       if (data.kind === 'multi-analog') {
         let highlighted = this.highlightedMultiWaveSource(rowIndex);
         const layered = this.visibleMultiWaveEntries(rowIndex, data.series).map(
@@ -6310,6 +6330,9 @@
         // At subpixel scales adjacent two-pixel event strokes overlap. Paint
         // their union once. Mixed buckets also need their unknown overlay.
         let denseLeft = null, denseRight = null, boxed = false;
+        // A moving preview can stretch a summary bucket over several pixels.
+        // Keep batching the rails and markers until a detailed window arrives.
+        const batchWidth = movingBus ? BUS_LABEL_WIDTH : (flush ? 2 : 5) + 1e-7;
         const gaps = [];
         const unknowns = [];
         const markerGap = (a, b) => {
@@ -6345,7 +6368,7 @@
           const bucketWidth = Math.max(0, x2 - x1);
           if (bucket.unknown) unknowns.push([bucket.start, bucket.end]);
           if (bucket.bus && !bucket.binary && (!bucket.unknown || bucketWidth <= 2)
-              && bucket.changes > 0 && bucketWidth <= (flush ? 2 : 5) + 1e-7
+              && bucket.changes > 0 && bucketWidth <= batchWidth
               && (!flush || context.lineWidth === 2)
               && Number.isFinite(bucket.eventStart) && Number.isFinite(bucket.eventEnd)) {
             // In comparison overlays the two-pixel outlines cover the entire
@@ -6374,7 +6397,7 @@
             return;
           }
           flushEvents();
-          const busLabelGeometry = bucket.bus && bucketWidth > 38
+          const busLabelGeometry = bucket.bus && bucketWidth > BUS_LABEL_WIDTH
             ? this.visibleBusLabelGeometry(bucket.start, bucket.end, width)
             : null;
           if (bucket.bus) {
@@ -6420,7 +6443,7 @@
           }
           const busLabel = String(bucket.value == null ? '' : bucket.value);
           if (bucket.bus && !bucket.unknown && busLabel && busLabel !== '*'
-              && busLabelGeometry && busLabelGeometry.width > 38) {
+              && busLabelGeometry && busLabelGeometry.width > BUS_LABEL_WIDTH) {
             context.fillStyle = '#165d68';
             context.font = '11px "Segoe UI", sans-serif';
             context.textAlign = 'center';
@@ -6478,11 +6501,11 @@
       const tileScale = mode === 'bus' && cells.length >= MIN_TILED_RUN && this.busTiles
         && context.lineWidth === 1 && bottom - top >= 6 && bottom - top <= 54
         && context.getTransform().a;
-      // Split panes can show hundreds of identical outlines per row even at
-      // 1x. Keep wider cells on the native path to preserve stroke contrast.
-      const useTiles = tileScale > 1 || (tileScale === 1 && this.tileComparisonRuns);
-      const minTileWidth = this.tileComparisonRuns ? 0.75 : 1;
-      const maxTileWidth = linuxChromium ? 4 : 8;
+      // A zoom preview can briefly retain thousands of subpixel cells.
+      // At 1x keep wider cells on native paths to preserve stroke contrast.
+      const useTiles = tileScale > 1 || (tileScale === 1 && (this.tileComparisonRuns || movingBus));
+      const minTileWidth = movingBus ? 0.5 : this.tileComparisonRuns ? 0.75 : 1;
+      const maxTileWidth = tileScale === 1 && movingBus ? 1.25 : linuxChromium ? 4 : 8;
       let nextRun = 0;
       for (let i = 0; i < cells.length; i++) {
         const segment = cells[i];
@@ -6531,7 +6554,7 @@
               }
             }
           }
-          const busLabelGeometry = segmentWidth > 38
+          const busLabelGeometry = segmentWidth > BUS_LABEL_WIDTH
             ? this.visibleBusLabelGeometry(segment.start, segment.end, width) : null;
           if (pendingBusCells && (x1 !== busRight || busLabelGeometry)) strokeBus();
           if (!pendingBusCells) {
@@ -6544,7 +6567,7 @@
           busOutline(context, x1, x2, top, bottom);
           // Very long paths are expensive in software canvas renderers.
           if (++pendingBusCells >= 24) strokeBus();
-          if (busLabelGeometry && busLabelGeometry.width > 38) {
+          if (busLabelGeometry && busLabelGeometry.width > BUS_LABEL_WIDTH) {
             strokeBus();
             context.fillStyle = '#165d68';
             context.font = '11px "Segoe UI", sans-serif';
@@ -7095,11 +7118,7 @@
 
     cursorColumnForRow(column, rowIndex) {
       const step = this.cursorPointStep(rowIndex);
-      const maximum = Math.max(0, this.meta.totalColumns - 1e-7);
-      const lastGridColumn = Math.max(
-        0,
-        Math.floor((maximum + 1e-9) / step) * step
-      );
+      const lastGridColumn = global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns, step);
       const numericColumn = Number(column);
       return clamp(
         Math.round((Number.isFinite(numericColumn) ? numericColumn : 0) / step) * step,
@@ -7349,6 +7368,30 @@
       });
     }
 
+    // Copying the whole backing store for each cursor move is costly in
+    // Firefox at high DPI. Restore only the previous frame's overlay pixels.
+    overlayBands(width, dpr) {
+      const { width: w, height: h } = this.plotCanvas;
+      if (w * h < 2 * 1024 * 1024 || this.connections.length || this.connectionDraftStart
+          || this.selectedPoint || (this.columnSelection && this.columnSelection.rowIndex !== this.activeCursorRow)) return null;
+      const bands = [[0, 0, w, Math.min(h, Math.ceil(22 * dpr))]];
+      const row = this.activeCursorRow;
+      if (this.meta.rows[row]) {
+        const top = this.rowTop(row) - this.plotViewport.scrollTop;
+        const y = Math.max(0, Math.floor((top - 2) * dpr));
+        const bottom = Math.min(h, Math.ceil((top + this.rowHeight(row) + 2) * dpr));
+        if (bottom > y) bands.push([0, y, w, bottom - y]);
+      }
+      for (const column of [this.cursorA, this.cursorB, this.selectionCursorColumn()]) {
+        if (!Number.isFinite(column) || column < this.viewStart || column > this.viewEnd) continue;
+        const x = this.xForColumn(column, width);
+        const left = Math.max(0, Math.floor((x - 3) * dpr));
+        const right = Math.min(w, Math.ceil((x + 3) * dpr));
+        if (right > left) bands.push([left, 0, right - left, h]);
+      }
+      return bands;
+    }
+
     drawPlotOverlays(context, width, height) {
       this.drawActiveRowHighlight(context, width, height);
       this.drawSelectedPointOverlay(context, width, height);
@@ -7379,6 +7422,7 @@
       const plotOnly = isolated || (!resumeViewport && (overlayOnly || !!settings.plotOnly));
       if (!plotOnly) this.drawAxis();
       if (panPreview) {
+        this.plotOverlayBands = null;
         if (!plotOnly) this.drawOverview();
         return;
       }
@@ -7416,10 +7460,12 @@
         && this.plotBaseCanvas.width === this.plotCanvas.width
         && this.plotBaseCanvas.height === this.plotCanvas.height;
       if (canReusePlotBase) {
-        this.restoreCanvasBase(context, this.plotBaseCanvas);
+        this.restoreCanvasBase(context, this.plotBaseCanvas, this.plotOverlayBands);
         this.drawPlotOverlays(context, width, height);
+        if (firefox) this.plotOverlayBands = this.overlayBands(width, resized.dpr);
         return;
       }
+      if (!isolated) this.plotOverlayBands = null;
       this.drawGrid(context, width, height);
       const visibleWindowRows = paintData
         ? paintData.rows.slice(
@@ -7940,9 +7986,6 @@
     }
 
     zoom(factor, anchorColumn) {
-      this.pauseBackgroundWindowWork(180);
-      if (factor < 1) this.rememberZoomWindow();
-      if (this.zoomFallback) this.releaseZoomFallback();
       const span = this.viewEnd - this.viewStart;
       const minimum = Math.min(1, this.meta.totalColumns);
       const nextSpan = clamp(span * factor, minimum, this.meta.totalColumns);
@@ -7964,6 +8007,11 @@
         : (span > 0 ? clamp((anchor - this.viewStart) / span, 0, 1) : 0.5);
       let start = anchor - nextSpan * ratio;
       start = clamp(start, 0, Math.max(0, this.meta.totalColumns - nextSpan));
+      // Extra wheel ticks at either limit must not postpone background rows.
+      if (start === this.viewStart && start + nextSpan === this.viewEnd) return;
+      this.pauseBackgroundWindowWork(180);
+      if (factor < 1) this.rememberZoomWindow();
+      if (this.zoomFallback) this.releaseZoomFallback();
       this.viewStart = start;
       this.viewEnd = start + nextSpan;
       // The trailing full-resolution request resets zoomPreview before
@@ -8090,17 +8138,17 @@
     updateColumnSelection(rowIndex, anchorColumn, currentColumn, cursorColumn) {
       const start = Math.min(anchorColumn, currentColumn);
       const end = Math.max(anchorColumn, currentColumn) + 1;
-      this.columnSelection = {
-        rowIndex,
-        start,
-        end,
-        cursorColumn: end - start === 1 ? (Number.isFinite(cursorColumn) ? cursorColumn : start + 0.5) : null
-      };
+      const value = end - start === 1 ? (Number.isFinite(cursorColumn) ? cursorColumn : start + 0.5) : null;
+      const previous = this.columnSelection;
+      if (this.drag?.kind === 'columns' && previous?.rowIndex === rowIndex
+          && previous.start === start && previous.end === end && previous.cursorColumn === value) return false;
+      this.columnSelection = { rowIndex, start, end, cursorColumn: value };
       this.cursorC = this.currentMeasurementColumn();
       this.updateColumnBackgroundAvailability();
       this.updateCursorJumpAvailability();
       this.scheduleMeasurementUpdate();
       this.scheduleCursorReadout();
+      return true;
     }
 
     onPlotPointerDown(event) {
@@ -8308,13 +8356,13 @@
           || columnIndex !== this.drag.anchorColumn
           || Math.abs(event.clientX - this.drag.startX) > 3;
         if (this.drag.clickCursor && !this.drag.moved) return;
-        this.updateColumnSelection(
+        const changed = this.updateColumnSelection(
           this.drag.rowIndex,
           this.drag.anchorColumn,
           columnIndex,
           this.cursorColumnForRow(this.columnForX(x, rect.width), this.drag.rowIndex)
         );
-        this.draw({ overlayOnly: true });
+        if (changed) this.draw({ overlayOnly: true });
         return;
       }
     }
@@ -8662,7 +8710,7 @@
       }
       if (!Number.isFinite(column)) column = Number(selection.start) + 0.5;
       if (!Number.isFinite(column)) return null;
-      return clamp(column, 0, Math.max(0, this.meta.totalColumns - 1e-7));
+      return clamp(column, 0, global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns));
     }
 
     setSelectionCursorPosition(column, rowIndex, realtimeReadout) {
@@ -8674,6 +8722,9 @@
         this.meta.rows.length - 1
       );
       const value = this.cursorColumnForRow(column, index);
+      if (realtimeReadout && this.drag?.kind === 'selection-cursor'
+          && this.columnSelection?.rowIndex === index && this.columnSelection.cursorColumn === value
+          && !this.selectedPoint) return;
       const start = clamp(
         Math.floor(value),
         0,
@@ -8812,8 +8863,9 @@
       const value = clamp(
         Number(column) || 0,
         0,
-        Math.max(0, this.meta.totalColumns - 1e-7)
+        global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns)
       );
+      if (realtimeReadout && this.drag?.kind === 'cursor' && this.activeCursorColumn() === value) return;
       if (this.activeCursor === 'B') this.cursorB = value;
       else this.cursorA = value;
       this.scheduleMeasurementUpdate();

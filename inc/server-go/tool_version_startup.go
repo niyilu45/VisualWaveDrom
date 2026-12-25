@@ -1,9 +1,20 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 )
+
+var errUpdateFromCopy = errors.New("Windows update requires a separate executable")
+
+func rememberVersionAtLaunch(record toolVersionRecord) {
+	if err := writeToolRecord(record); err != nil {
+		fmt.Fprintf(os.Stderr, "Version record not saved; continuing without registration: %v\n", err)
+	}
+}
 
 func checkToolVersionBeforeLaunch(configuration config) error {
 	return checkToolVersionWithPrompt(configuration, toolVersionDialog, toolVersionUpdateDialog)
@@ -12,10 +23,16 @@ func checkToolVersionBeforeLaunch(configuration config) error {
 func checkToolVersionWithPrompt(configuration config, toolVersionDialog func(string, bool) (bool, error), updateDialog func(string, string) (bool, error)) error {
 	unlock, err := lockToolRecord()
 	if err != nil {
-		return fmt.Errorf("another version check is active, or system settings are not writable: %w", err)
+		fmt.Fprintf(os.Stderr, "Version record unavailable; skipping version check: %v\n", err)
+		return nil
 	}
 	defer unlock()
 	status := inspectToolVersion(configuration)
+	if status.State == "upgrade" && runtime.GOOS == "windows" {
+		if exe, e := os.Executable(); e == nil && samePath(exe, filepath.Join(configuration.rootDir, "bin", "VisualWaveDrom-server.exe")) {
+			return errUpdateFromCopy
+		}
+	}
 	if status.State == "error" || status.State == "unavailable" {
 		_, _ = toolVersionDialog("\u65e0\u6cd5\u68c0\u67e5\u672c\u673a\u7248\u672c\uff0c\u7ee7\u7eed\u6253\u5f00\u5f53\u524d\u5de5\u5177\u3002\n"+status.Message+"\n\u53ef\u5728\u8bbe\u7f6e\u4e2d\u7684\u7248\u672c\u7ba1\u7406\u91cd\u65b0\u6307\u5b9a\u76ee\u5f55\u3002", false)
 		return nil
@@ -28,7 +45,8 @@ func checkToolVersionWithPrompt(configuration config, toolVersionDialog func(str
 		if !yes {
 			return nil
 		}
-		return writeToolRecord(toolVersionRecord{Directory: configuration.rootDir, Version: status.Current, HTML: configuration.htmlName})
+		rememberVersionAtLaunch(toolVersionRecord{Directory: configuration.rootDir, Version: status.Current, HTML: configuration.htmlName})
+		return nil
 	}
 	if samePath(status.Record.Directory, configuration.rootDir) {
 		status.Record.HTML = configuration.htmlName
@@ -66,9 +84,7 @@ func checkToolVersionWithPrompt(configuration config, toolVersionDialog func(str
 		return err
 	}
 	if status.State == "publish" {
-		if err = writeToolRecord(toolVersionRecord{Directory: target, Version: toVersion, HTML: targetHTML}); err != nil {
-			return err
-		}
+		rememberVersionAtLaunch(toolVersionRecord{Directory: target, Version: toVersion, HTML: targetHTML})
 	}
 	fmt.Fprintln(os.Stdout, "Program updated; wave libraries were not changed.")
 	return nil

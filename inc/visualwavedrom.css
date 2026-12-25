@@ -1411,11 +1411,13 @@
       align-items: center;
       gap: 4px;
       flex: 0 0 auto;
+      max-width: 100%;
     }
 
     .vwd-big-wave-jump-input {
       box-sizing: border-box;
-      width: 82px;
+      min-width: 0;
+      width: max(82px, calc(var(--vwd-column-digits, 8ch) + 18px));
       height: 24px;
       padding: 2px 6px;
       border: 1px solid #cbd5e1;
@@ -1526,6 +1528,7 @@
 
     .wave-document-screenshot {
       width: auto;
+      max-width: 100%;
       height: 26px;
       flex: 0 0 auto;
       display: inline-flex;
@@ -1539,10 +1542,13 @@
       cursor: pointer;
       padding: 0 8px;
       font-size: 12px;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      text-wrap: balance;
     }
 
     .wave-document-screenshot svg {
+      flex-shrink: 0;
       width: 15px;
       height: 15px;
       pointer-events: none;
@@ -2175,6 +2181,12 @@
 
     .compact-panels, .compact-panel-shade { display: none; }
 
+    @media (min-width: 1041px) {
+      .app:not(.nav-sidebar-hidden) .sidebar {
+        max-width: min(50vw, calc(100vw - var(--nav-sidebar-width) - max(260px, 9.5rem)));
+      }
+    }
+
     @media (max-width: 1040px) {
       .app .nav-sidebar { min-width: 0; max-width: 30vw; }
       .sidebar { max-width: 33vw; }
@@ -2182,7 +2194,7 @@
 
     @media (max-width: 700px) {
       body:not(.parameter-page-active) .app:not(.reading-mode) {
-        --panel-bar: 2.625rem;
+        --panel-bar: min(2.625rem, 52px);
         padding-top: var(--panel-bar);
         transition: none;
       }
@@ -5116,6 +5128,16 @@
       color: #94a3b2;
       font-size: 0.72rem;
       line-height: 1.35;
+    }
+
+    @media (max-height: 480px) {
+      .sidebar > .sidebar-header {
+        min-height: 0;
+        padding: 6px 10px;
+      }
+      .sidebar > .sidebar-header h1 { font-size: min(1.02rem, 18px); }
+      .sidebar > .sidebar-header p { display: none; }
+      .sidebar .sidebar-header .tool-version-label { font-size: min(0.75rem, 16px); }
     }
 
     .nav-resize-handle {

@@ -268,6 +268,41 @@ func TestPresetValueTableAddsLabelsWithoutChangingSamples(t *testing.T) {
 	}
 }
 
+func TestSingleColumnDataDigitsAndWaveCodes(t *testing.T) {
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := newImportManager(filepath.Dir(filepath.Dir(workingDirectory)))
+	python := manager.pythonRuntime()
+	if !python.Available {
+		t.Skip("Python runtime is not available")
+	}
+	path := filepath.Join(t.TempDir(), "digits.txt")
+	if err := os.WriteFile(path, []byte("0\n1\n2\n3\n3\n4\n5\n6\n7\n8\n9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ mode, wave, labels string }{
+		{"auto", "01==.======", "23456789"},
+		{"wave", "0123.456789", ""},
+		{"data", "====.======", "0123456789"},
+	} {
+		result, err := manager.runParser(importMapping{
+			Parser:      "parse_single_column",
+			SourcePath:  path,
+			DisplayPath: "digits.txt",
+			Options:     map[string]any{"valueMode": test.mode},
+		}, python)
+		if err != nil {
+			t.Fatal(err)
+		}
+		labels, ok := result["data"].([]string)
+		if !ok || result["wave"] != test.wave || strings.Join(labels, "") != test.labels {
+			t.Errorf("%s: wave = %v, labels = %#v", test.mode, result["wave"], result["data"])
+		}
+	}
+}
+
 func TestLargeNumericImportCanOmitDuplicatedDataLabels(t *testing.T) {
 	workingDirectory, err := os.Getwd()
 	if err != nil {

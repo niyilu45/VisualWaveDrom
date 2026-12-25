@@ -28,7 +28,7 @@ import (
 const (
 	appID                      = "VisualWaveDrom"
 	protocolScheme             = "visualwavedrom"
-	serviceAPIVersion          = 35
+	serviceAPIVersion          = 36
 	defaultPort                = 4173
 	maxWaveLibraryRequestBytes = 256 * 1024 * 1024
 	importMaxUploadBytes       = 128 * 1024 * 1024
@@ -112,6 +112,7 @@ type config struct {
 	configuredName      string
 	waveDir             string
 	tempDir             string
+	cacheWarning        string
 	statePath           string
 	protocolHandlerPath string
 	openURL             string
@@ -134,6 +135,7 @@ type libraryListItem struct {
 }
 
 type service struct {
+	cacheMu                sync.Mutex
 	config                 config
 	store                  *sqliteStore
 	imports                *importManager
@@ -302,6 +304,7 @@ func newService(configuration config) (*service, error) {
 		collectionImportJobs:   make(map[string]collectionImportProgress),
 		versionToken:           stableID("version"),
 	}
+	instance.imports.tempDir = configuration.tempDir
 	if restart != nil {
 		instance.workingDir = filepath.Join(configuration.tempDir, "sessions", configuration.resumeSession)
 		instance.workingLibraries = restart.WorkingLibraries
@@ -390,9 +393,6 @@ func writeJSONAtomically(filePath string, value any) error {
 	}
 	if err != nil {
 		return err
-	}
-	if runtime.GOOS == "windows" {
-		_ = os.Remove(filePath)
 	}
 	return os.Rename(tempName, filePath)
 }
@@ -656,6 +656,8 @@ func (s *service) cleanupTemporaryFiles() {
 		defer s.draftMu.Unlock()
 		if err := s.deleteOperationSession(); err != nil {
 			log.Printf("Could not clean temporary session: %v", err)
+		} else if err := compactOperations(s.config.tempDir, false); err != nil {
+			log.Printf("Cache compaction deferred: %v", err)
 		}
 	}
 }
@@ -1791,6 +1793,7 @@ func (s *service) serveStatic(writer http.ResponseWriter, request *http.Request)
 	}
 	realTarget := canonicalExistingPath(target)
 	if !pathInside(canonicalExistingPath(s.config.rootDir), realTarget) ||
+		pathInside(canonicalExistingPath(filepath.Join(s.config.rootDir, ".tmp")), realTarget) ||
 		pathInside(canonicalExistingPath(s.config.tempDir), realTarget) {
 		http.NotFound(writer, request)
 		return
@@ -1825,6 +1828,7 @@ func (s *service) routes() http.Handler {
 		sendJSON(writer, http.StatusOK, map[string]any{"app": appID, "ready": true})
 	}))
 	mux.HandleFunc("/api/tool-version", s.handleToolVersion)
+	mux.HandleFunc("/api/cache", s.handleCache)
 	mux.HandleFunc("/api/wave-parameters", s.handleWaveParameters)
 	mux.HandleFunc("/api/parameter-export-toml", method(http.MethodPost, s.handleParameterTomlExport))
 	mux.HandleFunc("/api/client-connect", method(http.MethodPost, s.handleClientConnect))
@@ -1905,11 +1909,6 @@ func listenLocal(port int) (net.Listener, error) {
 }
 
 func (s *service) run() error {
-	unlock, lockErr := toolInstallationLock(s.config.rootDir, false)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer unlock()
 	s.registerProtocolHandler()
 	listener, err := listenLocal(s.config.port)
 	if err != nil {
@@ -1993,10 +1992,18 @@ func main() {
 	}
 	if configuration.checkToolUpdates {
 		if err = checkToolVersionBeforeLaunch(configuration); err != nil {
+			if errors.Is(err, errUpdateFromCopy) {
+				os.Exit(42)
+			}
 			log.Fatal(err)
 		}
 		return
 	}
+	unlock, err := prepareCache(&configuration)
+	if err != nil {
+		log.Fatalf("VisualWaveDrom cache: %v", err)
+	}
+	defer unlock()
 	instance, err := newService(configuration)
 	if err != nil {
 		log.Fatalf("VisualWaveDrom startup failed: %v", err)
@@ -2008,6 +2015,7 @@ func main() {
 		fmt.Printf("SQLite:         embedded %s\n", instance.sqliteVersion)
 		fmt.Printf("HTML:           %s\n", configuration.htmlPath)
 		fmt.Printf("Wave library:   %s\n", configuration.configuredLibrary)
+		fmt.Printf("Cache:          %s\n", instance.config.tempDir)
 		return
 	}
 	if err = instance.run(); err != nil {

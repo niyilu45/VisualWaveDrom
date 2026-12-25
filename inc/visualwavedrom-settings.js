@@ -271,7 +271,83 @@
     });
   }
 
+  function initCacheDialog() {
+    const get = name => document.getElementById('cache-' + name);
+    const trigger = document.getElementById('ui-settings-cache');
+    const dialog = get('dialog');
+    if (!trigger || !dialog) return;
+    const directory = get('directory');
+    const status = get('status');
+    const size = n => n < 0 ? '未知' : n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GiB'
+      : n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : Math.ceil(n / 1024) + ' KiB';
+    let info = null;
+    let busy = false;
+    function controls() {
+      for (const control of get('form').elements) {
+        control.disabled = control !== get('close') && (busy || !info);
+      }
+      get('save').disabled ||= !directory.value.trim() || directory.value.trim() === info?.directory;
+    }
+    async function run(action) {
+      if (busy || (action && !info)) return;
+      busy = true;
+      controls();
+      status.dataset.error = 'false';
+      status.textContent = action === 'clean' ? '正在清理缓存…' : action === 'save' ? '正在检查目录…' : '正在读取…';
+      try {
+        if (!/^https?:$/.test(location.protocol)) throw new Error('本地缓存管理需要通过 BAT 或 SH 启动。直接打开 HTML 时，缓存由浏览器管理。');
+        const options = { cache: 'no-store' };
+        if (action) {
+          options.method = 'POST';
+          options.headers = { 'Content-Type': 'application/json', 'X-VWD-Version-Token': info.token };
+          options.body = JSON.stringify({ action, directory: directory.value.trim() });
+        }
+        const response = await fetch('/api/cache', options);
+        if (response.status === 404) throw new Error('当前服务不支持缓存管理，请更新 bin 并重启服务。');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '缓存操作失败');
+        if (action === 'pick') {
+          if (!data.canceled) directory.value = data.directory;
+          status.textContent = '';
+          return;
+        }
+        info = data;
+        get('current').textContent = '当前目录：' + info.current;
+        get('size').textContent = size(info.usage.bytes);
+        get('unused').textContent = size(info.usage.unused);
+        get('free').textContent = size(info.usage.free);
+        get('target').textContent = info.pending ? '关闭全部窗口并重启服务后迁移至：' + info.target : '';
+        if (action !== 'clean') directory.value = info.directory;
+        status.dataset.error = String(!!info.warning);
+        status.textContent = (action === 'clean' ? '已释放 ' + size(info.released) + '。' : action === 'save' ? '缓存目录已保存。' : '')
+          + (info.warning || '');
+      } catch (error) {
+        status.dataset.error = 'true';
+        status.textContent = error.message;
+      } finally {
+        busy = false;
+        controls();
+      }
+    }
+    trigger.addEventListener('click', () => {
+      if (busy) { dialog.showModal(); return; }
+      info = null;
+      for (const name of ['current','size','unused','free','target']) get(name).textContent = '';
+      directory.value = '';
+      dialog.showModal();
+      void run();
+    });
+    directory.addEventListener('input', controls);
+    get('reset').addEventListener('click', () => { directory.value = info.default; controls(); });
+    get('close').addEventListener('click', () => dialog.close());
+    get('pick').addEventListener('click', () => run('pick'));
+    get('clean').addEventListener('click', () => run('clean'));
+    get('form').addEventListener('submit', event => { event.preventDefault(); void run('save'); });
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+  }
+
   function init() {
+    initCacheDialog();
     const probes = document.createElement('div');
     probes.className = 'ui-font-probes';
     probes.setAttribute('aria-hidden', 'true');

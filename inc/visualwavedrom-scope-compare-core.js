@@ -86,6 +86,86 @@
     if (keys.size) return keys.get(valueKey(text));
   }
 
+  // A dense comparison can have millions of short runs. Keep just their
+  // half-cycle boundaries per row, not copies of the two source values.
+  class DifferenceIntervals {
+    constructor(bounds, lastReason) {
+      this.length = bounds.length / 2;
+      const end = bounds[bounds.length - 1] || 0;
+      this.bounds = end <= 0xffffffff ? new Uint32Array(bounds) : new Float64Array(bounds);
+      // Only the tail can differ in length. Missing signals and invalid
+      // formulas produce one interval covering the whole signal.
+      this.lastReason = lastReason;
+    }
+
+    startAt(i) { return this.bounds[2 * i] / 2; }
+    endAt(i) { return this.bounds[2 * i + 1] / 2; }
+    reasonAt(i) { return i === this.length - 1 ? this.lastReason : '值不同'; }
+
+    firstEndingAfter(column) {
+      let low = 0, high = this.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (this.endAt(mid) <= column) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
+
+    startCount(column, inclusive) {
+      let low = 0, high = this.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        const start = this.startAt(mid);
+        if (start < column || (inclusive && start === column)) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
+  }
+
+  const emptyIntervals = new DifferenceIntervals([]);
+
+  // Rows are already ordered. Count their prefixes to recover the global
+  // (cycle, row) order on demand, avoiding a second, blocking global sort.
+  class DifferenceIndex {
+    constructor(pairs) {
+      this.rows = pairs.map(pair => pair.intervals);
+      this.length = this.rows.reduce((sum, row) => sum + row.length, 0);
+    }
+
+    rank(start, pair) {
+      let count = 0;
+      for (let i = 0; i < this.rows.length; i++) count += this.rows[i].startCount(start, i < pair);
+      return count;
+    }
+
+    locate(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= this.length) return null;
+      // Keep the selected start in (low, high]. For very large sparse
+      // offsets, adding one to a half-cycle tick may round back to itself.
+      let low = -1, high = 0;
+      for (const row of this.rows) {
+        if (row.length) high = Math.max(high, row.startAt(row.length - 1) * 2);
+      }
+      while (high - low > 1) {
+        const mid = low + Math.floor((high - low) / 2);
+        if (mid === low || mid === high) break;
+        if (this.rank(mid / 2, this.rows.length) <= index) low = mid;
+        else high = mid;
+      }
+      const start = high / 2;
+      let remaining = index - this.rank(start, 0);
+      for (let pair = 0; pair < this.rows.length; pair++) {
+        const row = this.rows[pair], at = row.startCount(start, false);
+        if (at >= row.length || row.startAt(at) !== start) continue;
+        if (remaining === 0) return { pair, at };
+        remaining--;
+      }
+      return null;
+    }
+  }
+
   async function compare(left, right, api) {
     const rows = (session) => session.rows.map((row, index) => ({ row, index }))
       .filter(({ row }) => !(row.arrayGroup?.index < 0));
@@ -99,11 +179,10 @@
     const pairs = leftNames.map((name, index) => ({ name, left: leftRows[index].index, right: rightMap.get(name) ?? -1 }));
     const leftSet = new Set(leftNames);
     rightNames.forEach((name, index) => { if (!leftSet.has(name)) pairs.push({ name, left: -1, right: rightRows[index].index }); });
-    const errors = [];
     const total = Math.max(left.totalColumns, right.totalColumns, 1);
     if (api.single) {
-      pairs.forEach((pair) => Object.assign(pair, { diagnostics: ['', ''], intervals: [], errorCount: 0 }));
-      return { pairs, errors, total };
+      pairs.forEach((pair) => Object.assign(pair, { diagnostics: ['', ''], intervals: emptyIntervals, errorCount: 0 }));
+      return { pairs, errors: new DifferenceIndex(pairs), total };
     }
     let sliceStarted = performance.now();
     const yieldIfNeeded = () => {
@@ -122,8 +201,8 @@
       const end = Math.max(aLength, bLength, !a || !b ? 1 : 0);
       const step = Math.min(a ? api.step(a, left) : 1, b ? api.step(b, right) : 1, 1);
       const padded = api.padded?.(a, b);
-      const intervals = [];
-      let current = null;
+      const bounds = [];
+      let lastReason = '';
       let checked = 0;
       const diagnostics = [a, b].map((row) => row && row.formula && row.formula.valid === false
         ? row.formula.error || (row.formula.errors || []).join('; ') || '公式无法计算' : '');
@@ -153,13 +232,12 @@
         const reason = fullReason || (!padded && (start >= aLength || start >= bLength) ? '数据长度不同'
           : equalValues(av, bv) ? '' : '值不同');
         if (reason) {
-          if (current && current.reason === reason) current.end = stop;
+          if (lastReason === reason && bounds[bounds.length - 1] === start * 2) bounds[bounds.length - 1] = stop * 2;
           else {
-            current = { pair: p, start, end: stop, reason, leftValue: av, rightValue: bv };
-            intervals.push(current);
-            errors.push(current);
+            bounds.push(start * 2, stop * 2);
+            lastReason = reason;
           }
-        } else current = null;
+        }
         index = next;
         if (++checked % 2048 === 0) {
           api.progress({ row: p + 1, rows: pairs.length, name: pair.name, fraction: (p + start / Math.max(1, end)) / Math.max(1, pairs.length) });
@@ -167,15 +245,13 @@
           if (wait) await wait;
         }
       }
-      pair.intervals = intervals;
-      pair.errorCount = intervals.length;
+      pair.intervals = bounds.length ? new DifferenceIntervals(bounds, lastReason) : emptyIntervals;
+      pair.errorCount = pair.intervals.length;
       api.progress({ row: p + 1, rows: pairs.length, name: pair.name, fraction: (p + 1) / Math.max(1, pairs.length) });
       const wait = yieldIfNeeded();
       if (wait) await wait;
     }
-    errors.sort((a, b) => a.start - b.start || a.pair - b.pair);
-    errors.forEach((error, index) => { error.index = index; });
-    return { pairs, errors, total };
+    return { pairs, errors: new DifferenceIndex(pairs), total };
   }
 
   global.VisualWaveDromScopeCompareCore = { compare, namesFor, valueKey, numericParts, compareNumbers, valueTableKey };

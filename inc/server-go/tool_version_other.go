@@ -12,6 +12,12 @@ import (
 	"strings"
 )
 
+func cacheFreeBytes(directory string) (int64, error) {
+	var info unix.Statfs_t
+	err := unix.Statfs(directory, &info)
+	return int64(info.Bavail) * int64(info.Bsize), err
+}
+
 func lockToolFileNative(file string, exclusive bool) (func(), error) {
 	handle, err := os.OpenFile(file, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

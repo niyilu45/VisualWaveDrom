@@ -207,14 +207,15 @@ func readToolRecord() (toolVersionRecord, error) {
 	if err != nil {
 		return record, err
 	}
-	data, err := os.ReadFile(name)
+	file, err := os.Open(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return record, nil
 	}
 	if err != nil {
 		return record, err
 	}
-	if err = json.Unmarshal(data, &record); err != nil {
+	defer file.Close()
+	if err = decodeSingleJSON(io.LimitReader(file, 128<<10), &record); err != nil {
 		return record, err
 	}
 	if !filepath.IsAbs(record.Directory) || (record.Version != "" && !toolVersionPattern.MatchString(record.Version)) || !safeToolHTML(record.HTML) {
@@ -224,6 +225,9 @@ func readToolRecord() (toolVersionRecord, error) {
 }
 
 func writeToolRecord(record toolVersionRecord) error {
+	if current, err := readToolRecord(); err == nil && current == record {
+		return nil
+	}
 	name, err := toolRecordPath()
 	if err != nil {
 		return err

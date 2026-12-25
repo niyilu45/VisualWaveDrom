@@ -11,6 +11,19 @@
   const nodeIds = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   const clone = value => JSON.parse(JSON.stringify(value));
 
+  function nodeExpansionError(endpoints) {
+    // Endpoints on the same signal share one padded node string.
+    const growth = new Map();
+    for (const [signal, col] of endpoints) {
+      const extra = col + 1 - (signal.node?.length || 0);
+      growth.set(signal, Math.max(growth.get(signal) || 0, extra));
+    }
+    let count = 0;
+    for (const extra of growth.values()) count += extra;
+    return Number.isSafeInteger(count) && count <= maxSize
+      ? '' : '连接端点需生成的占位符过多，请将所需片段复制到新图开头再连接';
+  }
+
   function signalsIn(source) {
     const rows = [];
     function visit(items) {
@@ -35,6 +48,7 @@
   }
 
   function collectConnections(source, block) {
+    if (!Array.isArray(source.edge) || !source.edge.length) return [];
     const endpoints = new Map(), duplicates = new Set();
     signalsIn(source).forEach((signal, row) => {
       for (const match of String(signal.node || '').matchAll(/[a-zA-Z0-9]/g)) {
@@ -46,7 +60,7 @@
     const inside = point => point && point.row >= block.startRow && point.row <= block.endRow
       && point.col >= block.start && point.col <= block.end + 1;
     const relative = point => ({ row: point.row - block.startRow, col: point.col - block.start });
-    return (Array.isArray(source.edge) ? source.edge : []).flatMap((edge, index) => {
+    return source.edge.flatMap((edge, index) => {
       const parsed = connectionParts(edge);
       if (!parsed || duplicates.has(parsed.from) || duplicates.has(parsed.to)) return [];
       const from = endpoints.get(parsed.from), to = endpoints.get(parsed.to);
@@ -105,6 +119,8 @@
       additions.push({ edge: parsed.leading + parsed.prefix + from + parsed.arrow + to + parsed.suffix, option: connection.option ? clone(connection.option) : null });
     }
     if (!additions.length) return 0;
+    const error = nodeExpansionError(Array.from(plans.values(), ({ row, col }) => [rows[row], col]));
+    if (error) throw new Error(error);
     // Allocate every endpoint first: a full node pool must not leave half a paste.
     plans.forEach(({ row, col, id }) => {
       const node = String(rows[row].node || '').padEnd(col + 1, '.');
@@ -122,7 +138,7 @@
     return additions.length;
   }
 
-  function normalize(value) {
+  function prepare(value) {
     if (!value || value.format !== format || value.version !== 1
         || !Number.isSafeInteger(value.columns) || value.columns < 1 || value.columns > maxSize
         || !Array.isArray(value.rows) || !value.rows.length || value.rows.length > 4096
@@ -132,12 +148,14 @@
       if (!row || typeof row.text !== 'string' || row.text.length !== value.columns
           || /[\x00-\x20\x7f]/.test(row.text) || !Array.isArray(row.dataSlots)
           || row.dataSlots.length > value.columns) return null;
-      const offsets = new Set();
+      let lastOffset = -1;
+      let ordered = true;
       const dataSlots = [];
       for (const slot of row.dataSlots) {
         if (!slot || !Number.isSafeInteger(slot.offset) || slot.offset < 0 || slot.offset >= value.columns
-            || offsets.has(slot.offset) || !/[2-9=]/.test(row.text[slot.offset])) return null;
-        offsets.add(slot.offset);
+            || slot.offset === lastOffset || !/[2-9=]/.test(row.text[slot.offset])) return null;
+        if (slot.offset < lastOffset) ordered = false;
+        lastOffset = slot.offset;
         // Only explicitly marked numeric literals regain number type on paste.
         // Old clients can still display the exact digits as an ordinary label.
         if (slot.numeric === true) {
@@ -145,8 +163,13 @@
           dataSlots.push({ offset: slot.offset, value: slot.value, numeric: true });
           continue;
         }
+        const label = slot.value ?? '';
+        if (slot.labelJson == null && (typeof label === 'string' || typeof label === 'boolean' || Number.isFinite(label))) {
+          dataSlots.push({ offset: slot.offset, value: label });
+          continue;
+        }
         try {
-          const encoded = JSON.stringify(slot.value ?? '');
+          const encoded = JSON.stringify(label);
           const copy = { offset: slot.offset, value: JSON.parse(encoded) };
           if (slot.labelJson != null) {
             if (!Array.isArray(copy.value) || typeof slot.labelJson !== 'string'
@@ -156,6 +179,12 @@
           dataSlots.push(copy);
         }
         catch (_error) { return null; }
+      }
+      // Paste walks these slots in column order. Accept out-of-order input
+      // from other clients, but never accept two labels for the same column.
+      if (!ordered) {
+        dataSlots.sort((a, b) => a.offset - b.offset);
+        if (dataSlots.some((slot, i) => i && slot.offset === dataSlots[i - 1].offset)) return null;
       }
       rows.push({ text: row.text, dataSlots });
     }
@@ -172,8 +201,15 @@
       try { if (value.connections.length) result.connections = cloneConnections(value.connections); }
       catch (_error) { return null; }
     }
-    try { return JSON.stringify(result).length <= maxSize ? result : null; }
+    try {
+      const text = JSON.stringify(result);
+      return text.length <= maxSize ? { payload: result, text } : null;
+    }
     catch (_error) { return null; }
+  }
+
+  function normalize(value) {
+    return prepare(value)?.payload || null;
   }
 
   function parse(text) {
@@ -182,45 +218,105 @@
   }
 
   function create(onReceive) {
+    const name = 'visualwavedrom-wave-selection-v1';
+    const sender = Math.random().toString(36).slice(2) || '0';
     let latest = null;
     let revision = '';
-    let counter = 0;
     let channel = null;
-    const sender = Math.random().toString(36).slice(2);
-    const post = message => {
-      if (channel) {
-        try { channel.postMessage(message); } catch (_error) { /* System clipboard remains available. */ }
-      }
-    };
-    try {
-      channel = new root.BroadcastChannel('visualwavedrom-wave-selection-v1');
-      channel.addEventListener('message', event => {
-        const message = event.data;
-        if (!message || message.sender === sender) return;
-        if (message.type === 'request') {
-          if (latest) post({ type: 'selection', sender, revision, payload: latest });
-          return;
-        }
-        if (message.type !== 'selection' || typeof message.revision !== 'string' || message.revision <= revision) return;
-        const payload = normalize(message.payload);
-        if (!payload) return;
-        latest = payload;
-        revision = message.revision;
-        if (onReceive) onReceive(normalize(payload));
-      });
-      post({ type: 'request', sender });
-    } catch (_error) { /* Native copy/paste also works between different browser origins. */ }
-    function publish(rows, connections) {
-      const payload = normalize({ format, version: 1, columns: rows[0] && rows[0].text.length, rows, connections });
-      if (!payload) return null;
-      latest = payload;
-      revision = Date.now().toString(36).padStart(10, '0') + '-' + String(++counter).padStart(8, '0') + '-' + sender;
-      post({ type: 'selection', sender, revision, payload });
-      return payload;
+    let inbox = null;
+    let pending = '';
+    let retry = null;
+    const sources = new Set();
+
+    function post(message, target) {
+      if (!channel) return;
+      let direct;
+      try {
+        if (target) direct = new root.BroadcastChannel(name + ':' + target);
+        (direct || channel).postMessage({ ...message, sender });
+      } catch (_error) { /* System clipboard remains available. */ }
+      finally { if (direct) direct.close(); }
     }
-    function close() { if (channel) channel.close(); channel = null; }
-    if (root.addEventListener) root.addEventListener('pagehide', event => { if (!event.persisted) close(); });
+    function cancelFetch() {
+      clearTimeout(retry);
+      retry = null;
+      pending = '';
+      sources.clear();
+    }
+    function fetchNext() {
+      const peer = sources.values().next().value;
+      if (!peer) return cancelFetch();
+      sources.delete(peer);
+      // Another tab can supply the same snapshot if the first one closes.
+      retry = setTimeout(fetchNext, 1000);
+      post({ type: 'fetch', revision: pending }, peer);
+    }
+    function request() {
+      post({ type: 'request', offers: true, revision });
+    }
+    function receive(event) {
+      const message = event.data;
+      if (!channel || !message || !message.sender || message.sender === sender) return;
+      if (message.type === 'request') {
+        if (!latest) return;
+        // Older tabs expect a broadcast. New tabs fetch just one private copy.
+        if (!message.offers) post({ type: 'selection', revision, payload: latest });
+        else if (revision > message.revision) post({ type: 'offer', revision }, message.sender);
+        return;
+      }
+      const next = message.revision;
+      if (typeof next !== 'string' || !/^[0-9a-z]{10}-\d{8}-[0-9a-z]*$/.test(next)) return;
+      if (message.type === 'fetch') {
+        if (latest && revision >= next) post({ type: 'selection', revision, payload: latest }, message.sender);
+        return;
+      }
+      if (next <= revision || next < pending) return;
+      if (message.type === 'offer') {
+        if (next > pending) cancelFetch();
+        pending = next;
+        sources.add(message.sender);
+        if (retry === null) fetchNext();
+        return;
+      }
+      if (message.type !== 'selection') return;
+      const payload = normalize(message.payload);
+      if (!payload) return;
+      cancelFetch();
+      latest = payload;
+      revision = next;
+      if (onReceive) onReceive(payload);
+    }
+    try {
+      channel = new root.BroadcastChannel(name);
+      inbox = new root.BroadcastChannel(name + ':' + sender);
+      channel.addEventListener('message', receive);
+      inbox.addEventListener('message', receive);
+      request();
+    } catch (_error) { close(); }
+    function publish(rows, connections, options) {
+      const prepared = prepare({ format, version: 1, columns: rows[0] && rows[0].text.length, rows, connections });
+      if (!prepared) return null;
+      const { payload } = prepared;
+      // Advance the last observed v1 timestamp even with coarse or resetting clocks.
+      const previous = parseInt((pending || revision).slice(0, 10), 36) || 0;
+      const stamp = Math.max(Date.now(), previous + 1);
+      cancelFetch();
+      latest = payload;
+      revision = stamp.toString(36).padStart(10, '0') + '-00000001-' + sender;
+      post({ type: 'selection', revision, payload });
+      return options?.includeText ? prepared : payload;
+    }
+    function close() {
+      cancelFetch();
+      if (inbox) inbox.close();
+      if (channel) channel.close();
+      inbox = channel = null;
+    }
+    if (root.addEventListener) {
+      root.addEventListener('pagehide', event => { if (!event.persisted) close(); });
+      root.addEventListener('pageshow', event => { if (event.persisted) request(); });
+    }
     return { publish, close };
   }
-  return { create, parse, normalize, mime, maxSize, collectConnections, pasteConnections, cloneConnections, repeatConnections };
+  return { create, parse, normalize, mime, maxSize, nodeExpansionError, collectConnections, pasteConnections, cloneConnections, repeatConnections };
 }));

@@ -1728,21 +1728,34 @@
       }
       drawSoon();
     });
+    function zoomByWheel(event, apply) {
+      event.preventDefault();
+      const mode = event.deltaMode;
+      if (!event.deltaY) return;
+      const steps = mode === 0 ? Math.max(-1, Math.min(1, event.deltaY / 100)) : Math.sign(event.deltaY);
+      apply(Math.pow(1.2, steps), event.clientX);
+    }
+    function panByWheel(event, surface, from, to, apply) {
+      const mode = event.deltaMode;
+      const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+      if (!horizontal && !event.shiftKey) return;
+      event.preventDefault();
+      const width = Math.max(1, surface.clientWidth);
+      const unit = mode === 1 ? 16 : mode === 2 ? width : 1;
+      const delta = (horizontal ? event.deltaX : event.deltaY) * unit / width * (to - from);
+      apply(from + delta, to + delta);
+    }
     canvas.parentElement.addEventListener('wheel', (event) => {
-      if (event.ctrlKey) { event.preventDefault(); zoom(event.deltaY > 0 ? 1.2 : 1 / 1.2); }
-      else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) { event.preventDefault(); const delta = (event.deltaX || event.deltaY) / Math.max(1, scroll.clientWidth) * (end - start); range(start + delta, end + delta); }
+      if (event.ctrlKey) zoomByWheel(event, zoom);
+      else panByWheel(event, scroll, start, end, range);
     }, { passive: false });
     $('original-pane').addEventListener('wheel', event => {
       if (!event.ctrlKey) return;
-      event.preventDefault(); event.stopPropagation();
-      if (event.deltaY) zoomOriginal(event.deltaY > 0 ? 1.2 : 1 / 1.2, event.clientX);
+      event.stopPropagation();
+      zoomByWheel(event, zoomOriginal);
     }, { passive: false, capture: true });
     originalCanvas.parentElement.addEventListener('wheel', event => {
-      if (event.ctrlKey) return;
-      if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-        event.preventDefault(); const delta = (event.deltaX || event.deltaY) / Math.max(1, originalScroll.clientWidth) * (originalEnd - originalStart);
-        originalRange(originalStart + delta, originalEnd + delta);
-      }
+      if (!event.ctrlKey) panByWheel(event, originalScroll, originalStart, originalEnd, originalRange);
     }, { passive: false });
     doc.addEventListener('keydown', (event) => { if (event.key === 'Escape') { highlighted.clear(); highlightedEdges.clear(); drawSoon(); } });
     let resizeFrame = 0;

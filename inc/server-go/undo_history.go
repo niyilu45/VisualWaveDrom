@@ -45,6 +45,10 @@ func (s *service) handleUndoHistory(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "undo record is too large or invalid", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if e := checkCacheSpace(s.config.tempDir, int64(len(body))); e != nil {
+			http.Error(w, e.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		var result sql.Result
 		result, err = db.ExecContext(r.Context(), `INSERT INTO undo_snapshots(session, owner, id, payload)
 SELECT ?, ?, ?, ? WHERE ? + (SELECT COALESCE(SUM(length(payload)), 0)

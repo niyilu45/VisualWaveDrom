@@ -500,6 +500,7 @@ if (!window.VWDCodeEditorPairs) {
       size: 0,
       pendingStart: -1,
       pendingReason: '',
+      wheelStart: null,
       scrollFrame: null,
       navigator: null,
       navigatorCanvas: null,
@@ -2758,13 +2759,21 @@ ${lines.join('\n')}`;
     function findContainerEnd(text, start) {
       const open = text[start];
       const marker = open === '{' ? /[{}"]/g : /[\[\]"]/g;
+      // Skip adjacent labels up to the next opening quote. Bound both the
+      // batch and escape count; more complex strings use findJsonStringEnd.
+      const labels = /(?:[^"\\]*(?:\\.[^"\\]*){0,4}","){1,64}/y;
       marker.lastIndex = start + 1;
       let depth = 1;
       while (marker.test(text)) {
         const at = marker.lastIndex - 1;
         const token = text[at];
-        if (token === '"') marker.lastIndex = findJsonStringEnd(text, at);
-        else if (token === open) depth++;
+        if (token === '"') {
+          if (text[at - 1] === '[' || text[at - 1] === ',') {
+            labels.lastIndex = at + 1;
+            if (labels.test(text)) marker.lastIndex = labels.lastIndex;
+          }
+          marker.lastIndex = findJsonStringEnd(text, marker.lastIndex - 1);
+        } else if (token === open) depth++;
         else if (--depth === 0) return at + 1;
       }
       return text.length;
@@ -4459,6 +4468,13 @@ ${lines.join('\n')}`;
         metrics: opts.metrics
       });
       setEditorHistoryBaseline(newText);
+      // setEditorValue invalidates the previous row map. Locate the selection
+      // afterwards so the next render can use the same map for hit testing.
+      if (Number.isInteger(opts.selectionRow)) {
+        const entry = buildSignalSourceMap(newText, opts.source)[opts.selectionRow];
+        selStart = entry?.start ?? 0;
+        selEnd = entry?.end ?? selStart;
+      }
       setEditorSelection(selStart, selEnd ?? selStart, !opts.skipFocus && keyboardInputScope === 'json');
       updateLineNumbers();
       syncLineNumberScroll();
@@ -4468,6 +4484,7 @@ ${lines.join('\n')}`;
         text: newText,
         ok: true,
         source: opts.source,
+        editOffset: opts.editOffset,
         metrics: opts.metrics || null
       } : null;
       if (opts.skipRender) {
@@ -4692,6 +4709,7 @@ ${lines.join('\n')}`;
       bigWaveViewportState.window = null;
       bigWaveViewportState.start = 0;
       bigWaveViewportState.size = 0;
+      bigWaveViewportState.wheelStart = null;
       bigWaveViewportState.pendingStart = -1;
       bigWaveViewportState.pendingReason = '';
       if (wasEnabled) {
@@ -4733,6 +4751,7 @@ ${lines.join('\n')}`;
       const size = calculateBigWaveWindowSize(fullSource, totalColumns);
       if (documentChanged) {
         bigWaveViewportState.start = 0;
+        bigWaveViewportState.wheelStart = null;
         bigWaveViewportState.pendingStart = -1;
         bigWaveViewportState.pendingReason = '';
       }
@@ -4789,11 +4808,16 @@ ${lines.join('\n')}`;
       if (next) next.disabled = start >= windowMeta.maxStart;
     }
 
+    function bigWaveScrollExtent(scroller) {
+      // Firefox can stop on a fractional pixel. Rounded widths can miss hundreds of columns.
+      return Math.max(0, scroller.scrollLeftMax ?? (scroller.scrollWidth - scroller.clientWidth));
+    }
+
     function syncBigWaveNavigatorScroll(navigatorEl) {
       if (!navigatorEl || bigWaveViewportState.navigator !== navigatorEl || !bigWaveViewportState.window) return;
       const scroller = navigatorEl.querySelector('.vwd-big-wave-scroll');
       if (!scroller || !scroller.isConnected) return;
-      const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      const maxScroll = bigWaveScrollExtent(scroller);
       // A native scroll can move the thumb before its event is dispatched.
       // Don't replace that newer position with the previous render's target.
       if (maxScroll === bigWaveViewportState.navigatorMaxScroll
@@ -4875,6 +4899,7 @@ ${lines.join('\n')}`;
         text,
         ok: true,
         source: jsonDocumentSource,
+        viewportOnly: lastRenderedWaveText === text && !!lastRenderedWaveSource,
         metrics: jsonDocumentMetrics
       } : null;
       lastRenderedWaveText = null;
@@ -4889,6 +4914,7 @@ ${lines.join('\n')}`;
 
     function scheduleBigWaveViewportStart(nextStart, reason, immediate) {
       if (!bigWaveViewportState.enabled || !bigWaveViewportState.window) return false;
+      if (reason !== 'horizontal-wheel') bigWaveViewportState.wheelStart = null;
       if (jsonDocumentViewMode === 'window'
           && jsonWindowViewDirty
           && !commitJsonWindowEdits('big-wave-window-change')) {
@@ -4908,9 +4934,11 @@ ${lines.join('\n')}`;
         const requestedReason = bigWaveViewportState.pendingReason;
         bigWaveViewportState.pendingStart = -1;
         bigWaveViewportState.pendingReason = '';
-        // Typing can start after the wheel event, before this frame runs.
-        // Keep that new draft and its cursor on the original columns.
-        if (jsonWindowViewDirty) {
+        // Native scrollbar drags can retain input focus. Also catch a wheel
+        // queued just before editing began, before it detaches the cell.
+        const scrolling = requestedReason === 'virtual-scroll' || requestedReason === 'horizontal-wheel';
+        if (jsonWindowViewDirty || (scrolling && inlineEditActive)) {
+          bigWaveViewportState.wheelStart = null;
           updateBigWaveNavigatorReadout();
           syncBigWaveNavigatorScroll(bigWaveViewportState.navigator);
           return;
@@ -4993,7 +5021,7 @@ ${lines.join('\n')}`;
       return { pageSize, visibleCount, capacity };
     }
 
-    function renderBigWaveNavigator() {
+    function renderBigWaveNavigator(previousPage) {
       if (!bigWaveViewportState.enabled || !bigWaveViewportState.window) {
         removeBigWaveNavigator();
         return;
@@ -5008,7 +5036,10 @@ ${lines.join('\n')}`;
       }
       waveContainer.classList.add('vwd-big-wave-window');
 
-      const page = measureBigWavePage();
+      // A column-only move keeps the same SVG bounds. Re-measure on resize.
+      const page = previousPage?.pageSize && previousPage.hostWidth === bigWaveViewportState.measuredHostWidth
+        ? previousPage : measureBigWavePage();
+      windowMeta.hostWidth = bigWaveViewportState.measuredHostWidth;
       windowMeta.pageSize = page.pageSize;
       windowMeta.visibleCount = page.visibleCount;
       windowMeta.maxStart = Math.max(windowMeta.start, windowMeta.totalColumns - page.pageSize);
@@ -5124,7 +5155,7 @@ ${lines.join('\n')}`;
         scroller.addEventListener('scroll', function () {
           if (bigWaveViewportState.navigator !== navigatorEl
               || !bigWaveViewportState.window) return;
-          const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+          const maxScroll = bigWaveScrollExtent(scroller);
           // A width change can clamp scrollLeft before the resize observer runs.
           if (maxScroll <= 0 || maxScroll !== bigWaveViewportState.navigatorMaxScroll) return;
           // Ignore only our own position, not a user's next drag in the same frame.
@@ -5151,9 +5182,11 @@ ${lines.join('\n')}`;
           : '';
       }
       const jumpInput = navigatorEl.querySelector('.vwd-big-wave-jump-input');
-      if (jumpInput) {
+      const totalText = String(windowMeta.totalColumns);
+      if (jumpInput && jumpInput.getAttribute('aria-valuemax') !== totalText) {
         jumpInput.setAttribute('aria-valuemin', '1');
-        jumpInput.setAttribute('aria-valuemax', String(windowMeta.totalColumns));
+        jumpInput.setAttribute('aria-valuemax', totalText);
+        jumpInput.style.setProperty('--vwd-column-digits', totalText.length + 'ch');
       }
       const scroller = navigatorEl.querySelector('.vwd-big-wave-scroll');
       const spacer = navigatorEl.querySelector('.vwd-big-wave-scroll-spacer');
@@ -5181,7 +5214,14 @@ ${lines.join('\n')}`;
           const currentWidth = host.clientWidth;
           bigWaveViewportState.measuredHost = host;
           bigWaveViewportState.measuredHostWidth = currentWidth;
-          if (currentWidth <= 0 || currentWidth === previousWidth) return;
+          if (currentWidth <= 0) return;
+          if (currentWidth === previousWidth) {
+            // At fractional zoom the thumb's travel can change without a change in clientWidth.
+            if (bigWaveScrollExtent(scroller) !== bigWaveViewportState.navigatorMaxScroll) {
+              syncBigWaveNavigatorScroll(navigatorEl);
+            }
+            return;
+          }
           previousWidth = currentWidth;
           navigatorEl.classList.toggle('compact-columns', currentWidth < 480);
           // Sidebar changes do not fire window.resize. Anchor the old SVG
@@ -5212,9 +5252,11 @@ ${lines.join('\n')}`;
             return;
           }
           bigWaveViewportState.start = nextStart;
+          bigWaveViewportState.wheelStart = null;
           redrawBigWaveViewport();
         });
         bigWaveViewportState.resizeObserver.observe(host);
+        bigWaveViewportState.resizeObserver.observe(scroller);
       }
     }
 
@@ -5556,7 +5598,7 @@ ${lines.join('\n')}`;
           }
           if (dialog.open) updateEditorHistoryUsage(dialog, editorHistoryUsage());
         } catch (error) {
-          setStatus(false, '撤销记录暂留内存：无法写入本地缓存');
+          setStatus(false, '撤销记录暂留内存：无法写入缓存，请检查“设置 → 缓存管理”中的磁盘空间');
           vwdDebugLog('history', { phase: 'archive-write-error', message: error.message });
         } finally {
           editorHistorySync = false;
@@ -6166,9 +6208,8 @@ ${lines.join('\n')}`;
 
       const safeStart = Math.max(0, Math.floor(startCol));
       const endCol = safeStart + chars.length;
-      let paddedWave = originalWave.padEnd(safeStart, EMPTY_WAVE_FILL_CHAR);
-      paddedWave = paddedWave.padEnd(endCol, EMPTY_WAVE_FILL_CHAR);
-      let updated = paddedWave.slice(0, safeStart) + chars + paddedWave.slice(endCol);
+      const prefix = originalWave.slice(0, safeStart).padEnd(safeStart, EMPTY_WAVE_FILL_CHAR);
+      let updated = prefix + chars + originalWave.slice(endCol);
 
       let resume = endCol;
       while (originalWave[resume] === '|') resume++;
@@ -6206,12 +6247,26 @@ ${lines.join('\n')}`;
       const start = Math.max(0, Math.floor(startCol));
       const end = Math.min(wave.length, start + Math.max(0, Math.floor(length)));
       if (end <= start) return wave;
-      const segment = wave.slice(start, end).split('');
       let previous = getWaveContinuationSourceChar(wave, start - 1);
-      segment.forEach((char, index) => {
-        if ((char === '0' || char === '1') && char === previous) segment[index] = '.';
-        if (char !== '.' && char !== '|') previous = char;
-      });
+      // Keep one bounded buffer, carrying the last level across chunk boundaries.
+      const chunkSize = 8192;
+      const codes = new Array(Math.min(chunkSize, end - start));
+      let segment = '';
+      for (let offset = start; offset < end; offset += chunkSize) {
+        codes.length = Math.min(chunkSize, end - offset);
+        let changed = false;
+        for (let i = 0; i < codes.length; i++) {
+          const char = wave[offset + i];
+          if ((char === '0' || char === '1') && char === previous) {
+            codes[i] = '.'.charCodeAt(0);
+            changed = true;
+          } else {
+            codes[i] = wave.charCodeAt(offset + i);
+            if (char !== '.' && char !== '|') previous = char;
+          }
+        }
+        segment += changed ? String.fromCharCode(...codes) : wave.slice(offset, offset + codes.length);
+      }
 
       // Compare logical levels across continuations, including the right-hand boundary.
       let next = end;
@@ -6220,23 +6275,15 @@ ${lines.join('\n')}`;
       const suffix = (nextChar === '0' || nextChar === '1') && nextChar === previous
         ? wave.slice(end, next) + '.' + wave.slice(next + 1)
         : wave.slice(end);
-      return wave.slice(0, start) + segment.join('') + suffix;
+      return wave.slice(0, start) + segment + suffix;
     }
 
     function preserveWaveDataLabelsAfterInsert(signal, originalWave, insertCol, insertion) {
       const insertionText = String(insertion || '');
       if (!signal || !insertionText) return signal;
       const safeCol = Math.max(0, Math.floor(insertCol));
-      const insertionEnd = safeCol + insertionText.length;
       const updated = applyMappedWaveDataLabels(
-        signal,
-        originalWave,
-        signal.wave || '',
-        (slot) => {
-          if (slot.col < safeCol) return { originalCol: slot.col };
-          if (slot.col >= insertionEnd) return { originalCol: slot.col - insertionText.length };
-          return null;
-        }
+        signal, originalWave, signal.wave || '', safeCol, 0, insertionText.length
       );
       vwdDebugLog('wave-edit', {
         phase: 'insert-data-remap',
@@ -6284,10 +6331,26 @@ ${lines.join('\n')}`;
       return forInsert ? wave.length : 0;
     }
 
-    function canEditWaveCells(signal) {
-      if (!getBigWaveApi()?.sparsePointData(signal)) return true;
-      setStatus(false, '压缩导入行不能直接逐格修改；可在示波器中提取展示实例后编辑');
+    // Sparse imports can expose billions of empty columns on adjacent short rows.
+    // Bound generated text, not the absolute cycle or the existing signal length.
+    function canGenerateWaveCells(count) {
+      if (Number.isSafeInteger(count) && count <= window.VisualWaveDromWaveClipboard.maxSize) return true;
+      setStatus(false, '单次编辑需生成的波形或占位符过多，请缩小选区或将片段复制到新图开头再编辑');
       return false;
+    }
+
+    function waveEditSize(signal, start, length) {
+      return length + Math.max(0, start - (signal.wave?.length || 0));
+    }
+
+    const sparseWaveEditHint = '选区包含压缩导入行，不能直接逐格修改；可将片段复制到普通行后编辑';
+
+    function canEditWaveCells(signal, start = 0, length = 1) {
+      if (getBigWaveApi()?.sparsePointData(signal)) {
+        setStatus(false, sparseWaveEditHint);
+        return false;
+      }
+      return canGenerateWaveCells(waveEditSize(signal, start, length));
     }
 
     function applyWaveCharAtColumn(rowIndex, colIndex, char) {
@@ -6313,8 +6376,8 @@ ${lines.join('\n')}`;
       }
 
       const wave = entry.signal.wave || '';
-      if (!canEditWaveCells(entry.signal)) return false;
       const safeCol = colIndex < 0 ? 0 : Math.floor(colIndex);
+      if (!canEditWaveCells(entry.signal, safeCol)) return false;
       const wasEmpty = wave.length === 0;
       const targetsEmptyPosition = safeCol >= wave.length;
       const paddedWave = targetsEmptyPosition
@@ -6376,8 +6439,8 @@ ${lines.join('\n')}`;
       }
 
       const wave = entry.signal.wave || '';
-      if (!canEditWaveCells(entry.signal)) return false;
       const paintCol = Math.max(0, Math.floor(colIndex));
+      if (!canEditWaveCells(entry.signal, paintCol)) return false;
       const paddedWave = paintCol >= wave.length ? wave.padEnd(paintCol, EMPTY_WAVE_FILL_CHAR) : wave;
       const newWave = paintCol >= paddedWave.length
         ? paddedWave + char
@@ -6438,8 +6501,8 @@ ${lines.join('\n')}`;
       }
 
       const wave = entry.signal.wave || '';
-      if (!canEditWaveCells(entry.signal)) return false;
       const insertCol = colIndex < 0 ? wave.length : Math.max(0, Math.floor(colIndex));
+      if (!canEditWaveCells(entry.signal, insertCol)) return false;
       const paddedWave = insertCol > wave.length
         ? wave.padEnd(insertCol, EMPTY_WAVE_FILL_CHAR)
         : wave;
@@ -6482,14 +6545,14 @@ ${lines.join('\n')}`;
         return false;
       }
 
+      if (!canEditWaveCells(entry.signal)) return false;
       const wave = entry.signal.wave || '';
       if (wave.length === 0) {
-        setStatus(false, '请先在波形区点击选中一行');
+        setStatus(false, '选中的空位置没有可删除波形');
         return false;
       }
 
       const safeStart = Math.max(0, Math.floor(Math.min(startCol, endCol)));
-      if (!canEditWaveCells(entry.signal)) return false;
       const safeEnd = Math.min(wave.length - 1, Math.floor(Math.max(startCol, endCol)));
       if (safeStart >= wave.length || safeEnd < safeStart) {
         setStatus(false, '选中的空位置没有可删除波形');
@@ -6538,25 +6601,21 @@ ${lines.join('\n')}`;
         return deleteWaveRangeAtColumns(block.startRow, block.start, end);
       }
 
-      const editJson = waveEditJson(editor.value);
-      let parsed;
+      const rowCount = block.endRow - block.startRow + 1;
+      let edit;
       try {
-        parsed = editJson.parse(editor.value);
+        edit = beginWaveRowsEdit(block.startRow, rowCount, { removedColumns: block.end - block.start + 1 });
       } catch (e) {
         setStatus(false, 'JSON 错误，无法删除多行波形');
         return false;
       }
-      if (!Array.isArray(parsed.signal)) return false;
-
-      const locations = collectSignalLocations(parsed.signal);
-      if (locations.slice(block.startRow, block.endRow + 1).some(item => !canEditWaveCells(item.signal))) return false;
+      if (edit.rows.some(item => !canEditWaveCells(item.signal))) return false;
       let changedRows = 0;
       let deletedCells = 0;
+      let nextRow = -1;
       let nextColumn = -1;
-      for (let rowIndex = block.startRow; rowIndex <= block.endRow; rowIndex++) {
-        const location = locations[rowIndex];
-        if (!location) continue;
-        const signal = location.signal || {};
+      for (const [index, location] of edit.rows.entries()) {
+        const signal = location.signal;
         const wave = signal.wave || '';
         const safeStart = Math.max(0, block.start);
         const safeEnd = Math.min(wave.length - 1, block.end);
@@ -6565,7 +6624,8 @@ ${lines.join('\n')}`;
         const newWave = deleteWaveRangePreservingContinuation(wave, safeStart, safeEnd);
         if (newWave === wave) continue;
         const rowDeletedCount = safeEnd - safeStart + 1;
-        let updatedSignal = Object.assign({}, bindSampleLabelsForEdit(signal, editJson), { wave: newWave });
+        const original = edit.read(index);
+        let updatedSignal = Object.assign({}, original.signal, { wave: newWave });
         updatedSignal = applyWaveDataLabelsAfterDelete(
           updatedSignal,
           wave,
@@ -6573,10 +6633,13 @@ ${lines.join('\n')}`;
           safeStart,
           rowDeletedCount
         );
-        location.parent[location.index] = updatedSignal;
+        edit.replace(index, updatedSignal, original.codec);
         changedRows++;
         deletedCells += rowDeletedCount;
-        if (nextColumn < 0) {
+        // A short or empty row at the top of a rectangle was not edited.
+        // Keep the row and column together so the next keystroke cannot pad it.
+        if (nextRow < 0 || (nextColumn < 0 && newWave.length > 0)) {
+          nextRow = block.startRow + index;
           nextColumn = newWave.length > 0 ? Math.min(safeStart, newWave.length - 1) : -1;
         }
       }
@@ -6585,16 +6648,8 @@ ${lines.join('\n')}`;
         setStatus(false, '选中的多行空位置没有可删除波形');
         return false;
       }
-      pushUndoBeforeChange();
-      const newText = editJson.stringify(parsed, null, 2);
-      const firstEntry = buildSignalSourceMap(newText)[block.startRow];
-      setSelectedSignal(block.startRow, nextColumn);
-      applyEditorChange(
-        newText,
-        firstEntry ? firstEntry.start : 0,
-        firstEntry ? firstEntry.end : undefined
-      );
-      scheduleFormatAfterWaveChange();
+      setSelectedSignal(nextRow, nextColumn);
+      edit.commit({ focusRow: nextRow });
       setStatus(true, '已从 ' + changedRows + ' 行删除 ' + deletedCells + ' 个波形格');
       vwdDebugLog('wave-selection', {
         phase: 'delete-rows',
@@ -6739,55 +6794,75 @@ ${lines.join('\n')}`;
       return data ? { ...signal, data } : signal;
     }
 
-    function applyMappedWaveDataLabels(signal, originalWave, newWave, resolveBinding) {
-      const updated = Object.assign({}, signal);
-      const originalData = waveDataForEdit(signal, originalWave);
-      const hadData = Object.prototype.hasOwnProperty.call(signal || {}, 'data');
-      const consumedOriginalSlots = new Set();
+    function applyMappedWaveDataLabels(signal, originalWave, newWave, start, removed, inserted, pastedSlots) {
+      const hadData = Object.prototype.hasOwnProperty.call(signal, 'data');
+      const hasPastedText = pastedSlots?.some(slot => slot.value != null && slot.value !== '');
+      if (!hadData && !signal.scope && !hasPastedText) return signal;
+      // Clipboard normalization orders slots by column, so no second index is needed.
+      const pasted = Array.isArray(pastedSlots) ? pastedSlots : null;
+      let pastedIndex = 0;
+
+      const originalData = Array.isArray(signal.data) ? signal.data : waveDataForEdit(signal, originalWave);
       const readOriginalSlot = createWaveDataSlotReader(originalWave);
-      const slots = getWaveDataSlots(newWave);
-      const nextData = slots.map((slot) => {
-        const binding = typeof resolveBinding === 'function' ? resolveBinding(slot) : null;
-        if (!binding) return '';
-        if (Object.prototype.hasOwnProperty.call(binding, 'value')) {
-          return binding.value === undefined || binding.value === null ? '' : binding.value;
+      const end = start + inserted;
+      const nextData = [];
+      let count = 0;
+      let lastBound = -1;
+      for (let col = 0; col < newWave.length; col++) {
+        if (!isWaveDataColumn(newWave, col)) continue;
+        const index = count++;
+        const inEdit = col >= start && col < end;
+        let value = '';
+        if (inEdit && pasted) {
+          // An omitted clipboard slot clears the old label. Pad only when a
+          // later label needs the index, not for a whole blank bus tail.
+          const slot = pasted[pastedIndex];
+          if (!slot && end >= newWave.length) break;
+          if (!slot || slot.offset !== col - start) continue;
+          value = slot.value ?? '';
+          pastedIndex++;
+        } else if (!inEdit || (col < start + removed && isWaveDataColumn(originalWave, col))) {
+          const sourceCol = col < end ? col : col + removed - inserted;
+          const slot = readOriginalSlot(sourceCol);
+          // Source columns never go backwards. A split continuation can reuse
+          // the same slot, but its label belongs only to the first fragment.
+          if (slot && slot.dataIdx > lastBound) {
+            lastBound = slot.dataIdx;
+            if (lastBound >= originalData.length && !signal.scope) {
+              // A short data array leaves the rest of the bus implicitly blank.
+              // Only pad these holes if a later paste supplies another label.
+              if (col >= end || !hasPastedText) break;
+              continue;
+            }
+            value = originalData[lastBound] ?? '';
+          }
         }
-        if (!Number.isFinite(binding.originalCol)) return '';
-        const originalSlot = readOriginalSlot(binding.originalCol);
-        if (!originalSlot || originalSlot.dataIdx >= originalData.length) return '';
-        if (consumedOriginalSlots.has(originalSlot.dataIdx)) return '';
-        consumedOriginalSlots.add(originalSlot.dataIdx);
-        const originalValue = originalData[originalSlot.dataIdx];
-        return originalValue === undefined || originalValue === null ? '' : originalValue;
-      });
-      const hasBoundText = nextData
-        .some((value) => value !== undefined && value !== null && String(value) !== '');
+        while (nextData.length < index) nextData.push('');
+        nextData.push(value);
+      }
+      const updated = { ...signal };
+      const hasBoundText = !hadData && nextData.some(value => String(value) !== '');
       // An explicitly blank label must not fall back to the destination's sampled value.
-      const masksSamples = signal.scope && !hadData && !hasBoundText
-        && (originalWave === newWave ? originalData.length > 0
-          : slots.some((slot) => getBigWaveApi()?.scopeDataLabel(signal, slot.col) != null));
-      if (nextData.length && (hadData || hasBoundText || masksSamples)) updated.data = nextData;
+      let masksSamples = false;
+      if (count && signal.scope && !hadData && !hasBoundText) {
+        if (originalWave === newWave) masksSamples = originalData.length > 0;
+        else {
+          const api = getBigWaveApi();
+          for (let col = 0; col < newWave.length; col++) {
+            if (isWaveDataColumn(newWave, col) && api?.scopeDataLabel(signal, col) != null) {
+              masksSamples = true;
+              break;
+            }
+          }
+        }
+      }
+      if (count && (hadData || hasBoundText || masksSamples)) updated.data = nextData;
       else delete updated.data;
       return updated;
     }
 
-    function applyWaveDataLabelsAfterDelete(
-      signal,
-      originalWave,
-      newWave,
-      startCol,
-      deletedCount
-    ) {
-      const safeStart = Math.max(0, Math.floor(startCol));
-      const safeCount = Math.max(0, Math.floor(deletedCount));
-      return applyMappedWaveDataLabels(
-        signal,
-        originalWave,
-        newWave,
-        (slot) => ({
-          originalCol: slot.col < safeStart ? slot.col : slot.col + safeCount
-        })
-      );
+    function applyWaveDataLabelsAfterDelete(signal, originalWave, newWave, startCol, deletedCount) {
+      return applyMappedWaveDataLabels(signal, originalWave, newWave, startCol, deletedCount, 0);
     }
 
     function cloneWaveClipboardDataSlots(slots) {
@@ -6832,16 +6907,17 @@ ${lines.join('\n')}`;
 
     function receiveWaveClipboardSelection(payload) {
       waveClipboardReadRequest++;
-      copiedWaveRows = cloneWaveClipboardRows(payload.rows);
+      // Normalization owns this snapshot. Paste takes a private copy before
+      // decoding number markers, so selection and first-row views can share it.
+      copiedWaveRows = payload.rows;
       copiedWaveSelection = copiedWaveRows[0].text;
-      copiedWaveDataSlots = cloneWaveClipboardDataSlots(copiedWaveRows[0].dataSlots);
-      copiedWaveConnections = window.VisualWaveDromWaveClipboard.cloneConnections(payload.connections);
+      copiedWaveDataSlots = copiedWaveRows[0].dataSlots;
+      copiedWaveConnections = payload.connections || [];
       updateLegendAvailability();
       vwdDebugLog('wave-selection', { phase: 'clipboard-received', rows: copiedWaveRows.length, columns: payload.columns, connections: copiedWaveConnections.length });
     }
 
-    function writeWaveSelectionClipboard(payload, event) {
-      const text = JSON.stringify(payload);
+    function writeWaveSelectionClipboard(text, event) {
       if (event && event.clipboardData) {
         event.clipboardData.setData('text/plain', text);
         try { event.clipboardData.setData(window.VisualWaveDromWaveClipboard.mime, text); } catch (_error) { /* Plain JSON is portable. */ }
@@ -6944,17 +7020,24 @@ ${lines.join('\n')}`;
     function collectWaveClipboardDataSlots(signal, wave, copiedWave, startCol, numbers) {
       const data = Array.isArray(signal.data) ? signal.data : normalizeWaveDataValues(signal.data);
       const sampleLabel = signal.scope && signal.data == null && getBigWaveApi()?.scopeDataLabel;
+      if (!data.length && !sampleLabel) return [];
       const cursor = {};
       const readSlot = createWaveDataSlotReader(wave);
-      return getWaveDataSlots(copiedWave).map((slot) => {
-        const sourceSlot = readSlot(startCol + slot.col);
-        let value = '';
-        if (sourceSlot && sourceSlot.dataIdx < data.length) value = data[sourceSlot.dataIdx];
-        else if (sourceSlot && sampleLabel) value = sampleLabel(signal, sourceSlot.col, cursor) ?? '';
-        const number = sourceSlot && numbers?.[sourceSlot.dataIdx];
-        if (number?.json) return { offset: slot.col, value, labelJson: number.json };
-        return number == null ? { offset: slot.col, value } : { offset: slot.col, value: number, numeric: true };
-      });
+      const slots = [];
+      for (let offset = 0; offset < copiedWave.length; offset++) {
+        if (!isWaveDataColumn(copiedWave, offset)) continue;
+        const sourceSlot = readSlot(startCol + offset);
+        if (!sourceSlot) continue;
+        const index = sourceSlot.dataIdx;
+        if (!sampleLabel && index >= data.length) break;
+        const value = sampleLabel ? sampleLabel(signal, sourceSlot.col, cursor) : data[index];
+        if (sampleLabel && value == null) continue;
+        const number = numbers?.[index];
+        if (number?.json) slots.push({ offset, value, labelJson: number.json });
+        else if (number != null) slots.push({ offset, value: number, numeric: true });
+        else slots.push({ offset, value });
+      }
+      return slots;
     }
 
     function repeatWaveClipboardDataSlots(slots, segmentLength, count) {
@@ -6976,26 +7059,8 @@ ${lines.join('\n')}`;
       replacementLength,
       replacementSlots
     ) {
-      const usesReplacementLabels = Array.isArray(replacementSlots);
-      const copiedByOffset = new Map();
-      cloneWaveClipboardDataSlots(replacementSlots)
-        .forEach((slot) => copiedByOffset.set(slot.offset, slot.value));
-      const endCol = startCol + replacementLength - 1;
       return applyMappedWaveDataLabels(
-        signal,
-        originalWave,
-        newWave,
-        (slot) => {
-          if (slot.col >= startCol && slot.col <= endCol) {
-            const offset = slot.col - startCol;
-            if (usesReplacementLabels) {
-              return { value: copiedByOffset.has(offset) ? copiedByOffset.get(offset) : '' };
-            }
-            const originalChar = String(originalWave || '')[slot.col] || '';
-            if (!/[2-9=]/.test(originalChar)) return null;
-          }
-          return { originalCol: slot.col };
-        }
+        signal, originalWave, newWave, startCol, replacementLength, replacementLength, replacementSlots
       );
     }
 
@@ -7066,26 +7131,32 @@ ${lines.join('\n')}`;
       const targetEnd = side === 'left' ? block.start - 1 : targetColumn;
       if (targetStart < 0 || targetEnd < targetStart) return false;
       try {
-        const codec = waveEditJson(editor.value);
-        const parsed = codec.parse(editor.value);
-        const locations = collectSignalLocations(parsed.signal || []);
-        const updates = [];
+        const count = block.endRow - block.startRow + 1;
+        const edit = beginWaveRowsEdit(block.startRow, count);
+        if (edit.rows.length !== count) throw new Error('未找到选中的信号行');
         let filled = 0;
-        for (let row = block.startRow; row <= block.endRow; row++) {
-          const location = locations[row];
-          const signal = location && location.signal;
+        let changedRows = 0;
+        for (const [row, location] of edit.rows.entries()) {
+          const signal = location.signal;
           if (!canEditWaveCells(signal)) return false;
-          const wave = String(signal && signal.wave || '');
+          const wave = String(signal.wave || '');
           if (block.end >= wave.length) throw new Error('选择的区域必须全都是数据波形（=23456789）');
           const sources = new Set();
           const targets = new Set();
+          const first = Math.min(block.start, targetStart);
+          const last = Math.min(wave.length - 1, Math.max(block.end, targetEnd));
+          // Locate the first label once via the same column index used for
+          // window rendering, even when the selection starts on a continuation.
+          let currentType = getWaveContinuationSourceChar(wave, first);
           let dataIndex = -1;
-          let currentType = '';
-          for (let col = 0; col <= Math.min(wave.length - 1, Math.max(block.end, targetEnd)); col++) {
+          for (let col = first; col <= last; col++) {
             const char = wave[col];
-            if (/[2-9=]/.test(char)) dataIndex++;
             if (char !== '.' && char !== '|') currentType = char;
-            const isData = /[2-9=]/.test(currentType) && (char === '.' || /[2-9=]/.test(char));
+            const isData = char !== '|' && /[2-9=]/.test(currentType);
+            if (isData && dataIndex < 0) {
+              const slot = getBigWaveApi()?.dataSlotAtColumn(signal, col) || getWaveDataSlotAtColumn(wave, col);
+              dataIndex = slot.dataIdx;
+            } else if (isData && char !== '.') dataIndex++;
             if (col >= block.start && col <= block.end) {
               if (!isData) throw new Error('选择的区域必须全都是数据波形（=23456789）');
               sources.add(dataIndex);
@@ -7094,31 +7165,30 @@ ${lines.join('\n')}`;
           }
           const indices = Array.from(targets).filter(index => !sources.has(index));
           if (!indices.length) continue;
-          const data = waveDataForEdit(bindSampleLabelsForEdit(signal, codec));
+          const original = edit.read(row);
+          const data = waveDataForEdit(original.signal);
           const seed = Array.from(sources, index => data[index] == null ? '' : data[index]);
-          const series = createWaveDataFillSeries(seed, codec);
+          const series = createWaveDataFillSeries(seed, original.codec);
           if (side === 'left') indices.reverse();
           let changed = false;
           indices.forEach((index, offset) => {
             const value = series(side === 'left' ? -1 - offset : seed.length + offset);
-            if (data[index] === value) return;
+            if ((data[index] ?? '') === value) return;
             while (data.length <= index) data.push('');
             data[index] = value;
             changed = true;
           });
           filled += indices.length;
           if (changed) {
-            updates.push({ location, signal: Object.assign({}, signal, { data }) });
+            edit.replace(row, { ...original.signal, data }, original.codec);
+            changedRows++;
           }
         }
-        if (!updates.length) {
+        if (!changedRows) {
           setStatus(true, filled ? '推理填充完成，文本内容未变化' : '虚线选区内没有可填充的数据波形');
           return false;
         }
-        updates.forEach(update => { update.location.parent[update.location.index] = update.signal; });
-        pushUndoBeforeChange();
-        applyEditorChange(codec.stringify(parsed, null, 2), editor.selectionStart, editor.selectionEnd, { skipFocus: true });
-        scheduleFormatAfterWaveChange();
+        edit.commit({ preserveSelection: true });
         setStatus(true, '已推理填充 ' + filled + ' 个数据波形');
         vwdDebugLog('wave-data-fill', { phase: 'commit', block, targetStart, targetEnd, side, filled });
         return true;
@@ -7130,8 +7200,7 @@ ${lines.join('\n')}`;
     }
 
     function sourceForWaveStringEdit(text, entry, rowText, nextText) {
-      const source = jsonDocumentSource;
-      if (!entry.path || !source || jsonDocumentSourceText !== text || editor.value !== text) return null;
+      if (!entry.path) return null;
       const original = text.slice(entry.start, entry.end);
       const field = findTopLevelPropertyValueRange(original, 'wave');
       if (!field || original[field.valueStart] !== '"') return null;
@@ -7146,9 +7215,25 @@ ${lines.join('\n')}`;
       // when the entire input is already compact and the replacement stays so.
       if (reindentWaveJson(text, true) !== text) return null;
 
+      const wave = rowText.slice(start, waveEnd);
+      const updated = sourceWithEditedRow(text, entry, row =>
+        row.wave === original.slice(start, end) && row.wave !== wave ? { ...row, wave } : null);
+      if (!updated) return null;
+      const cached = waveRenderLabelIndexes.get(jsonDocumentSource);
+      if (cached?.text === text && !cached.index.numbers) {
+        // No label or control character changed. Exact-number maps, however,
+        // are keyed by row identity and must be rebuilt for the replacement.
+        waveRenderLabelIndexes.set(updated, { text: nextText, index: cached.index });
+      }
+      return updated;
+    }
+
+    function sourceWithEditedRow(text, entry, replace) {
       // Copy just the arrays on this row's path. Never mutate a cached source
       // shared with the preview, a previous render or another view of the chart.
-      if (!Array.isArray(source.signal)) return null;
+      const source = jsonDocumentSource;
+      if (!entry.path?.length || !Array.isArray(source?.signal)
+          || jsonDocumentSourceText !== text || editor.value !== text) return null;
       const updated = { ...source, signal: source.signal.slice() };
       let rows = updated.signal;
       const path = entry.path;
@@ -7158,16 +7243,18 @@ ${lines.join('\n')}`;
         rows = rows[path[i]] = group.slice();
       }
       const index = path[path.length - 1];
-      const wave = rowText.slice(start, waveEnd);
-      if (rows[index]?.wave !== original.slice(start, end) || rows[index].wave === wave) return null;
-      rows[index] = { ...rows[index], wave };
-      const cached = waveRenderLabelIndexes.get(source);
-      if (cached?.text === text && !cached.index.numbers) {
-        // No label or control character changed. Exact-number maps, however,
-        // are keyed by row identity and must be rebuilt for the replacement.
-        waveRenderLabelIndexes.set(updated, { text: nextText, index: cached.index });
-      }
-      return updated;
+      if (!rows[index] || Array.isArray(rows[index])) return null;
+      rows[index] = replace(rows[index]);
+      return rows[index] ? updated : null;
+    }
+
+    function sourceForLabelEdit(text, nextText, entry) {
+      if (!entry?.path) return null;
+      return sourceWithEditedRow(text, entry, row => {
+        if (row.wave !== entry.signal.wave || row.name !== entry.signal.name) return null;
+        const next = editedWaveRow(text, nextText, entry);
+        return next?.wave === row.wave ? next : null;
+      });
     }
 
     function applySignalRowEdit(text, entry, signal, codec) {
@@ -7204,10 +7291,9 @@ ${lines.join('\n')}`;
         setStatus(false, '未找到要修改的信号行');
         return false;
       }
-      if (!canEditWaveCells(entry.signal)) return false;
-
       const wave = entry.signal.wave || '';
       const safeStart = Math.max(0, Math.floor(startCol));
+      if (!canEditWaveCells(entry.signal, safeStart, replacement.length)) return false;
       // Classifier changes at a data-segment head keep its literal continuation dots.
       const keepDataContinuations = options && options.keepDataContinuations
         && replacement.length === 1 && /[2-9=]/.test(wave[safeStart] || '') && wave[safeStart + 1] === '.';
@@ -7236,7 +7322,7 @@ ${lines.join('\n')}`;
         || JSON.stringify(editRow.signal.data) !== JSON.stringify(updatedSignal.data);
       if (newWave === wave && !dataChanged) {
         setStatus(true, (actionLabel || '批量修改') + '完成，波形内容未变化');
-        return false;
+        return !!options?.acceptUnchanged;
       }
 
       pushUndoBeforeChange();
@@ -7261,6 +7347,88 @@ ${lines.join('\n')}`;
       return true;
     }
 
+    function localWaveRowTargets(text, start, count, options) {
+      // Adding rows or endpoints can change the enclosing groups and edge list.
+      if (text.length < JSON_LARGE_TEXT_THRESHOLD || options?.connections?.length) return null;
+      const entries = getValidatedSignalSourceMap(text);
+      if (start + count > entries.length) return null;
+      // Deleting columns can bring the last wide row below the compact threshold.
+      if (!entries.some((entry, index) => {
+        const removed = index >= start && index < start + count ? options.removedColumns || 0 : 0;
+        return typeof entry.signal.wave === 'string'
+          && entry.signal.wave.length - removed > JSON_WRAP_DISABLE_COLUMN_THRESHOLD;
+      })) return null;
+      const targets = entries.slice(start, start + count);
+      return targets.every(entry => entry.path) ? targets : null;
+    }
+
+    // Stage all rows before changing the editor. Nothing touches the cached row
+    // map or undo history if a later row or a new connection is rejected.
+    function beginWaveRowsEdit(start, count, options = {}) {
+      const text = editor.value;
+      const targets = localWaveRowTargets(text, start, count, options);
+      const { pasteRows, connections } = options;
+      const changes = new Map();
+      let source, codec, addedRows = 0;
+      let rows = targets;
+      if (!targets) {
+        codec = pasteRows ? wavePasteCodec(text, pasteRows, connections) : waveEditJson(text);
+        source = codec.parse(text);
+        if (!Array.isArray(source?.signal)) throw new Error('当前 JSON 中没有可修改的信号行');
+        rows = collectSignalLocations(source.signal).slice(start, start + count);
+        if (rows.length && options.appendMissingRows) {
+          const parent = rows[rows.length - 1].parent;
+          while (rows.length < count) {
+            const signal = {};
+            parent.push(signal);
+            rows.push({ signal, parent, index: parent.length - 1 });
+            addedRows++;
+          }
+        }
+      }
+
+      function read(index) {
+        const row = rows[index];
+        return targets ? signalForWaveEdit(text, row, pasteRows?.[index].dataSlots)
+          : { signal: bindSampleLabelsForEdit(row.signal, codec), codec };
+      }
+
+      function replace(index, signal, rowCodec) {
+        const row = rows[index];
+        if (targets) changes.set(row, rowCodec.stringify(signal));
+        else row.parent[row.index] = signal;
+      }
+
+      function commit({ preserveSelection = false, focusRow = start } = {}) {
+        // Record the final format once, without an intermediate whole-document undo patch.
+        let result;
+        if (targets) {
+          const parts = [];
+          let end = 0;
+          for (const row of targets) {
+            if (!changes.has(row)) continue;
+            // Each replacement is already compact JSON. Only the untouched
+            // fragments between complete objects may contain extra whitespace.
+            parts.push(reindentWaveJson(text.slice(end, row.start), true), changes.get(row));
+            end = row.end;
+          }
+          parts.push(reindentWaveJson(text.slice(end), true));
+          const nextText = parts.join('');
+          result = { text: nextText, source: JSON.parse(nextText) };
+        } else {
+          result = serializeWaveDocumentSource(source, null, codec);
+        }
+        pushUndoBeforeChange(result.text);
+        applyEditorChange(result.text, editor.selectionStart, editor.selectionEnd, {
+          selectionRow: preserveSelection ? null : focusRow,
+          skipFocus: preserveSelection, signalOnly: !!targets, source: result.source, metrics: result.metrics
+        });
+        if (formatAfterWaveChangeRaf !== null) scheduleFormatAfterWaveChange();
+      }
+
+      return { rows, addedRows, source, read, replace, commit };
+    }
+
     function applyWaveRowsReplacement(startRow, startCol, rows, actionLabel, options) {
       const replacements = cloneWaveClipboardRows(rows);
       if (startRow < 0 || startCol < 0 || !replacements.length) {
@@ -7268,54 +7436,41 @@ ${lines.join('\n')}`;
         return false;
       }
 
-      const editJson = options?.includeDataLabels
-        ? wavePasteCodec(editor.value, replacements, options.connections)
-        : waveEditJson(editor.value);
-      let parsed;
+      const safeStartRow = Math.max(0, Math.floor(startRow));
+      const safeStartCol = Math.max(0, Math.floor(startCol));
+      let edit;
       try {
-        parsed = editJson.parse(editor.value);
+        edit = beginWaveRowsEdit(safeStartRow, replacements.length, {
+          pasteRows: options?.includeDataLabels ? replacements : null,
+          connections: options?.connections, appendMissingRows: options?.appendMissingRows
+        });
       } catch (e) {
         setStatus(false, 'JSON 错误，无法修改多行波形');
         return false;
       }
-      if (!Array.isArray(parsed.signal)) {
-        setStatus(false, '当前 JSON 中没有可修改的信号行');
-        return false;
-      }
 
-      const locations = collectSignalLocations(parsed.signal);
-      const safeStartRow = Math.max(0, Math.floor(startRow));
-      const safeStartCol = Math.max(0, Math.floor(startCol));
-      if (safeStartRow >= locations.length) {
+      const { addedRows } = edit;
+      if (!edit.rows.length) {
         setStatus(false, '未找到粘贴起点的信号行');
         return false;
       }
-      let addedRows = 0;
-      if (options && options.appendMissingRows) {
-        const parent = locations[locations.length - 1].parent;
-        while (locations.length < safeStartRow + replacements.length) {
-          const signal = {};
-          parent.push(signal);
-          locations.push({ signal, parent, index: parent.length - 1 });
-          addedRows++;
-        }
+      const targetRows = replacements.slice(0, edit.rows.length);
+      let generated = 0;
+      for (const [index, row] of targetRows.entries()) {
+        if (!row.text) continue;
+        const signal = edit.rows[index].signal;
+        if (!canEditWaveCells(signal)) return false;
+        generated += waveEditSize(signal, safeStartCol, row.text.length);
       }
-      const availableCount = Math.max(0, locations.length - safeStartRow);
-      const targetRows = replacements.slice(0, availableCount);
-      if (!targetRows.length) {
-        setStatus(false, '粘贴起点下方没有足够的信号行');
-        return false;
-      }
-      if (targetRows.some((row, index) => row.text && !canEditWaveCells(locations[safeStartRow + index].signal))) return false;
+      if (!canGenerateWaveCells(generated)) return false;
 
       let changedCount = 0;
       targetRows.forEach((replacement, offset) => {
         if (!replacement.text) return;
-        const location = locations[safeStartRow + offset];
-        if (!location) return;
-        const originalSignal = bindSampleLabelsForEdit(location.signal || {}, editJson);
-        const originalWave = originalSignal.wave || '';
         const pastedSlots = options && options.includeDataLabels ? replacement.dataSlots : null;
+        const original = edit.read(offset);
+        const originalSignal = original.signal;
+        const originalWave = originalSignal.wave || '';
         let newWave = replaceWaveRangePreservingContinuation(
           originalWave,
           safeStartCol,
@@ -7335,14 +7490,16 @@ ${lines.join('\n')}`;
           replacement.text.length,
           pastedSlots
         );
-        if (JSON.stringify(updatedSignal) === JSON.stringify(originalSignal)) return;
-        location.parent[location.index] = updatedSignal;
+        if (newWave === originalWave && JSON.stringify(updatedSignal) === JSON.stringify(originalSignal)) return;
+        edit.replace(offset, updatedSignal, original.codec);
         changedCount++;
       });
 
       let copiedConnectionCount = 0;
       try {
-        copiedConnectionCount = window.VisualWaveDromWaveClipboard.pasteConnections(parsed, options && options.connections, safeStartRow, safeStartCol);
+        if (options?.connections?.length) {
+          copiedConnectionCount = window.VisualWaveDromWaveClipboard.pasteConnections(edit.source, options.connections, safeStartRow, safeStartCol);
+        }
       } catch (error) {
         setStatus(false, error.message);
         vwdDebugLog('wave-selection', { phase: 'paste-connections-rejected', message: error.message });
@@ -7358,18 +7515,10 @@ ${lines.join('\n')}`;
       );
       if (!changedCount && !addedRows && !copiedConnectionCount) {
         setStatus(true, (actionLabel || '多行修改') + '完成，波形内容未变化');
-        return false;
+        return !!options?.acceptUnchanged;
       }
 
-      pushUndoBeforeChange();
-      const newText = editJson.stringify(parsed, null, 2);
-      const firstEntry = buildSignalSourceMap(newText)[safeStartRow];
-      applyEditorChange(
-        newText,
-        firstEntry ? firstEntry.start : 0,
-        firstEntry ? firstEntry.end : undefined
-      );
-      scheduleFormatAfterWaveChange();
+      edit.commit();
       vwdDebugLog('wave-selection', {
         phase: 'replace-rows',
         action: actionLabel || 'replace-rows',
@@ -7417,8 +7566,8 @@ ${lines.join('\n')}`;
       const text = editor.value;
       const rows = entries.map((entry) => {
         const signal = entry.signal.data == null ? withExactWaveSamples(entry.signal, exactWaveSamples(text, entry)) : entry.signal;
-        const sparse = getBigWaveApi()?.sparseWaveSlice(signal, block.start, block.end + 1);
-        if (sparse) return { text: sparse.wave, dataSlots: collectWaveClipboardDataSlots(sparse, sparse.wave, sparse.wave, 0) };
+        const sparse = getBigWaveApi()?.sparseWaveSlice(signal, block.start, block.end + 1, true);
+        if (sparse) return sparse;
         const wave = entry.signal.wave || '';
         let copied = wave.slice(block.start, block.end + 1).padEnd(columnCount, EMPTY_WAVE_FILL_CHAR);
         const first = copied.search(/[^|]/);
@@ -7429,17 +7578,19 @@ ${lines.join('\n')}`;
         return { text: copied, dataSlots: collectWaveClipboardDataSlots(signal, wave, copied, block.start, numbers) };
       });
       let connections;
-      try { connections = window.VisualWaveDromWaveClipboard.collectConnections(JSON.parse(text), block); }
+      try {
+        const source = jsonDocumentSourceText === text && jsonDocumentSource || JSON.parse(text);
+        connections = window.VisualWaveDromWaveClipboard.collectConnections(source, block);
+      }
       catch (_error) { setStatus(false, 'JSON 错误，无法复制波形和连接线'); return false; }
-      const payload = waveSelectionClipboard.publish(rows, connections);
-      if (!payload) {
+      const published = waveSelectionClipboard.publish(rows, connections, { includeText: true });
+      if (!published) {
         setStatus(false, '复制选区过大或数据格式不受支持，请缩小选区后重试');
         return false;
       }
-      receiveWaveClipboardSelection(payload);
-      writeWaveSelectionClipboard(payload, event);
+      receiveWaveClipboardSelection(published.payload);
+      writeWaveSelectionClipboard(published.text, event);
       waveClipboardShortcutActive = true;
-      updateLegendAvailability();
       vwdDebugLog('wave-selection', {
         phase: 'copy',
         startRow: block.startRow,
@@ -7450,10 +7601,12 @@ ${lines.join('\n')}`;
         columnCount,
         connectionCount: copiedWaveConnections.length
       });
-      const copiedTextCount = copiedWaveRows
-        .flatMap((row) => row.dataSlots)
-        .filter((slot) => slot.value !== undefined && slot.value !== null && String(slot.value) !== '')
-        .length;
+      let copiedTextCount = 0;
+      for (const row of copiedWaveRows) {
+        for (const slot of row.dataSlots) {
+          if (slot.value != null && String(slot.value) !== '') copiedTextCount++;
+        }
+      }
       setStatus(
         true,
         '已复制 ' + copiedWaveRows.length + ' 行 × ' + columnCount + ' 格和 ' + copiedTextCount + ' 个文字'
@@ -7815,22 +7968,28 @@ ${lines.join('\n')}`;
       const hasSelectedConnection = selectedEdgeIndex >= 0;
 
       let selectedExistingWaveCount = 0;
+      let hasSparseRow = false;
       if (selectedBlock) {
         for (let rowIndex = selectedBlock.startRow; rowIndex <= selectedBlock.endRow; rowIndex++) {
-          const waveLength = sourceMap[rowIndex] ? (sourceMap[rowIndex].signal.wave || '').length : 0;
+          const signal = sourceMap[rowIndex]?.signal;
+          if (getBigWaveApi()?.sparsePointData(signal)) {
+            hasSparseRow = true;
+            break;
+          }
+          const waveLength = signal?.wave?.length || 0;
           selectedExistingWaveCount += Math.max(
             0,
             Math.min(selectedBlock.end, waveLength - 1) - selectedBlock.start + 1
           );
         }
       }
-      const canDeleteCol = hasRow && hasCol && selectedExistingWaveCount > 0;
+      const canDeleteCol = hasRow && hasCol && !hasSparseRow && selectedExistingWaveCount > 0;
       const deleteColBtn = document.getElementById('btn-delete-wave-col');
       if (deleteColBtn) {
         deleteColBtn.disabled = !hasSelectedConnection && !canDeleteCol;
         deleteColBtn.title = hasSelectedConnection
           ? '删除当前选中的连接线，并清理不再使用的端点'
-          : (canDeleteCol
+          : hasSparseRow ? sparseWaveEditHint : (canDeleteCol
             ? '删除当前选中的 ' + selectedExistingWaveCount + ' 个波形格 (Delete)'
             : (!hasRow ? '请先在波形区点击选中一行' : (!hasCol ? '请先选中列' : '波形为空，无法删除')));
       }
@@ -7839,7 +7998,7 @@ ${lines.join('\n')}`;
       if (deleteSignalBtn) {
         deleteSignalBtn.disabled = !hasSelection;
         deleteSignalBtn.title = hasGroup
-          ? '将当前选中的信号行下移'
+          ? '删除当前分组，保留组内信号行'
           : (hasRow ? '删除当前选中行' : '请先点击波形区选中行');
         deleteSignalBtn.textContent = hasGroup ? '删除分组' : '删除行';
       }
@@ -8015,6 +8174,12 @@ ${lines.join('\n')}`;
       setSelectedSignal(index, index >= 0 ? (selectedWaveColumnIndex >= 0 ? selectedWaveColumnIndex : 0) : -1);
     }
 
+    // Hit targets follow the lane band, not its glyphs or an earlier selection.
+    // Measuring after every highlight insertion would force a fresh SVG layout.
+    function waveBandHeight(draw) {
+      return Math.max(20, Number(draw.getAttribute('data-vwd-data-height')) || 20);
+    }
+
     function appendColumnHighlight(drawGroup, wave, colIndex, unitWidth, highlightClass, maxBoundaryIndex) {
       if (!drawGroup || colIndex < 0) return;
       const cls = highlightClass || 'wave-col-highlight';
@@ -8032,17 +8197,12 @@ ${lines.join('\n')}`;
         if (x1 <= x0) return;
       }
 
-      let height = 24;
-      try {
-        height = Math.max(20, drawGroup.getBBox().height + 4);
-      } catch (e) { /* ignore */ }
-
       const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
       rect.setAttribute('class', cls);
       rect.setAttribute('x', x0);
       rect.setAttribute('y', -2);
       rect.setAttribute('width', Math.max(1, x1 - x0));
-      rect.setAttribute('height', height);
+      rect.setAttribute('height', waveBandHeight(drawGroup) + 4);
       rect.setAttribute('pointer-events', 'none');
       drawGroup.appendChild(rect);
     }
@@ -8073,17 +8233,12 @@ ${lines.join('\n')}`;
       const x0 = getBoundaryXForColumn(drawGroup, first, unitWidth);
       const x1 = getBoundaryXForColumn(drawGroup, last + 1, unitWidth);
       if (x1 <= x0) return;
-      let height = 24;
-      try {
-        height = Math.max(20, drawGroup.getBBox().height + 4);
-      } catch (e) { /* ignore */ }
-
       const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
       rect.setAttribute('class', 'wave-col-highlight');
       rect.setAttribute('x', x0);
       rect.setAttribute('y', -2);
       rect.setAttribute('width', Math.max(1, x1 - x0));
-      rect.setAttribute('height', height);
+      rect.setAttribute('height', waveBandHeight(drawGroup) + 4);
       rect.setAttribute('pointer-events', 'none');
       drawGroup.appendChild(rect);
     }
@@ -8122,17 +8277,14 @@ ${lines.join('\n')}`;
       const last = rows[block.endRow];
       if (!first || !last) { if (controls) controls.remove(); return; }
       const unit = unitWidth || getWaveUnitWidth(editor.value);
-      const matrix = svg.getScreenCTM();
       const firstRoot = first.querySelector('[id^="wavelane_draw_"]') || first;
       const lastRoot = last.querySelector('[id^="wavelane_draw_"]') || last;
-      if (!matrix || !firstRoot.getScreenCTM() || !lastRoot.getScreenCTM()) return;
-      const inverse = matrix.inverse();
-      const point = (lane, col, y) => {
-        const origin = lane.querySelector('[id^="wavelane_draw_"]') || lane;
+      const bottomY = waveBandHeight(lastRoot) + 2;
+      const point = (origin, col, y) => {
         const value = svg.createSVGPoint();
         value.x = getBoundaryXForColumn(origin, col, unit);
         value.y = y;
-        return value.matrixTransform(origin.getScreenCTM()).matrixTransform(inverse);
+        return value.matrixTransform(waveLocalMatrix(origin, svg));
       };
       if (!controls) {
         controls = document.createElementNS(svg.namespaceURI, 'g');
@@ -8142,14 +8294,14 @@ ${lines.join('\n')}`;
       const windowStart = bigWaveViewportState.enabled && bigWaveViewportState.window
         ? bigWaveViewportState.window.start : 0;
       const signature = [block.startRow, block.endRow, block.start, block.end, windowStart,
-        getWaveColumnWidth(unit, lastRoot), lastRoot.__vwdClipX].join(':');
+        getWaveColumnWidth(unit, lastRoot), lastRoot.__vwdClipX, bottomY].join(':');
       if (controls.dataset.selection !== signature) {
         controls.dataset.selection = signature;
         controls.replaceChildren();
         for (const side of ['left', 'right']) {
           const local = getBigWaveVisibleBoundaryColumn(side === 'left' ? block.start : block.end + 1);
           if (local === null) continue;
-          const anchor = point(last, local, 22);
+          const anchor = point(lastRoot, local, bottomY);
           const handle = document.createElementNS(svg.namespaceURI, 'g');
           handle.setAttribute('class', 'wave-data-fill-handle');
           handle.dataset.side = side;
@@ -8181,8 +8333,8 @@ ${lines.join('\n')}`;
       const end = drag && drag.side === 'right' ? drag.currentColumn : block.start - 1;
       const range = drag && end >= start ? getBigWaveVisibleRange(start, end) : null;
       if (!range) { preview.setAttribute('visibility', 'hidden'); return; }
-      const top = point(first, range.start, -2);
-      const bottom = point(last, range.end + 1, 22);
+      const top = point(firstRoot, range.start, -2);
+      const bottom = point(lastRoot, range.end + 1, bottomY);
       preview.setAttribute('x', Math.min(top.x, bottom.x));
       preview.setAttribute('y', top.y);
       preview.setAttribute('width', Math.abs(bottom.x - top.x));
@@ -8577,19 +8729,9 @@ ${lines.join('\n')}`;
       }
     }
 
-    function applyEdgeLabelPosition(svg, labelText, index, source, requestedOffset, safeBounds) {
-      const storedOffset = requestedOffset == null
-        ? getEdgeLabelOffsetOption(source, index)
-        : normalizeEdgeLabelOffset(requestedOffset);
-      setEdgeLabelTransform(labelText, storedOffset);
-
+    function clampedEdgeLabelOffset(labelText, storedOffset, safe) {
       const bounds = getEdgeLabelVisualBounds(labelText);
-      if (!bounds) {
-        labelText.__vwdEdgeLabelStoredOffset = storedOffset;
-        labelText.__vwdEdgeLabelEffectiveOffset = storedOffset;
-        return storedOffset;
-      }
-      const safe = safeBounds || getEdgeLabelSafeBounds(svg);
+      if (!bounds) return storedOffset;
       const availableWidth = Math.max(0, safe.right - safe.left);
       const availableHeight = Math.max(0, safe.bottom - safe.top);
       const labelWidth = Math.max(0, bounds.right - bounds.x);
@@ -8610,15 +8752,35 @@ ${lines.join('\n')}`;
       } else if (bounds.bottom > safe.bottom) {
         correctionY = safe.bottom - bounds.bottom;
       }
+      if (!correctionX && !correctionY) return storedOffset;
       const localCorrection = rootDeltaToLabelParent(labelText, correctionX, correctionY);
-      const effectiveOffset = {
+      return {
         x: storedOffset.x + localCorrection.x,
         y: storedOffset.y + localCorrection.y
       };
-      setEdgeLabelTransform(labelText, effectiveOffset);
-      labelText.__vwdEdgeLabelStoredOffset = storedOffset;
-      labelText.__vwdEdgeLabelEffectiveOffset = effectiveOffset;
-      return effectiveOffset;
+    }
+
+    function positionEdgeLabels(svg, labels) {
+      if (!labels.length) return;
+      // Read every bounding box in the same layout pass, then move only
+      // labels that would cross a boundary. Never persist the corrections.
+      for (const { text, offset } of labels) setEdgeLabelTransform(text, offset);
+      const safe = getEdgeLabelSafeBounds(svg);
+      for (const { text, offset } of labels) {
+        text.__vwdEdgeLabelStoredOffset = offset;
+        text.__vwdEdgeLabelEffectiveOffset = clampedEdgeLabelOffset(text, offset, safe);
+      }
+      for (const { text, offset } of labels) {
+        if (text.__vwdEdgeLabelEffectiveOffset !== offset) setEdgeLabelTransform(text, text.__vwdEdgeLabelEffectiveOffset);
+      }
+    }
+
+    function applyEdgeLabelPosition(svg, labelText, index, source, requestedOffset) {
+      const offset = requestedOffset == null
+        ? getEdgeLabelOffsetOption(source, index)
+        : normalizeEdgeLabelOffset(requestedOffset);
+      positionEdgeLabels(svg, [{ text: labelText, offset }]);
+      return labelText.__vwdEdgeLabelEffectiveOffset;
     }
 
     function getEdgePresentation(edgeStr, source, index) {
@@ -8955,11 +9117,13 @@ ${lines.join('\n')}`;
       if (selectedBlock && selectedBlock.endRow > selectedBlock.startRow) {
         const columnCount = selectedBlock.end - selectedBlock.start + 1;
         const rowCount = selectedBlock.endRow - selectedBlock.startRow + 1;
+        if (!canGenerateWaveCells(columnCount * rowCount)) return;
+        const replacement = buildWaveSelectionReplacement(char, columnCount);
         applyWaveRowsReplacement(
           selectedBlock.startRow,
           selectedBlock.start,
           Array.from({ length: rowCount }, () => ({
-            text: buildWaveSelectionReplacement(char, columnCount),
+            text: replacement,
             dataSlots: []
           })),
           '多行批量替换'
@@ -8968,6 +9132,7 @@ ${lines.join('\n')}`;
       }
       if (selectedRange && selectedRange.end > selectedRange.start) {
         const count = selectedRange.end - selectedRange.start + 1;
+        if (!canGenerateWaveCells(count)) return;
         applyWaveRangeReplacement(
           selectedSignalIndex,
           selectedRange.start,
@@ -9712,14 +9877,7 @@ ${lines.join('\n')}`;
     }
 
     function collectUsedNodeIds(parsed) {
-      const used = new Set();
-      flattenSignals(parsed.signal || []).forEach((sig) => {
-        const node = sig.node || '';
-        for (let i = 0; i < node.length; i++) {
-          const ch = node[i];
-          if (ch !== '.') used.add(ch);
-        }
-      });
+      const used = getSignalNodeIds(parsed.signal);
       (parsed.edge || []).forEach((edgeStr) => {
         const firstWord = String(edgeStr).trim().split(/\s+/)[0] || '';
         for (let i = 0; i < firstWord.length; i++) {
@@ -9757,6 +9915,10 @@ ${lines.join('\n')}`;
         return { error: '起点与终点不能使用同一 node 锚点' };
       }
 
+      const error = window.VisualWaveDromWaveClipboard.nodeExpansionError([
+        [fromEntry.signal, fromPoint.colIndex], [toEntry.signal, toPoint.colIndex]
+      ]);
+      if (error) return { error };
       const used = collectUsedNodeIds(parsed);
       let fromNode = getNodeAtColumn(fromEntry.signal, fromPoint.colIndex);
       let toNode = getNodeAtColumn(toEntry.signal, toPoint.colIndex);
@@ -9892,6 +10054,12 @@ ${lines.join('\n')}`;
       }
 
       const safeCol = Math.max(0, Math.floor(Number(point.colIndex) || 0));
+      const error = window.VisualWaveDromWaveClipboard.nodeExpansionError([[entry.signal, safeCol]]);
+      if (error) {
+        cancelConnectionEndpointEdit(false);
+        setStatus(false, error);
+        return false;
+      }
       const used = collectUsedNodeIds(parsed);
       const existingNode = getNodeAtColumn(entry.signal, safeCol);
       const newNode = existingNode || allocateNodeId(used);
@@ -10959,6 +11127,7 @@ ${lines.join('\n')}`;
           const sourceMap = collectSignalLocations(updatedSource.signal);
           const prepared = prepareEdgeEndpoints(updatedSource, endpoints.from, endpoints.to, sourceMap);
           if (prepared.error) {
+            if (fromPickFlow) endConnectionAddSession();
             setStatus(false, prepared.error);
             return;
           }
@@ -11081,15 +11250,17 @@ ${lines.join('\n')}`;
       flattenSignals(parsed && parsed.signal ? parsed.signal : []).forEach((signal) => {
         if (!signal.node) return;
         let changed = false;
-        let node = String(signal.node).split('').map((char) => {
-          if (char === '.' || !/[a-zA-Z0-9]/.test(char) || used.has(char)) return char;
+        const node = String(signal.node).replace(/[a-zA-Z0-9]/g, char => {
+          if (used.has(char)) return char;
           changed = true;
           removedNodes.add(char);
           return '.';
-        }).join('');
+        });
         if (!changed) return;
-        node = node.replace(/\.+$/, '');
-        if (node) signal.node = node;
+        // Avoid retrying a trailing-dot regex at every position before a distant endpoint.
+        let end = node.length;
+        while (end && node[end - 1] === '.') end--;
+        if (end) signal.node = node.slice(0, end);
         else delete signal.node;
         changedSignalCount += 1;
       });
@@ -11324,7 +11495,7 @@ ${lines.join('\n')}`;
         indexes.get(id).push({ index, label });
       });
       for (const queue of indexes.values()) queue.reverse();
-      let safeBounds;
+      const edges = [], labels = [];
       svg.querySelectorAll('[id^="wavearcs_"] > path[id^="gmark_"]').forEach((path) => {
         const match = indexes.get(path.id)?.pop();
         if (!match) return;
@@ -11333,12 +11504,11 @@ ${lines.join('\n')}`;
         let group = path.nextElementSibling;
         while (group && group.classList.contains('wave-edge-hit-target')) group = group.nextElementSibling;
         const text = label && group?.localName === 'g' ? group.querySelector('text') : null;
-        if (text) {
-          safeBounds = safeBounds || getEdgeLabelSafeBounds(svg);
-          applyEdgeLabelPosition(svg, text, index, source, null, safeBounds);
-        }
-        if (visit) visit(path, index, text);
+        if (text) labels.push({ text, offset: getEdgeLabelOffsetOption(source, index) });
+        if (visit) edges.push({ path, index, text });
       });
+      positionEdgeLabels(svg, labels);
+      for (const { path, index, text } of edges) visit(path, index, text);
     }
 
     function attachEdgeLabelTextInteractivity(labelText, index, edgeStr) {
@@ -11379,7 +11549,7 @@ ${lines.join('\n')}`;
       });
     }
 
-    function attachEdgeInteractivity(jsonText, parsedSource) {
+    function attachEdgeInteractivity(jsonText, parsedSource, documentSource) {
       const svg = waveContainer.querySelector('svg');
       if (!svg) return;
 
@@ -11391,12 +11561,21 @@ ${lines.join('\n')}`;
       }
 
       const edges = parsed.edge || [];
+      // Display resolved labels but decorate and edit the original formula.
+      if (!documentSource && edges.length) {
+        try { documentSource = JSON.parse(jsonText); } catch (_) { /* Incomplete editor text. */ }
+      }
       svg.querySelectorAll('.wave-edge-hit-target').forEach((el) => el.remove());
       forEachRenderedEdge(svg, parsed, (el, idx, labelText) => {
         el.classList.add('wave-edge-interactive');
         el.dataset.vwdEdgeIndex = String(idx);
         ensureEdgeHitTarget(el, idx, edges[idx]);
-        if (labelText) attachEdgeLabelTextInteractivity(labelText, idx, edges[idx]);
+        if (labelText) {
+          attachEdgeLabelTextInteractivity(labelText, idx, edges[idx]);
+          const edge = documentSource?.edge?.[idx];
+          const label = typeof edge === 'string' ? parseEdgeString(edge).label : '';
+          window.VisualWaveDromParameters.decorateText(labelText, label, documentSource, { wholeLabel: true });
+        }
         if (el.dataset.vwdEdgeBound === '1') return;
         el.dataset.vwdEdgeBound = '1';
         el.addEventListener('click', (e) => {
@@ -11480,8 +11659,17 @@ ${lines.join('\n')}`;
         const start = Math.max(0, Math.floor(top / 30) - 8);
         Object.assign(activeWaveRowWindow, { documentKey: key, start, end: Math.ceil(bottom / 30) + 3 });
       }
+      return projectWaveRows(source, activeWaveRowWindow);
+    }
+
+    function projectWaveRows(source, rowWindow, labelLimit) {
       let index = 0;
       const flat = flattenSignals(source.signal);
+      const patterns = new Map();
+      const repeated = new Map();
+      // A stretched row modifies stroke styles inside its own skin.
+      const shareSkin = !flat.some(row => row._vwdDataLineCount > 1
+        || Array.isArray(row.data) && row.data.some(value => Array.isArray(value) || /[\r\n]/.test(value)));
       const widest = flat.reduce((best, row, position) => String(row.wave || '').length * (Number(row.period) || 1)
         > String(flat[best]?.wave || '').length * (Number(flat[best]?.period) || 1) ? position : best, 0);
       function project(items) {
@@ -11490,12 +11678,21 @@ ${lines.join('\n')}`;
           if (!item || typeof item !== 'object') return item;
           const children = Array.isArray(item.children);
           const row = !children || ['name', 'wave', 'node', 'data', 'period', 'phase'].some(key => Object.hasOwn(item, key));
-          const visible = !row || index === widest || index >= activeWaveRowWindow.start && index < activeWaveRowWindow.end;
-          if (row) index++;
+          const visible = !rowWindow || !row || index === widest || index >= rowWindow.start && index < rowWindow.end;
+          const position = row ? index++ : -1;
+          // Keep each lane and its endpoints, but build identical visible
+          // wave shapes only once in this horizontal window.
+          if (visible && row && !source.config?.hbounds && item.wave?.length >= 8
+              && window.VisualWaveDromWaveGeometry.canTemplateRow(item, labelLimit)) {
+            const key = window.VisualWaveDromWaveGeometry.rowTemplateKey(item);
+            const first = patterns.get(key);
+            if (first !== undefined) repeated.set(position, first);
+            else if (patterns.size < 12) patterns.set(key, position);
+          }
           // The renderer locates edge endpoints from node, period and phase.
           // Keep those fields, not the offscreen row's glyphs and data labels.
-          if (!visible) {
-            const copy = { ...item, wave: '', _vwdDeferredRow: true };
+          if (!visible || repeated.has(position)) {
+            const copy = { ...item, wave: '', _vwdDeferredRow: !visible };
             delete copy.data; delete copy.scope;
             if (children) copy.children = project(item.children);
             return copy;
@@ -11503,12 +11700,12 @@ ${lines.join('\n')}`;
           return children ? { ...item, children: project(item.children) } : item;
         });
       }
-      return { ...source, signal: project(source.signal || []) };
+      return { source: { ...source, signal: project(source.signal || []) }, repeated, shareSkin, labelLimit };
     }
 
     let waveRowRenderSequence = 0;
 
-    function initializeActiveWaveRows(svg, source, projected) {
+    function initializeWaveRows(svg, source, projected) {
       if (source === projected) return;
       const projectedRows = flattenSignals(projected.signal);
       svg.__vwdRowRenderState = {
@@ -11529,7 +11726,7 @@ ${lines.join('\n')}`;
       state.loaded.delete(index);
     }
 
-    function populateWaveRows(svg, state, rows) {
+    function renderWaveFragment(source) {
       const renderIndex = 100000 + (++waveRowRenderSequence);
       const prefix = 'vwd-row-render-';
       const host = document.createElement('div');
@@ -11537,33 +11734,78 @@ ${lines.join('\n')}`;
       host.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;visibility:hidden;pointer-events:none;contain:strict';
       document.body.appendChild(host);
       try {
-        const signal = rows.map(({ signal }) => {
-          const row = { ...signal };
-          delete row.node;
-          delete row.children;
-          return row;
-        });
         // Reuse the main SVG's glyph definitions; duplicate defs invalidate every live use.
-        WaveDrom.RenderWaveForm(renderIndex, { config: state.source.config, signal }, prefix, true);
+        WaveDrom.RenderWaveForm(renderIndex, source, prefix, true);
       } finally {
         host.remove();
       }
-      const rendered = host.querySelector('svg');
-      rows.forEach(({ draw, index }, local) => {
+      return { rendered: host.querySelector('svg'), renderIndex };
+    }
+
+    function populateWaveRows(svg, state, rows, refreshArcs) {
+      const signal = [];
+      if (refreshArcs) {
+        // Keep original y positions up to the last endpoint or changed lane.
+        // Omitting wave avoids rendering an unknown cell on every spacer.
+        let last = 0;
+        for (const { index } of rows) last = Math.max(last, index);
+        for (let i = state.rows.length - 1; i > last; i--) {
+          const node = state.rows[i].node;
+          if (node && /[^.]/.test(node)) { last = i; break; }
+        }
+        for (let i = 0; i <= last; i++) signal.push({ node: state.rows[i].node });
+      }
+      rows.forEach(({ signal: item, index }, local) => {
+        const row = { ...item };
+        if (!refreshArcs) delete row.node;
+        delete row.children;
+        signal[refreshArcs ? index : local] = row;
+      });
+      const { rendered, renderIndex } = renderWaveFragment({
+        config: state.source.config, signal, edge: refreshArcs ? state.source.edge : undefined
+      });
+      rows.forEach(({ draw, index }, position) => {
+        const local = refreshArcs ? index : position;
         const next = rendered?.querySelector('#wavelane_draw_' + local + '_' + renderIndex);
         if (!next) throw new Error('Missing rendered wave row ' + index);
         draw.replaceChildren(...Array.from(next.childNodes));
         const gap = svg.querySelector('#wavegap_' + index + '_0');
         const nextGap = rendered.querySelector('#wavegap_' + local + '_' + renderIndex);
-        if (gap && nextGap) gap.replaceChildren(...Array.from(nextGap.childNodes));
+        // A row ending before this window has no gap group in the fragment.
+        // Clear its old markers but keep their positioned host for the return trip.
+        if (gap) gap.replaceChildren(...Array.from(nextGap?.childNodes || []));
       });
+      if (refreshArcs) return window.VisualWaveDromWaveGeometry.refreshWaveArcs(svg, state.source, rendered);
     }
 
-    function drawWaveRowBatch(svg, state, batch) {
+    function drawWaveRowBatch(svg, state, batch, initialLayout = false, refreshArcs = false) {
+      const geometry = window.VisualWaveDromWaveGeometry;
       const labels = [];
-      const fresh = batch.filter(row => !window.VisualWaveDromWaveGeometry.restoreRowTemplate(row, labels));
-      if (fresh.length) populateWaveRows(svg, state, fresh);
-      window.VisualWaveDromWaveGeometry.alignRows(fresh, labels);
+      const fresh = [], repeated = [];
+      let pending;
+      for (const row of batch) {
+        if (geometry.restoreRowTemplate(row, labels)) continue;
+        if (row.templates) {
+          const key = geometry.rowTemplateKey(row.signal);
+          if (pending?.has(key)) {
+            repeated.push(row);
+            continue;
+          }
+          (pending ||= new Set()).add(key);
+        }
+        fresh.push(row);
+      }
+      const edgeLabels = fresh.length || refreshArcs ? populateWaveRows(svg, state, fresh, refreshArcs) : null;
+      if (repeated.length) {
+        // Build each new shape once, but measure all labels together. A full
+        // cache or an unexpected text structure still needs a normal render.
+        geometry.alignRows(fresh, labels, true);
+        const fallback = repeated.filter(row => !geometry.restoreRowTemplate(row, labels));
+        if (fallback.length) populateWaveRows(svg, state, fallback, false);
+        geometry.alignRows(fallback, labels, initialLayout, edgeLabels);
+      } else {
+        geometry.alignRows(fresh, labels, initialLayout, edgeLabels);
+      }
       batch.forEach(({ draw, index, texts }) => {
         draw.removeAttribute('data-vwd-highlight-signature');
         if (draw.__vwdBindDataTexts) draw.__vwdBindDataTexts(texts);
@@ -11571,16 +11813,32 @@ ${lines.join('\n')}`;
       });
     }
 
-    // Insertion/deletion can also splice the data labels. Prove the entire edit
+    function fillRepeatedWaveRows(svg, repeated) {
+      const state = svg.__vwdRowRenderState;
+      const batch = [];
+      for (const first of new Set(repeated.values())) {
+        const draw = svg.getElementById('wavelane_draw_' + first + '_0');
+        if (draw) window.VisualWaveDromWaveGeometry.cacheVisibleRow(draw, state.rows[first]);
+      }
+      for (const index of repeated.keys()) {
+        const draw = svg.getElementById('wavelane_draw_' + index + '_0');
+        if (draw) batch.push({ draw, index, signal: state.rows[index] });
+      }
+      // The normal row renderer also handles skins that cannot be cached.
+      drawWaveRowBatch(svg, state, batch, true);
+    }
+
+    // A label edit or insertion/deletion can resize a row's JSON. Prove the edit
     // lies in this one object and leave layout, names and connection nodes alone.
-    function resizedWaveRow(previous, text, entry) {
+    function editedWaveRow(previous, text, entry) {
       const end = entry.end + text.length - previous.length;
       if (end <= entry.start || text[entry.start] !== '{' || text[end - 1] !== '}'
           || previous.slice(0, entry.start) !== text.slice(0, entry.start)
           || previous.slice(entry.end) !== text.slice(end)) return null;
       let row;
       try { row = JSON.parse(text.slice(entry.start, end)); } catch (_) { return null; }
-      if (typeof row.wave !== 'string' || row.wave.length === entry.signal.wave.length
+      if (typeof row.wave !== 'string'
+          || (row.wave !== entry.signal.wave && row.wave.length === entry.signal.wave.length)
           || !/^[01xzpPnN.=2-9|]+$/.test(row.wave)) return null;
       for (const key of new Set([...Object.keys(entry.signal), ...Object.keys(row)])) {
         if (key !== 'wave' && key !== 'data' && !Object.is(entry.signal[key], row[key])) return null;
@@ -11632,16 +11890,18 @@ ${lines.join('\n')}`;
       if (!state?.refreshSource || !oldWave || typeof oldWave !== 'string'
           || entry.path === null || oldWave !== viewport.rows[index]?.fullWave || entry.signal.scope || entry.signal.children
           || state.source.config?.hbounds || Number(entry.signal.period ?? 1) !== 1 || Number(entry.signal.phase ?? 0)) return null;
-      if (previous.length !== text.length) {
-        const row = resizedWaveRow(previous, text, entry);
+      const changedObject = () => {
+        const row = editedWaveRow(previous, text, entry);
         return row && { svg, state, index, wave: row.wave, viewport, row };
-      }
+      };
+      if (previous.length !== text.length) return changedObject();
       const field = findTopLevelPropertyValueRange(previous.slice(entry.start, entry.end), 'wave');
       if (!field) return null;
       const start = entry.start + field.valueStart + 1;
       const end = entry.start + field.valueEnd - 1;
       const wave = text.slice(start, end);
-      if (previous.slice(start, end) !== oldWave || oldWave === wave || !/^[01xzpPnN.=2-9|]+$/.test(wave)
+      if (oldWave === wave) return changedObject();
+      if (previous.slice(start, end) !== oldWave || !/^[01xzpPnN.=2-9|]+$/.test(wave)
           || previous.slice(0, start) !== text.slice(0, start) || previous.slice(end) !== text.slice(end)) return null;
       // Data colours may change, but extending a label could change the row height.
       const hasData = /[2-9=]/.test(oldWave);
@@ -11651,6 +11911,102 @@ ${lines.join('\n')}`;
             || (hasData && !/[2-9=]/.test(oldWave[i]))) return null;
       }
       return { svg, state, index, wave, viewport };
+    }
+
+    function shiftWaveColumnNumbers(svg, previous, next) {
+      const starts = [];
+      for (const key of ['head', 'foot']) {
+        for (const mark of ['tick', 'tock']) {
+          const start = previous.source[key]?.[mark];
+          if (start == null) continue;
+          if (!Number.isSafeInteger(start) || previous.source[key].every) return false;
+          starts.push(start);
+        }
+      }
+      if (!starts.length) return true;
+      const groups = svg.querySelectorAll('[id^="gmarks_"] > g.muted');
+      if (groups.length !== starts.length) return false;
+      const delta = next.start - previous.start;
+      for (let i = 0; i < groups.length; ++i) {
+        let value = starts[i];
+        for (const label of groups[i].children) {
+          if (label.childElementCount || label.textContent !== String(value)) return false;
+          label.firstChild.data = String(value + delta);
+          value++;
+        }
+      }
+      return true;
+    }
+
+    function redrawWaveColumnWindow(previous, renderSource) {
+      const next = bigWaveViewportState.window;
+      const context = waveInteractionContext;
+      if (!next || next.size !== previous.size || next.start === previous.start
+          || !context || context.revision !== waveInteractionRevision || isNavFilteringActive()
+          || inlineEditActive || pendingNameEditSignalIndex >= 0 || waveSelectionDrag
+          || groupPickActive || isConnectionPickFlow() || selectedEdgeIndex >= 0
+          || renderSource.config?.hbounds) return false;
+      const svg = waveContainer.querySelector('svg');
+      const state = svg?.__vwdRowRenderState;
+      const lanes = svg?.__vwdCullingRows;
+      if (!state?.refreshSource || lanes?.length !== next.rows.length) return false;
+      const rows = flattenSignals(renderSource.signal);
+      if (rows.length !== state.rows.length || rows.length !== lanes.length) return false;
+
+      // The lane layout stays fixed when nodes move across window boundaries.
+      // Rows evicted during vertical scrolling still have live hit handlers.
+      let arcsChanged = previous.edgeIndexes.length !== next.edgeIndexes.length
+        || next.edgeIndexes.some((edge, i) => edge !== previous.edgeIndexes[i]);
+      const batch = [];
+      const wanted = new Set(state.wanted);
+      let lengthChanged = false;
+      let stableFullWidth = false;
+      for (const { draw, index } of lanes) {
+        const row = rows[index], old = state.rows[index];
+        if (!arcsChanged && row.node !== old.node
+            && (/[^.]/.test(row.node || '') || /[^.]/.test(old.node || ''))) arcsChanged = true;
+        if (row.scope?.arrayGroup
+            || Number(row.period ?? 1) !== 1 || Number(row.phase ?? 0)
+            || row.children || row._vwdDataLineCount !== old._vwdDataLineCount) return false;
+        if (row.wave?.length !== old.wave?.length) {
+          lengthChanged = true;
+          // A row initially rendered blank may not have a positioned gap host.
+          if (row.wave && !old.wave && !svg.getElementById('wavegap_' + index + '_0')) return false;
+        } else if (row.wave?.length === next.size) {
+          stableFullWidth = true;
+        }
+        if (!state.loaded.has(index) || !wanted.has(index)) continue;
+        if (!draw.__vwdRenderContext || !draw.__vwdBindDataTexts) return false;
+        if (row.wave !== old.wave || row._vwdLeadingGap !== old._vwdLeadingGap
+            || row.data?.length !== old.data?.length
+            || (Array.isArray(row.data) && row.data.some((v, i) => v !== old.data?.[i]))) {
+          batch.push({ draw, index, signal: row, previousSignal: old });
+        }
+      }
+      // Shorter lanes may enter or leave the window without changing the grid.
+      if (lengthChanged && !stableFullWidth) return false;
+      if (!shiftWaveColumnNumbers(svg, previous, next)) return false;
+      hideWaveCellTooltip();
+      state.source = renderSource;
+      state.rows = rows;
+      const groups = getWaveLaneGroups(svg);
+      for (const { draw, index } of lanes) {
+        if (draw.__vwdRenderContext) Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index));
+        if (state.loaded.has(index) && !wanted.has(index)) releaseActiveWaveRow(svg, state, groups, index);
+      }
+      // Equal values do not imply equal source columns: retarget the labels
+      // even when the wave shape and its displayed text are unchanged.
+      const changed = new Set(batch.map(item => item.index));
+      for (const index of state.loaded) {
+        if (!changed.has(index)) lanes[index].draw.__vwdBindDataTexts();
+      }
+      if (batch.length || arcsChanged) drawWaveRowBatch(svg, state, batch, false, arcsChanged);
+      if (arcsChanged) {
+        attachEdgeInteractivity(jsonDocumentSourceText, bigWaveViewportState.fullSource, jsonDocumentSource);
+      }
+      restoreWaveSelection(groups, context.sourceMap);
+      renderBigWaveNavigator(previous);
+      return true;
     }
 
     function redrawActiveWaveRow(candidate, text, source, fullSource, renderSource) {
@@ -11683,7 +12039,7 @@ ${lines.join('\n')}`;
       // on first reveal; neither needs glyphs until it returns to the viewport.
       if (draw.__vwdRenderContext) Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index, wave));
       if (loaded) drawWaveRowBatch(svg, state, [{ index, draw, signal: rows[index] }]);
-      if (candidate.row) shiftWaveRowRanges(svg, context, index, text.length - context.text.length);
+      if (text.length !== context.text.length) shiftWaveRowRanges(svg, context, index, text.length - context.text.length);
       signalSourceMapCacheText = groupSourceMapCacheText = context.text = text;
       signalSourceMapCache = context.sourceMap;
       groupSourceMapCache = context.groupMap;
@@ -11714,13 +12070,21 @@ ${lines.join('\n')}`;
       let count = 0, budget = 768;
       for (const index of pending) {
         if (index < state.visibleFirst || index > state.visibleLast || count >= (state.rowBatchLimit ?? 16)) break;
-        const template = state.rowTemplates?.get(state.rows[index]?.wave);
+        const template = state.rowTemplates?.get(window.VisualWaveDromWaveGeometry.rowTemplateKey(state.rows[index]));
         if (!template) break;
         budget -= template.draw.childElementCount + 4 * template.widths.length;
         if (budget < 0) break;
         count++;
       }
-      const indices = pending.slice(0, Math.max(8, count));
+      let batchSize = Math.max(8, count);
+      if (wavePanelWheelScroll) {
+        // One wheel frame can expose more than eight rows. Finish the visible
+        // strip before paint, leaving the overscan on the normal batch budget.
+        for (let i = batchSize; i < pending.length; i++) {
+          if (pending[i] >= state.visibleFirst && pending[i] <= state.visibleLast) batchSize = i + 1;
+        }
+      }
+      const indices = pending.slice(0, batchSize);
       if (!indices.length) return;
       const started = performance.now();
       try {
@@ -11793,7 +12157,7 @@ ${lines.join('\n')}`;
         draw.setAttribute('data-vwd-culled', '');
         if (!state) draw.style.display = 'none';
         return { draw, index, top: waveLocalMatrix(draw, svg).f,
-          height: Math.max(20, Number(draw.getAttribute('data-vwd-data-height')) || 20) };
+          height: waveBandHeight(draw) };
       }).filter(Boolean));
       if (initialViewport) {
         svg.__vwdCullingGeometry = { top: initialViewport.top + initialViewport.scrollTop, height: Number(svg.getAttribute('height')),
@@ -11803,7 +12167,10 @@ ${lines.join('\n')}`;
         measureActiveWaveRows(svg, svg.getBoundingClientRect());
       }
       const geometry = svg.__vwdCullingGeometry;
-      const box = { top: geometry.top - wavePanelScrollSample.top, height: geometry.height };
+      // A programmatic wheel step is already visible before its scroll event
+      // arrives. Use the position accepted by the browser in this frame.
+      const scrollTop = wavePanelWheelScroll?.lastTop ?? wavePanelScrollSample.top;
+      const box = { top: geometry.top - scrollTop, height: geometry.height };
       if (!(box.height > 0) || !geometry.viewHeight) return;
       const panel = geometry.panel;
       const scale = box.height / geometry.viewHeight;
@@ -11904,7 +12271,7 @@ ${lines.join('\n')}`;
           ? (transform ? transform.matrix : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 })
           : draw.getCTM();
         if (!matrix) return null;
-        const height = Math.max(20, Number(draw.getAttribute('data-vwd-data-height')) || 20);
+        const height = waveBandHeight(draw);
         // The cycle origin and row band do not require measuring thousands of SVG uses.
         return {
           x: matrix.e,
@@ -12044,7 +12411,9 @@ ${lines.join('\n')}`;
       const verticalBounds = drawBounds.concat(lanes
         .map((lane) => getSvgElementBounds(lane.querySelector('text.info'))).filter(Boolean));
       const groupBounds = getSvgElementBounds(groupRoot);
-      if (groupBounds) verticalBounds.push(groupBounds);
+      // WaveDrom keeps an empty groups container at the SVG origin. Including
+      // it extends the frozen background over the first cycle number.
+      if (groupBounds && groupBounds.bottom > groupBounds.y) verticalBounds.push(groupBounds);
       const backgroundY = verticalBounds.length
         ? Math.min(...verticalBounds.map((bounds) => bounds.y)) - 4
         : viewY;
@@ -12463,12 +12832,16 @@ ${lines.join('\n')}`;
       svg.setAttribute('width', String(width));
     }
 
+    function isWaveDataColumn(wave, col) {
+      const code = wave.charCodeAt(col);
+      return code === 61 || (code >= 50 && code <= 57); // '=' or '2' through '9'
+    }
+
     function getWaveDataSlots(wave) {
       const slots = [];
       const value = String(wave || '');
       for (let col = 0; col < value.length; col++) {
-        const ch = value[col];
-        if (!/[2-9=]/.test(ch)) continue;
+        if (!isWaveDataColumn(value, col)) continue;
         slots.push({ dataIdx: slots.length, col });
       }
       return slots;
@@ -12490,7 +12863,7 @@ ${lines.join('\n')}`;
         for (; next <= col; next++) {
           const ch = value[next];
           if (ch === '.' || ch === '|') continue;
-          slot = /[2-9=]/.test(ch) ? { col: next, dataIdx: dataIdx++ } : null;
+          slot = isWaveDataColumn(value, next) ? { col: next, dataIdx: dataIdx++ } : null;
         }
         return value[col] === '|' ? null : slot;
       };
@@ -13034,50 +13407,70 @@ ${lines.join('\n')}`;
       }
     }
 
-    function handleWavePanelShiftWheel(e) {
+    // Some browsers round each scroll assignment to whole device pixels.
+    // Reuse the precise target only while the scroller is still where we left it.
+    const wheelPositions = { scrollLeft: new WeakMap(), scrollTop: new WeakMap() };
+
+    function wheelPosition(scroller, axis) {
+      const last = wheelPositions[axis].get(scroller);
+      const current = scroller[axis];
+      return last && last.actual === current ? last.target : current;
+    }
+
+    function setWheelPosition(scroller, axis, target) {
+      // WebKit truncates values just below an integer after repeated additions.
+      if (Math.abs(target - Math.round(target)) < 1e-7) target = Math.round(target);
+      scroller[axis] = target;
+      wheelPositions[axis].set(scroller, { target, actual: scroller[axis] });
+    }
+
+    function waveHorizontalScroller(target) {
+      return target.closest?.(
+        '.wave-document-preview-scroll, .wave-document-description-scroll, .wave-document-canvas'
+      ) || wavePanel;
+    }
+
+    function handleWavePanelShiftWheel(e, mode) {
       const horizontalGesture = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
       if (!horizontalGesture || e.ctrlKey || e.metaKey) return false;
       const target = e.target;
       if (!target || !(target instanceof Element) || !wavePanel.contains(target)) return false;
       if (target.closest && target.closest('.wave-text-edit-overlay, .wave-document-description-editor')) return false;
+      const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!rawDelta) return false;
       if (bigWaveViewportState.enabled
           && bigWaveViewportState.window
           && target.closest('.wave-container') === waveContainer) {
-        const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        if (!rawDelta) return false;
-        const deltaScale = e.deltaMode === 1
+        const deltaScale = mode === 1
           ? 3
-          : (e.deltaMode === 2 ? Math.max(1, Math.floor(bigWaveViewportState.window.pageSize * 0.8)) : 0.12);
-        const columnDelta = Math.sign(rawDelta) * Math.max(1, Math.round(Math.abs(rawDelta) * deltaScale));
+          : (mode === 2 ? Math.max(1, Math.floor(bigWaveViewportState.window.pageSize * 0.8)) : 0.12);
         e.preventDefault();
-        scheduleBigWaveViewportStart(
-          getBigWaveTargetStart() + columnDelta,
-          'horizontal-wheel',
-          false
-        );
+        const current = getBigWaveTargetStart();
+        const last = bigWaveViewportState.wheelStart;
+        const from = last !== null && Math.round(last) === current ? last : current;
+        const next = Math.max(0, Math.min(bigWaveViewportState.window.maxStart, from + rawDelta * deltaScale));
+        const column = Math.round(next);
+        const accepted = column === current || scheduleBigWaveViewportStart(column, 'horizontal-wheel', false);
+        bigWaveViewportState.wheelStart = accepted ? next : null;
         return true;
       }
 
-      const horizontalScroller = target.closest(
-        '.wave-document-preview-scroll, .wave-document-description-scroll, .wave-document-canvas'
-      ) || wavePanel;
+      const horizontalScroller = waveHorizontalScroller(target);
       const maxLeft = Math.max(0, horizontalScroller.scrollWidth - horizontalScroller.clientWidth);
       if (maxLeft <= 4) return false;
 
-      const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      if (!rawDelta) return false;
-      const deltaScale = e.deltaMode === 1
+      const deltaScale = mode === 1
         ? 20
-        : (e.deltaMode === 2 ? Math.max(1, horizontalScroller.clientWidth) : 1);
-      const nextLeft = Math.max(0, Math.min(maxLeft, horizontalScroller.scrollLeft + rawDelta * deltaScale));
-      if (Math.abs(nextLeft - horizontalScroller.scrollLeft) <= 0.5) return false;
+        : (mode === 2 ? Math.max(1, horizontalScroller.clientWidth) : 1);
+      const nextLeft = wheelPosition(horizontalScroller, 'scrollLeft') + rawDelta * deltaScale;
 
       e.preventDefault();
-      horizontalScroller.scrollLeft = nextLeft;
+      setWheelPosition(horizontalScroller, 'scrollLeft', Math.max(0, Math.min(maxLeft, nextLeft)));
       return true;
     }
 
     function cancelWavePanelWheelScroll() {
+      wheelPositions.scrollTop.delete(wavePanel);
       if (!wavePanelWheelScroll) return;
       cancelAnimationFrame(wavePanelWheelScroll.frame);
       wavePanelWheelScroll = null;
@@ -13101,11 +13494,12 @@ ${lines.join('\n')}`;
       const distance = state.target - current;
       const step = distance * (1 - Math.exp(-elapsed / 70));
       const finished = Math.abs(distance) <= 1;
-      wavePanel.scrollTop = finished ? state.target : current + step;
+      if (!finished) wavePanel.scrollTop = current + step;
       state.lastTop = wavePanel.scrollTop;
+      state.advanced = true;
       state.time = now;
       if (finished || (Math.abs(step) < 1 && state.lastTop === current)) {
-        if (!finished) wavePanel.scrollTop = state.target;
+        setWheelPosition(wavePanel, 'scrollTop', state.target);
         wavePanelWheelScroll = null;
         scheduleWaveLibraryPreviewWork();
       } else state.frame = requestAnimationFrame(animateWavePanelWheelScroll);
@@ -13114,7 +13508,8 @@ ${lines.join('\n')}`;
     function handleWavePanelWheelPaging(e) {
       if (!wavePanel || !e) return;
       if (inlineEditActive) return;
-      if (handleWavePanelShiftWheel(e)) return;
+      const mode = e.deltaMode;
+      if (handleWavePanelShiftWheel(e, mode)) return;
       if (e.shiftKey) return;
       if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
       const hasScrollY = wavePanel.scrollHeight > wavePanel.clientHeight + 4;
@@ -13129,17 +13524,23 @@ ${lines.join('\n')}`;
       e.preventDefault();
 
       const pageHeight = Math.max(1, Math.floor((wavePanel.clientHeight - 32) * 0.45));
-      const delta = e.deltaY > 0 ? 1 : -1;
+      // A full wheel notch still pages by 45%; precision gestures share that distance.
+      const delta = mode === 0 ? Math.max(-1, Math.min(1, e.deltaY / 100)) : Math.sign(e.deltaY);
       const current = wavePanel.scrollTop;
+      if (wavePanelWheelScroll && Math.abs(wavePanelWheelScroll.lastTop - current) > 1) cancelWavePanelWheelScroll();
       const state = wavePanelWheelScroll;
-      const sameDirection = state && Math.sign(state.target - current) === delta;
-      const nextTop = (sameDirection ? state.target : current) + delta * pageHeight;
+      // Opposing ticks before the first frame cancel out. Only stop visible momentum.
+      const reverse = state && state.advanced && (state.target - current) * delta < 0;
+      const from = state ? (reverse ? current : state.target) : wheelPosition(wavePanel, 'scrollTop');
+      const nextTop = from + delta * pageHeight;
       const maxTop = Math.max(0, wavePanel.scrollHeight - wavePanel.clientHeight);
       const clampedTop = Math.max(0, Math.min(maxTop, nextTop));
       waveLibraryPreviewResumeAt = performance.now() + 100;
-      if (state) state.target = clampedTop;
-      else if (Math.abs(clampedTop - current) > 0.5) {
-        wavePanelWheelScroll = { target: clampedTop, lastTop: current, time: performance.now(), frame: 0 };
+      if (state) {
+        if (reverse) state.advanced = false;
+        state.target = clampedTop;
+      } else {
+        wavePanelWheelScroll = { target: clampedTop, lastTop: current, time: performance.now(), frame: 0, advanced: false };
         wavePanelWheelScroll.frame = requestAnimationFrame(animateWavePanelWheelScroll);
       }
     }
@@ -14036,11 +14437,17 @@ ${lines.join('\n')}`;
           const laneIdx = mapBefore.findIndex(m => m.start === entry.start);
           const newText = replaceFieldInSource(currentText, entry, field, newVal, dataIdx, laneIdx);
           if (newText === currentText) return;
-          pushUndoBeforeChange(newText, field === 'name' ? 'signal-rename' : undefined);
-          const map = buildSignalSourceMap(newText);
-          if (field === 'name') syncScopeSignalRename(mapBefore, map);
-          const updated = laneIdx >= 0 ? map[laneIdx] : map.find(m => m.signal.name === newVal);
-          applyEditorChange(newText, updated ? updated.start : editor.selectionStart, updated ? updated.end : undefined);
+          pushUndoBeforeChange(newText, field === 'name' ? 'signal-rename' : field === 'data' ? 'data-label' : undefined);
+          if (field === 'data' && laneIdx >= 0 && mapBefore[laneIdx].end === entry.end) {
+            const end = entry.end + newText.length - currentText.length;
+            const source = sourceForLabelEdit(currentText, newText, mapBefore[laneIdx]);
+            applyEditorChange(newText, entry.start, end, { signalOnly: true, source, editOffset: entry.start });
+          } else {
+            const map = buildSignalSourceMap(newText);
+            if (field === 'name') syncScopeSignalRename(mapBefore, map);
+            const updated = laneIdx >= 0 ? map[laneIdx] : map.find(m => m.signal.name === newVal);
+            applyEditorChange(newText, updated ? updated.start : editor.selectionStart, updated ? updated.end : undefined);
+          }
           if (field === 'name') setStatus(true, '已更新名称');
           else if (field === 'data') setStatus(true, '已更新数据标签');
           else if (field === 'description') setStatus(true, '已更新波形说明');
@@ -14888,7 +15295,7 @@ ${lines.join('\n')}`;
                   textEl, parameterData[fullDataIndex], documentSource || parsedSource
                 );
               }
-              textEl.classList.add('wave-data-text');
+              if (!textEl.classList.contains('wave-data-text')) textEl.classList.add('wave-data-text');
             });
           };
           drawGroup.__vwdBindDataTexts = bindDataTexts;
@@ -14929,16 +15336,7 @@ ${lines.join('\n')}`;
       reserveEmptySignalNameSpace(svg);
       restoreWaveSelection(lanes, sourceMap);
       attachGroupInteractivity(jsonText, documentSource || parsedSource);
-      attachEdgeInteractivity(jsonText, parsedSource);
-      let parameterEdgeSource = documentSource;
-      if (!parameterEdgeSource) {
-        try { parameterEdgeSource = JSON.parse(jsonText); } catch (_) { /* Keep malformed JSON editable. */ }
-      }
-      svg.querySelectorAll('.wave-edge-label-text').forEach((node) => {
-        const edge = parameterEdgeSource && (parameterEdgeSource.edge || [])[Number(node.dataset.vwdEdgeIndex)];
-        const label = typeof edge === 'string' ? parseEdgeString(edge).label : '';
-        window.VisualWaveDromParameters.decorateText(node, label, parameterEdgeSource, { wholeLabel: true });
-      });
+      attachEdgeInteractivity(jsonText, parsedSource, documentSource);
       // Rendering may synthesize head.text from title; edits must target the original JSON.
       attachHeadFootInteractivity(jsonText, documentSource || parsedSource);
       attachGlobalDescribeInteractivity(jsonText, parsedSource);
@@ -17259,7 +17657,19 @@ ${lines.join('\n')}`;
         },
         resolveRenderSource: (source, content) => getWaveRenderSource(source, false, false, content),
         prepareWindowSource: source => getWaveRenderSource(source, true, true),
-        alignRenderedWave: alignWaveDataToCycleGrid,
+        projectRows: (source, labelLimit) => projectWaveRows(source, null, labelLimit),
+        alignRenderedWave(svg, source, projection) {
+          if (!projection) return alignWaveDataToCycleGrid(svg, source);
+          initializeWaveRows(svg, source, projection.source);
+          svg.__vwdRowRenderState.labelLimit = projection.labelLimit;
+          try {
+            return alignWaveDataToCycleGrid(svg, source, projection.repeated);
+          } finally {
+            // Presentation never edits individual rows. Release the templates
+            // and row references as soon as all lanes have been populated.
+            delete svg.__vwdRowRenderState;
+          }
+        },
         renderScreenshot: renderWaveSvgScreenshot,
         downloadImage: downloadBlobFile,
         close: () => {
@@ -19761,7 +20171,14 @@ ${lines.join('\n')}`;
           signalScope.rtlImport = item.update.rtlImport;
           if (item.update.rtlImport.bitWidth) signalScope.busBitWidth = item.update.rtlImport.bitWidth;
           if (item.update.rtlImport.radix) signalScope.busRadix = item.update.rtlImport.radix;
-        } else delete signalScope.rtlImport;
+        } else if (signalScope.rtlImport) {
+          // RTL writes its header format into the bus settings. Retire only
+          // those defaults; a separately edited width or radix is still valid.
+          const { bitWidth, radix } = signalScope.rtlImport;
+          if (bitWidth === signalScope.busBitWidth) delete signalScope.busBitWidth;
+          if (radix === signalScope.busRadix) delete signalScope.busRadix;
+          delete signalScope.rtlImport;
+        }
         for (const key of ['commDly', 'dly']) {
           if (!Object.prototype.hasOwnProperty.call(item.update, key)) continue;
           const delay = Number(item.update[key]);
@@ -22277,12 +22694,13 @@ ${lines.join('\n')}`;
         && window.WaveSkin;
     }
 
-    function alignWaveDataToCycleGrid(container, source) {
+    function alignWaveDataToCycleGrid(container, source, repeated) {
       const geometry = window.VisualWaveDromWaveGeometry;
       if (!geometry || typeof geometry.alignDataTransitions !== 'function' || !container) return null;
       const svg = container.localName === 'svg' ? container : container.querySelector('svg');
       if (!svg) return null;
-      const result = geometry.alignDataTransitions(svg, source);
+      const result = geometry.alignDataTransitions(svg, source,
+        repeated?.size ? () => fillRepeatedWaveRows(svg, repeated) : null);
       // Active edges are styled by their editing handlers.
       if (!waveContainer.contains(svg)) forEachRenderedEdge(svg, source);
       return result;
@@ -22503,6 +22921,10 @@ ${lines.join('\n')}`;
       const parameterRevision = window.VisualWaveDromParameters.getRevision();
       const activeDocument = editingWaveDocumentName;
       const activeLibrary = currentWaveLibraryId;
+      const viewportOnly = preparedAnalysis?.viewportOnly && preparedAnalysis.text === jsonText
+        && preparedAnalysis.source === jsonDocumentSource && lastRenderedWaveSource
+        && lastRenderedParameterRevision === parameterRevision
+        && lastRenderedWaveShape?.document === activeDocument && lastRenderedWaveShape?.library === activeLibrary;
       if (lastRenderedWaveText === jsonText && lastRenderedParameterRevision === parameterRevision
           && waveContainer.querySelector('svg')) {
         if (lastRenderedWaveShape) {
@@ -22527,7 +22949,7 @@ ${lines.join('\n')}`;
         vwdDebugLog('performance', { phase: 'active-render-cache-hit', textLength: jsonText.length });
         return true;
       }
-      const waveScrollState = captureActiveWaveScrollState();
+      let waveScrollState = captureActiveWaveScrollState();
       let revealEmptiedWave = false;
       const measuredHost = getBigWaveHost();
       bigWaveViewportState.measuredHost = measuredHost;
@@ -22540,8 +22962,9 @@ ${lines.join('\n')}`;
       vwdMark('renderWaveform:start');
 
       try {
-        const rowEdit = waveRowRedrawCandidate(jsonText, parameterRevision, editOffset);
-        if (!rowEdit) {
+        const rowEdit = waveRowRedrawCandidate(jsonText, parameterRevision, editOffset ?? preparedAnalysis?.editOffset);
+        const scrollWindow = viewportOnly && bigWaveViewportState.window;
+        if (!rowEdit && !scrollWindow) {
           clearFrozenWaveLabelsForHost(waveContainer);
           waveContainer.innerHTML = '';
         }
@@ -22577,7 +23000,7 @@ ${lines.join('\n')}`;
             source = JSON.parse(jsonText);
           }
           documentSource = source;
-          source = getWaveRenderSource(source, false, false, jsonText);
+          source = viewportOnly ? lastRenderedWaveSource : getWaveRenderSource(source, false, false, jsonText);
           setJsonErrorLine(-1);
           if (!navTreeState) rebuildNavTreeStateFromJson(jsonText);
         } catch (e) {
@@ -22609,9 +23032,12 @@ ${lines.join('\n')}`;
 
         try {
           let updatedRow = false;
-          if (rowEdit) {
+          if (rowEdit || scrollWindow) {
             try {
-              updatedRow = redrawActiveWaveRow(rowEdit, jsonText, documentSource, fullSource, renderSource);
+              updatedRow = scrollWindow ? redrawWaveColumnWindow(scrollWindow, renderSource)
+                : redrawActiveWaveRow(rowEdit, jsonText, documentSource, fullSource, renderSource);
+              // In-place column updates don't replace or resize the scrollers.
+              if (scrollWindow && updatedRow) waveScrollState = null;
             } catch (error) {
               vwdDebugLog('performance', { phase: 'row-redraw-fallback', message: String(error) });
             }
@@ -22635,25 +23061,25 @@ ${lines.join('\n')}`;
             // when every row fits onscreen and no vertical culling is needed.
             const rowViewport = bigWaveWindow || preparedWave.metrics?.signalCount >= 120
               ? { top: displayDiv.getBoundingClientRect().top, panel: wavePanel.getBoundingClientRect(), scrollTop: wavePanel.scrollTop } : null;
-            const projectedRows = rowViewport ? projectActiveWaveRows(renderSource, rowViewport) : renderSource;
-            WaveDrom.RenderWaveForm(0, projectedRows, 'wave-display-', false);
-            if (!displayDiv.querySelector('svg')) {
+            const projection = rowViewport && projectActiveWaveRows(renderSource, rowViewport);
+            const projectedRows = projection?.source || renderSource;
+            const svg = renderWaveSvg(displayDiv, 'wave-display-', projectedRows, projection?.shareSkin);
+            if (!svg) {
               showWaveError(waveContainer, '波形渲染失败: 未生成 SVG');
               setStatus(false, '渲染错误');
               return false;
             }
-            const svg = displayDiv.querySelector('svg');
             // Changing the viewport after measuring every label forces another SVG layout.
             svg.setAttribute('overflow', 'visible');
             svg.style.overflow = 'visible';
             svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
-            initializeActiveWaveRows(svg, renderSource, projectedRows);
+            initializeWaveRows(svg, renderSource, projectedRows);
             if (rowViewport) {
               // Apply inherited lane styles before the first SVG measurement.
               getWaveLaneGroups(svg).forEach(lane => lane.classList.add('wave-lane-interactive'));
             }
             updateActiveWaveRowCulling(svg, rowViewport);
-            alignWaveDataToCycleGrid(displayDiv, renderSource);
+            alignWaveDataToCycleGrid(displayDiv, renderSource, projection?.repeated);
             if (svg.__vwdCullingRows && svg.querySelector('[data-vwd-data-height]')) {
               delete svg.__vwdCullingRows;
               updateActiveWaveRowCulling(svg, rowViewport);
@@ -22681,7 +23107,9 @@ ${lines.join('\n')}`;
             document: activeDocument, library: activeLibrary,
             signalCount: metrics.signalCount, maxWaveLength: metrics.maxWaveLength
           };
-          if (editingWaveDocumentName) {
+          // Moving the column window doesn't change the card or the documents
+          // shared with other windows. Do not postpone an actual pending edit.
+          if (editingWaveDocumentName && !viewportOnly) {
             refreshWaveDocumentCard(editingWaveDocumentName);
             schedulePresenterDocumentSync(editingWaveDocumentName);
             scheduleScopeComparisonEditorSync(editingWaveDocumentName);
@@ -22903,7 +23331,13 @@ ${lines.join('\n')}`;
         isApplyingHistory = true;
         // Stale formatting can otherwise create a new edit and erase redo.
         cancelPendingWaveRenderWork('history-restore');
-        setEditorValue(targetContent, { clearCodeMirrorHistory: true });
+        let source = null;
+        if (entry.reason === 'data-label' && entry.patch && signalSourceMapCacheText === sourceContent) {
+          const offset = entry.patch.start;
+          const row = signalSourceMapCache?.find(item => item.start <= offset && offset < item.end);
+          source = sourceForLabelEdit(sourceContent, targetContent, row);
+        }
+        setEditorValue(targetContent, { clearCodeMirrorHistory: true, source });
         if (entry.reason === 'signal-rename') {
           syncScopeSignalRename(buildSignalSourceMap(sourceContent), buildSignalSourceMap(targetContent));
         }
@@ -24163,12 +24597,14 @@ ${lines.join('\n')}`;
         commit('blur');
       });
       editorBox.addEventListener('wheel', (event) => {
+        const mode = event.deltaMode;
         if (event.ctrlKey || event.metaKey || !event.deltaY) return;
-        const deltaScale = event.deltaMode === 1
+        const deltaScale = mode === 1
           ? 20
-          : (event.deltaMode === 2 ? Math.max(1, editorBox.clientHeight) : 1);
+          : (mode === 2 ? Math.max(1, editorBox.clientHeight) : 1);
         const maxTop = Math.max(0, editorBox.scrollHeight - editorBox.clientHeight);
-        editorBox.scrollTop = Math.max(0, Math.min(maxTop, editorBox.scrollTop + event.deltaY * deltaScale));
+        const nextTop = wheelPosition(editorBox, 'scrollTop') + event.deltaY * deltaScale;
+        setWheelPosition(editorBox, 'scrollTop', Math.max(0, Math.min(maxTop, nextTop)));
         event.preventDefault();
         event.stopPropagation();
       }, { passive: false });
@@ -24242,8 +24678,11 @@ ${lines.join('\n')}`;
       };
     }
 
-    function cloneWaveSvgForScreenshot(svg, metrics) {
-      const clone = svg.cloneNode(true);
+    function prepareWaveSvgForScreenshot(svg, metrics, temporary) {
+      // A range snapshot is disposable. Detach before embedding its shared
+      // definitions so their IDs cannot invalidate the live chart's glyphs.
+      if (temporary) svg.remove();
+      const clone = temporary ? svg : svg.cloneNode(true);
       if (svg.__vwdPreviewSkin) {
         clone.prepend(...Array.from(svg.__vwdPreviewSkin.children, element => element.cloneNode(true)));
       }
@@ -24310,9 +24749,9 @@ ${lines.join('\n')}`;
       return ink;
     }
 
-    function renderWaveSvgScreenshot(svg, suppliedMetrics) {
+    function renderWaveSvgScreenshot(svg, suppliedMetrics, temporary = false) {
       const metrics = suppliedMetrics || getWaveScreenshotMetrics(svg);
-      const clone = cloneWaveSvgForScreenshot(svg, metrics);
+      const clone = prepareWaveSvgForScreenshot(svg, metrics, temporary);
       const maxDimension = WAVE_SCREENSHOT_MAX_DIMENSION;
       const maxPixels = 32000000;
       const scale = Math.min(
@@ -24624,18 +25063,19 @@ ${lines.join('\n')}`;
       try {
         const renderSource = getWaveRenderSource(renderWindow
           ? renderWindow.source : projectShortSparseWave(source, metrics), true, true);
-        WaveDrom.RenderWaveForm(0, renderSource, prefix, false);
-        const svg = display.querySelector('svg');
+        // Export every lane, including those outside the editor's row window.
+        const projection = range && projectWaveRows(renderSource);
+        const projectedRows = projection?.source || renderSource;
+        const svg = renderWaveSvg(display, prefix, projectedRows, projection?.shareSkin);
         if (!svg) throw new Error('所选列范围未生成 SVG');
-        alignWaveDataToCycleGrid(svg, renderSource);
+        initializeWaveRows(svg, renderSource, projectedRows);
+        alignWaveDataToCycleGrid(svg, renderSource, projection?.repeated);
         window.VisualWaveDromParameters.decorate(display, snapshot.source, renderWindow);
-        return {
-          svg,
-          cleanup: function () { host.remove(); }
-        };
-      } catch (error) {
+        // Serialization finishes synchronously. PNG encoding and clipboard
+        // permission prompts no longer need the temporary document tree.
+        return renderWaveSvgScreenshot(svg, null, true);
+      } finally {
         host.remove();
-        throw error;
       }
     }
 
@@ -24725,7 +25165,6 @@ ${lines.join('\n')}`;
       button.disabled = true;
       button.classList.add('copying');
       button.title = '正在生成波形图截图';
-      let temporaryScreenshot = null;
       let screenshotStage = 'render';
       vwdDebugLog('wave-screenshot', {
         phase: 'start',
@@ -24741,13 +25180,9 @@ ${lines.join('\n')}`;
           ? lastRenderedWaveText === snapshot.content && lastRenderedParameterRevision === snapshot.parameterRevision
           : entry.renderedContent === snapshot.content && entry.renderedParameterRevision === snapshot.parameterRevision;
         const useWindow = screenshotMetrics.maxWaveLength >= 200 || screenshotMetrics.signalCount >= 120;
-        let svg = !useWindow && matchesPreview && entry.previewHost.querySelector('svg.WaveDrom');
-        if (!svg) {
-          temporaryScreenshot = renderWaveScreenshotSnapshot(snapshot, screenshotMetrics, useWindow ? screenshotRange : null);
-          svg = temporaryScreenshot.svg;
-        }
-        if (!svg) throw new Error('当前波形图未成功渲染，无法截图');
-        const renderPromise = renderWaveSvgScreenshot(svg);
+        const svg = !useWindow && matchesPreview && entry.previewHost.querySelector('svg.WaveDrom');
+        const renderPromise = svg ? renderWaveSvgScreenshot(svg)
+          : renderWaveScreenshotSnapshot(snapshot, screenshotMetrics, useWindow ? screenshotRange : null);
         const titleText = window.VisualWaveDromParameters.text(snapshot.title || documentName, snapshot.source)
           || 'VisualWaveDrom';
         const markdown = mode === 'linked-markdown' ? buildWaveMarkdownLink(titleText, deepLink) : '';
@@ -24876,9 +25311,6 @@ ${lines.join('\n')}`;
         });
         return false;
       } finally {
-        if (temporaryScreenshot && typeof temporaryScreenshot.cleanup === 'function') {
-          temporaryScreenshot.cleanup();
-        }
         delete button.dataset.copying;
         button.disabled = false;
         button.classList.remove('copying');
@@ -25435,13 +25867,13 @@ ${lines.join('\n')}`;
 
     let wavePreviewSkin = null;
 
-    function renderWavePreviewSvg(entry, display, source) {
+    function renderWaveSvg(display, prefix, source, reuseSkin) {
       // Inserting or removing duplicate skin IDs invalidates every live SVG use.
       // Keep the default skin outside the scrolling cards, including when no editor is mounted.
-      const share = Array.isArray(source.signal) && (!source.config?.skin || source.config.skin === 'default');
-      WaveDrom.RenderWaveForm(0, source, entry.prefix, share && !!wavePreviewSkin);
+      const share = !!reuseSkin && Array.isArray(source.signal) && (!source.config?.skin || source.config.skin === 'default');
+      WaveDrom.RenderWaveForm(0, source, prefix, share && !!wavePreviewSkin);
       const svg = display.querySelector('svg');
-      if (!svg) throw new Error('未生成 SVG');
+      if (!svg) return null;
       if (share && !wavePreviewSkin) {
         const style = svg.querySelector('style');
         const defs = svg.querySelector('defs');
@@ -25454,6 +25886,12 @@ ${lines.join('\n')}`;
         }
       }
       if (share) svg.__vwdPreviewSkin = wavePreviewSkin;
+      return svg;
+    }
+
+    function renderWavePreviewSvg(entry, display, source) {
+      const svg = renderWaveSvg(display, entry.prefix, source, true);
+      if (!svg) throw new Error('未生成 SVG');
       alignWaveDataToCycleGrid(svg, source);
     }
 
@@ -26257,7 +26695,7 @@ ${lines.join('\n')}`;
       const start = startPoint.matrixTransform(matrix);
       const end = endPoint.matrixTransform(matrix);
       if (culled) {
-        const height = Math.max(20, Number(drawGroup.getAttribute('data-vwd-data-height')) || 20);
+        const height = waveBandHeight(drawGroup);
         return { left: start.x, right: end.x, top: start.y - 2 * matrix.d, bottom: start.y + (height + 2) * matrix.d };
       }
       const laneRect = lane.getBoundingClientRect();
@@ -26424,22 +26862,12 @@ ${lines.join('\n')}`;
     }
 
     function findVimWaveChangeColumn(wave, fromColumn, direction, count, maxColumn) {
-      let current = fromColumn;
-      for (let step = 0; step < count; step++) {
-        let found = -1;
-        if (direction > 0) {
-          for (let i = current + 1; i <= maxColumn; i++) {
-            if (i < wave.length && wave[i] !== '.') { found = i; break; }
-          }
-          current = found >= 0 ? found : maxColumn;
-        } else {
-          for (let i = current - 1; i >= 0; i--) {
-            if (i < wave.length && wave[i] !== '.') { found = i; break; }
-          }
-          current = found >= 0 ? found : 0;
-        }
+      const last = Math.min(maxColumn, wave.length - 1);
+      const first = direction > 0 ? fromColumn + 1 : Math.min(last, fromColumn - 1);
+      for (let col = first; col >= 0 && col <= last; col += direction) {
+        if (wave[col] !== '.' && --count === 0) return col;
       }
-      return current;
+      return direction > 0 ? maxColumn : 0;
     }
 
     function findVimWaveSegmentEndColumn(wave, fromColumn, count, maxColumn) {
@@ -26465,7 +26893,7 @@ ${lines.join('\n')}`;
         return Math.max(start, Math.min(limit, Math.max(0, text.length - 1)));
       };
 
-      for (let step = 0; step < count; step++) {
+      for (let step = 0; step < count && current < limit; step++) {
         const segmentStart = findSegmentStart(current);
         const segmentEnd = segmentStart >= 0 ? findSegmentEnd(segmentStart) : -1;
         if (segmentEnd > current) {
@@ -26505,12 +26933,17 @@ ${lines.join('\n')}`;
       else if (direction === 'down') row = Math.min(sourceMap.length - 1, row + steps);
       else if (direction === 'left') col = Math.max(0, col - steps);
       else if (direction === 'right') col = Math.min(maxColumn, col + steps);
-      else if (direction === 'next-change') {
-        col = findVimWaveChangeColumn(sourceMap[row].signal.wave || '', col, 1, steps, maxColumn);
-      } else if (direction === 'previous-change') {
-        col = findVimWaveChangeColumn(sourceMap[row].signal.wave || '', col, -1, steps, maxColumn);
-      } else if (direction === 'end-change') {
-        col = findVimWaveSegmentEndColumn(sourceMap[row].signal.wave || '', col, steps, maxColumn);
+      else {
+        const signal = sourceMap[row].signal;
+        const api = getBigWaveApi();
+        const points = api?.sparsePointData(signal);
+        if (points) {
+          col = api.sparseMotionColumn(points, col, direction, steps, maxColumn);
+        } else if (direction === 'end-change') {
+          col = findVimWaveSegmentEndColumn(signal.wave || '', col, steps, maxColumn);
+        } else if (direction === 'next-change' || direction === 'previous-change') {
+          col = findVimWaveChangeColumn(signal.wave || '', col, direction === 'next-change' ? 1 : -1, steps, maxColumn);
+        }
       }
 
       setVimSelectionHead(row, col, extend);
@@ -26590,36 +27023,21 @@ ${lines.join('\n')}`;
         ? selectedBlock.endRow - selectedBlock.startRow + 1
         : 1;
       const actionLabel = state.mode === 'replace' ? 'Vim 连续替换' : 'Vim 替换';
-      const changed = rowCount > 1
+      if (!canGenerateWaveCells(length * rowCount)) return false;
+      const replacement = buildWaveSelectionReplacement(char, length);
+      const options = { acceptUnchanged: true };
+      const accepted = rowCount > 1
         ? applyWaveRowsReplacement(
           targetRow,
           start,
-          Array.from({ length: rowCount }, () => ({
-            text: buildWaveSelectionReplacement(char, length),
-            dataSlots: []
-          })),
-          actionLabel
+          Array.from({ length: rowCount }, () => ({ text: replacement, dataSlots: [] })),
+          actionLabel,
+          options
         )
-        : applyWaveRangeReplacement(
-          targetRow,
-          start,
-          buildWaveSelectionReplacement(char, length),
-          actionLabel
-        );
+        : applyWaveRangeReplacement(targetRow, start, replacement, actionLabel, options);
+      if (!accepted) return false;
       resetVimVisualAnchors();
       if (state.mode === 'visual') vimController.setMode('normal');
-      if (!changed) {
-        if (state.mode !== 'replace') {
-          setSelectedSignal(targetRow, start);
-          refreshVimWaveSelection();
-          return true;
-        }
-        selectWavePaintChar(char);
-        setSelectedSignal(targetRow, start + length);
-        refreshVimWaveSelection();
-        setStatus(true, 'REPLACE：波形未变化，光标已前进');
-        return true;
-      }
       if (state.mode === 'replace') {
         selectWavePaintChar(char);
         setSelectedSignal(targetRow, start + length);
@@ -26640,12 +27058,13 @@ ${lines.join('\n')}`;
       let sourceMap = [];
       try { sourceMap = getValidatedSignalSourceMap(editor.value); } catch (_e) { return false; }
       const entry = sourceMap[selectedSignalIndex];
-      if (!entry || !canEditWaveCells(entry.signal)) return false;
+      if (!entry) return false;
 
       const text = editor.value;
       const wave = entry.signal.wave || '';
       const insertCol = Math.max(0, Math.floor(selectedWaveColumnIndex));
       const length = Math.max(1, Math.floor(count || 1));
+      if (!canEditWaveCells(entry.signal, insertCol, length)) return false;
       const insertion = String(char).repeat(length);
       const paddedWave = insertCol > wave.length
         ? wave.padEnd(insertCol, EMPTY_WAVE_FILL_CHAR)
@@ -26895,9 +27314,10 @@ ${lines.join('\n')}`;
     function getSignalNodeIds(signals) {
       const ids = new Set();
       flattenSignals(signals || []).forEach((signal) => {
-        String(signal.node || '').split('').forEach((char) => {
-          if (char !== '.') ids.add(char);
-        });
+        const node = String(signal.node || '');
+        for (let i = 0; i < node.length; i++) {
+          if (node[i] !== '.') ids.add(node[i]);
+        }
       });
       return ids;
     }
@@ -28646,7 +29066,12 @@ ${lines.join('\n')}`;
         }, 110);
       }
       wavePanel.addEventListener('wheel', handleWavePanelWheelPaging, { passive: false });
-      wavePanel.addEventListener('pointerdown', cancelWavePanelWheelScroll, { capture: true, passive: true });
+      wavePanel.addEventListener('pointerdown', event => {
+        cancelWavePanelWheelScroll();
+        bigWaveViewportState.wheelStart = null;
+        wheelPositions.scrollLeft.delete(waveHorizontalScroller(event.target));
+        wheelPositions.scrollTop.delete(event.target);
+      }, { capture: true, passive: true });
       wavePanel.addEventListener('keydown', (event) => {
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) cancelWavePanelWheelScroll();
       }, true);
@@ -29185,7 +29610,10 @@ ${lines.join('\n')}`;
       prepareClipboardTarget,
       clipboardEventTarget,
       historyShortcut: (event) => isUndoShortcut(event) ? 'undo' : isRedoShortcut(event) ? 'redo' : '',
-      currentSource: () => JSON.parse(editor.value || '{}'),
+      currentSource: () => {
+        const text = editor.value;
+        return (jsonDocumentSourceText === text && jsonDocumentSource) || JSON.parse(text || '{}');
+      },
       status: (message) => setStatus(false, message),
       download: downloadBlobFile,
       tomlExportService: () => waveLibraryServerMode,

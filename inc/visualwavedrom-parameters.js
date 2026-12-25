@@ -2,6 +2,7 @@
   'use strict';
   const tokenPattern = new RegExp(global.VisualWaveDromBigData?.parameterToken ||
     /\{((?=[^{}]*(?:\$|:\s*(?:noTrans|noCalc)\b))\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/, 'g');
+  const hasParameterToken = new RegExp(tokenPattern.source);
   const parameterValuePattern = /\{(\s*(?:[$+\-.\d(]|(?:max|min)\s*\()[^{}]*)\}/g;
   const variablePattern = /\$[^{}\s$(),]+/g;
   const dataTokenPattern = new RegExp('(?:' + tokenPattern.source + '|\\S)+', 'g');
@@ -502,7 +503,9 @@
     });
   }
   function mayHaveExpression(value) {
-    return typeof value === 'string' && (value.includes('$') || value.includes(':'));
+    // A bus value like "12:3" must not trigger parameter lookup on every
+    // mouseover. Test the same syntax as replacement without sharing lastIndex.
+    return typeof value === 'string' && value.includes('{') && hasParameterToken.test(value);
   }
   // Keep whole numbers on the BigInt path. Fractions are reduced between
   // operations, so a decimal operand cannot round a large integer or hide a zero.
@@ -766,10 +769,11 @@
       if (indices.has(value)) row = indices.get(value);
       let next = value;
       if (Array.isArray(value)) {
-        // Numeric sample arrays need no property-name list or recursive calls.
+        // Most samples and bus labels are literals. Only expressions and
+        // nested objects (including styled labels) need a recursive visit.
         for (let index = 0; index < value.length; index += 1) {
           const raw = value[index];
-          if (raw == null || typeof raw !== 'string' && typeof raw !== 'object') continue;
+          if (typeof raw === 'string' ? !raw.includes('{') : raw == null || typeof raw !== 'object') continue;
           const result = visit(raw, calculate ? path.concat(index) : path, row);
           if (result !== raw) {
             if (next === value) next = value.slice();
@@ -803,7 +807,8 @@
   function decorateText(node, raw, source, options) {
     if (!node) return;
     const previous = textDecorations.get(node);
-    if (!mayHaveExpression(raw) && !previous && !node.hasAttribute('data-parameter-hint') && !node.hasAttribute('data-parameter-references')) return;
+    const parameterized = mayHaveExpression(raw);
+    if (!parameterized && !previous && !node.hasAttribute('data-parameter-hint') && !node.hasAttribute('data-parameter-references')) return;
     if (node.matches('input, textarea, .editing') || node.querySelector('textarea, input')) return;
     applyReferenceHighlight(node);
     const wholeLabel = !!(options && options.wholeLabel);
@@ -811,11 +816,18 @@
     if (previous && previous.raw === raw && previous.source === source && previous.content === content && previous.generation === generation
       && previous.wholeLabel === wholeLabel
       && previous.spans.every((span) => node.contains(span))) return;
+    node.querySelectorAll('[data-parameter-negative]').forEach((span) => span.replaceWith(...span.childNodes));
+    if (!parameterized) {
+      delete node.dataset.parameterHint;
+      delete node.dataset.parameterReferences;
+      textDecorations.delete(node);
+      applyReferenceHighlight(node);
+      return;
+    }
     const hint = details(raw, source), references = JSON.stringify(referenceKeys(referenceNames(raw), source));
     if (node.dataset.parameterHint !== hint) node.dataset.parameterHint = hint;
     if (node.dataset.parameterReferences !== references) node.dataset.parameterReferences = references;
     applyReferenceHighlight(node);
-    node.querySelectorAll('[data-parameter-negative]').forEach((span) => span.replaceWith(...span.childNodes));
     const ranges = [], spans = [];
     let end = 0, rendered = '';
     const value = typeof raw === 'string' ? raw : '';

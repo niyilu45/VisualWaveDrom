@@ -19,7 +19,8 @@ func operationsPath(tempDir string) string {
 }
 
 func openOperations(tempDir string) (*libraryDB, error) {
-	db, err := newSQLiteStore().open(operationsPath(tempDir), true)
+	path := operationsPath(tempDir)
+	db, err := newSQLiteStore().open(path, true)
 	if err != nil {
 		return nil, err
 	}
@@ -27,6 +28,13 @@ func openOperations(tempDir string) (*libraryDB, error) {
 		// Larger pages reduce mounted-drive round trips for large drafts.
 		// This has no effect on existing databases without a VACUUM.
 		_, _ = db.Exec("PRAGMA page_size=32768")
+	}
+	// Configure only empty stores here. Existing stores need a guarded VACUUM.
+	if info, e := os.Stat(path); e == nil && info.Size() == 0 {
+		if _, err = db.Exec("PRAGMA auto_vacuum=FULL"); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=DELETE;
 CREATE TABLE IF NOT EXISTS operation_records (
@@ -98,8 +106,6 @@ func (s *service) deleteOperationSession() error {
 	if _, err = tx.Exec("DELETE FROM undo_snapshots WHERE session=?", filepath.Base(s.workingDir)); err != nil {
 		return err
 	}
-	// Freed SQLite pages are reused by subsequent sessions; no expensive VACUUM
-	// or full-file rewrite is needed on every exit.
 	return tx.Commit()
 }
 
