@@ -228,6 +228,13 @@ svg text.parameter-reference-highlight tspan { paint-order: stroke fill; stroke:
 .parameter-compare-message { flex: 0 0 auto; max-height: 84px; overflow: auto; padding: 8px 20px; color: var(--warning); font-size: .82rem; overflow-wrap: anywhere; }
 .parameter-compare-message:empty { display: none; }
 .parameter-compare-footer { flex: 0 0 auto; align-items: center; flex-wrap: wrap; gap: 8px; }
+.parameter-compare-footer .modal-btn:disabled {
+  color: var(--text-muted);
+  background: var(--surface);
+  border-color: var(--border);
+  cursor: default;
+  transition: none;
+}
 .parameter-compare-footer > span { margin-right: auto; font-size: .82rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 @media (max-width: 700px) {
   .parameter-compare-controls { gap: 6px; padding: 12px 10px 4px; }

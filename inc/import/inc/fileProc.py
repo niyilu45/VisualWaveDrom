@@ -11,6 +11,8 @@ import os
 import re
 import sys
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
+from operator import itemgetter
 
 
 # Custom functions only need to parse a file into:
@@ -54,13 +56,23 @@ def _read_text(file_path, options):
         raise FileProcError("cannot read source file: %s" % error)
 
 
+_SPACED_COMPLEX = re.compile(r"\([+\-0-9.eE\s]*[iIjJ]\s*\)")
+
+
+def _split_whitespace(line):
+    # Keep a parenthesized complex sample together, including after an index.
+    if "(" in line:
+        line = _SPACED_COMPLEX.sub(lambda match: "".join(match.group().split()), line)
+    return line.split()
+
+
 def _split_line(line, delimiter):
     if delimiter in ("comma", "csv", ","):
         return next(csv.reader([line], delimiter=","))
     if delimiter in ("tab", "tsv", "\\t", "\t"):
         return next(csv.reader([line], delimiter="\t"))
     if delimiter in ("space", "whitespace"):
-        return re.split(r"\s+", line.strip())
+        return _split_whitespace(line)
     if delimiter not in ("", "auto", None):
         delimiter_text = str(delimiter)
         if len(delimiter_text) != 1:
@@ -70,7 +82,7 @@ def _split_line(line, delimiter):
         return next(csv.reader([line], delimiter="\t"))
     if "," in line:
         return next(csv.reader([line], delimiter=","))
-    return re.split(r"\s+", line.strip())
+    return _split_whitespace(line)
 
 
 def _data_rows(text, options):
@@ -78,19 +90,23 @@ def _data_rows(text, options):
     prefixes = options.get("commentPrefixes", ["#", "//"])
     if not isinstance(prefixes, list):
         raise FileProcError("commentPrefixes must be an array")
-    prefixes = [str(item) for item in prefixes if str(item)]
+    prefixes = tuple(str(item) for item in prefixes if str(item))
     skip_rows = _positive_int(options.get("skipRows"), "skipRows", 0)
-    rows = []
+    found = False
     skipped = 0
-    for line_number, raw_line in enumerate(text.splitlines(), 1):
+    # Avoid holding millions of split strings and column lists alongside
+    # the points. Retain splitlines semantics for less common separators.
+    lines = (text.splitlines() if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text)
+             else io.StringIO(text, newline=None))
+    for line_number, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
-        if not line or any(line.startswith(prefix) for prefix in prefixes):
+        if not line or line.startswith(prefixes):
             continue
         if skipped < skip_rows:
             skipped += 1
             continue
         try:
-            columns = [str(value).strip() for value in _split_line(raw_line, delimiter)]
+            columns = [value.strip() for value in _split_line(raw_line.rstrip("\r\n"), delimiter)]
         except (csv.Error, StopIteration) as error:
             raise FileProcError("line %d cannot be parsed: %s" % (line_number, error))
         if not columns or (len(columns) == 1 and columns[0] == ""):
@@ -100,10 +116,10 @@ def _data_rows(text, options):
                 "line %d has more than four columns; quote delimiters inside data values"
                 % line_number
             )
-        rows.append((line_number, columns))
-    if not rows:
+        found = True
+        yield line_number, columns
+    if not found:
         raise FileProcError("source file contains no data rows")
-    return rows
 
 
 def _parse_index(value, line_number):
@@ -199,17 +215,18 @@ def _value_from_columns(columns, line_number):
     )
 
 
-def parse_index_data(file_path, options=None):
+def parse_index_data(file_path, options=None, stream_arrays=False):
     opts = dict(options or {})
     rows = _data_rows(_read_text(file_path, opts), opts)
     max_columns = _positive_int(opts.get("maxColumns"), "maxColumns", 10000000)
     if max_columns < 1:
         raise FileProcError("maxColumns must be at least 1")
-    if len(rows) > max_columns:
-        raise FileProcError("source file exceeds maxColumns")
     forced_has_index = _boolean_option(opts, "hasIndex")
-    column_counts = set(len(columns) for _, columns in rows)
     if forced_has_index is None:
+        rows = list(rows)
+        if len(rows) > max_columns:
+            raise FileProcError("source file exceeds maxColumns")
+        column_counts = set(len(columns) for _, columns in rows)
         has_single_column = 1 in column_counts
         has_index_column = any(count >= 2 for count in column_counts)
         if has_single_column and has_index_column:
@@ -217,13 +234,32 @@ def parse_index_data(file_path, options=None):
     else:
         has_index_column = forced_has_index
 
+    allow_arrays = forced_has_index is True and opts.get("groupRepeatedSequence") is True
+    records = _index_records(rows, max_columns, has_index_column, allow_arrays)
+    if allow_arrays and stream_arrays:
+        return {"indexedRows": records, "explicitIndex": True}
     points = []
     repeated_index = False
-    if has_index_column:
-        allow_arrays = forced_has_index is True and opts.get("groupRepeatedSequence") is True
-        previous_index = -1
-        for line_number, columns in rows:
-            index = _parse_index(columns[0], line_number)
+    for index, value, line_number in records:
+        if points and points[-1]["index"] == index:
+            repeated_index = True
+        points.append({"index": index, "value": value, "lineNumber": line_number})
+    return {
+        "points": points,
+        "explicitIndex": has_index_column,
+        "sourceRowCount": len(points),
+        "repeatedIndex": repeated_index
+    }
+
+
+def _index_records(rows, max_columns, has_index_column, allow_arrays):
+    previous_index, previous_token = -1, None
+    for ordinal, (line_number, columns) in enumerate(rows):
+        if ordinal >= max_columns:
+            raise FileProcError("source file exceeds maxColumns")
+        if has_index_column:
+            token = columns[0]
+            index = previous_index if token == previous_token else _parse_index(token, line_number)
             if index >= max_columns:
                 raise FileProcError(
                     "line %d sequence number exceeds maxColumns" % line_number
@@ -233,45 +269,28 @@ def parse_index_data(file_path, options=None):
                     "line %d: sequence number %d must be %s %d"
                     % (line_number, index, "at least" if allow_arrays else "greater than", previous_index)
                 )
-            repeated_index = repeated_index or index == previous_index
-            previous_index = index
+            previous_index, previous_token = index, token
             if len(columns) < 2:
                 raise FileProcError(
                     "line %d needs a data column after the sequence number" % line_number
                 )
-            points.append({
-                "index": index,
-                "value": _value_from_columns(columns[1:], line_number),
-                "lineNumber": line_number
-            })
-    else:
-        points = [
-            {
-                "index": index,
-                "value": _value_from_columns(columns, line_number),
-                "lineNumber": line_number
-            }
-            for index, (line_number, columns) in enumerate(rows)
-        ]
-
-    return {
-        "points": points,
-        "explicitIndex": has_index_column,
-        "sourceRowCount": len(rows),
-        "repeatedIndex": repeated_index
-    }
+            value = columns[1] if len(columns) == 2 else _value_from_columns(columns[1:], line_number)
+        else:
+            index = ordinal
+            value = _value_from_columns(columns, line_number)
+        yield index, value, line_number
 
 
-def parse_csv_index_data(file_path, options=None):
+def parse_csv_index_data(file_path, options=None, stream_arrays=False):
     opts = dict(options or {})
     opts["delimiter"] = "comma"
-    return parse_index_data(file_path, opts)
+    return parse_index_data(file_path, opts, stream_arrays)
 
 
-def parse_tsv_index_data(file_path, options=None):
+def parse_tsv_index_data(file_path, options=None, stream_arrays=False):
     opts = dict(options or {})
     opts["delimiter"] = "tab"
-    return parse_index_data(file_path, opts)
+    return parse_index_data(file_path, opts, stream_arrays)
 
 
 def parse_single_column(file_path, options=None):
@@ -591,6 +610,9 @@ def _validated_points(parsed_signal, options):
             )
         previous_index = index
         value = point.get("value", "")
+        if isinstance(value, str) and "value" in point:
+            normalized.append(point)
+            continue
         if isinstance(value, dict):
             if "real" not in value or "imag" not in value:
                 raise FileProcError(
@@ -648,12 +670,17 @@ def _complex_components(value, npy_data=False):
             return "x" if npy_data and raw == "x" else _normalized_number_text(raw)
         return (component("real"), component("imag"))
     raw = str(value).strip()
+    # Plain scalar channels do not need pair matching or whitespace normalization.
+    if not raw or raw[-1] not in "iIjJ)]":
+        return None
     pair_match = _PAIR_PATTERN.match(raw)
     if pair_match:
         return (
             _normalized_number_text(pair_match.group(1)),
             _normalized_number_text(pair_match.group(2))
         )
+    if raw.startswith("(") and raw.endswith(")"):
+        raw = raw[1:-1]
     normalized = re.sub(r"\s+", "", raw)
     normalized = normalized.replace("I", "j").replace("i", "j").replace("J", "j")
     if (
@@ -716,7 +743,12 @@ def _complete_scalar_signal(parsed_signal, points, options):
 
     numeric_values = []
     all_numeric = True
+    previous_raw = None
     for point in points:
+        if numeric_values and point["value"] == previous_raw:
+            numeric_values.append(numeric_values[-1])
+            continue
+        previous_raw = point["value"]
         try:
             if opts.get("npyData") and re.match(r"^[+-]?\d+$", str(point["value"])) and abs(int(point["value"])) > 9007199254740991:
                 raise ValueError("retain large NPY integers as exact data labels")
@@ -741,7 +773,11 @@ def _complete_scalar_signal(parsed_signal, points, options):
         indices, values = [], []
         has_data = False
         previous = None
+        previous_raw = None
         for i, point in enumerate(points):
+            if point["value"] == previous_raw:
+                continue
+            previous_raw = point["value"]
             token, label = _normalize_value(point["value"], opts)
             token = token.lower()
             if token not in DATA_SYMBOLS and token not in "01xz":
@@ -837,40 +873,58 @@ def _complete_scalar_signal(parsed_signal, points, options):
 
 
 def _complete_indexed_array(parsed_signal, options):
-    points = parsed_signal["points"]
+    # Store each timestamp once, not a point dictionary per element. Only
+    # materialize the channel currently going through scalar/IQ completion.
+    records = parsed_signal.get("indexedRows")
+    if records is None:
+        records = ((p["index"], p["value"], p.get("lineNumber")) for p in parsed_signal["points"])
+    indices = []
     elements = None
-    start = 0
-    while start < len(points):
-        index = points[start]["index"]
-        end = start + 1
-        while end < len(points) and points[end]["index"] == index:
-            end += 1
-        size = end - start
+    for index, group in groupby(records, itemgetter(0)):
+        block = list(group)
+        size = len(block)
         if elements is None:
             elements = [[] for _ in range(size)]
         elif size != len(elements):
             raise FileProcError(
                 "line %d: sequence %d has %d array elements; expected %d (from sequence %d)"
-                % (points[start]["lineNumber"], index, size, len(elements), points[0]["index"])
+                % (block[0][2], index, size, len(elements), indices[0])
             )
-        for offset in range(size):
-            elements[offset].append(points[start + offset])
-        start = end
+        indices.append(index)
+        for column, record in zip(elements, block):
+            column.append(record[1])
 
-    complex_detected = bool(parsed_signal.get("complexType")) or any(_complex_components(point["value"]) is not None for point in points)
     component_base = dict(parsed_signal, repeatedIndex=False)
+    component_base.pop("indexedRows", None)
+    return _complete_columns(component_base, options, indices, elements)
+
+
+def _complete_columns(component_base, options, indices, elements, convert=None):
+    def channel(values):
+        if convert:
+            values = map(convert, values)
+        return dict(component_base, points=[
+            {"index": index, "value": value} for index, value in zip(indices, values)
+        ])
+
+    if len(elements) == 1:
+        return complete_previous_value(channel(elements[0]), options)
+    complex_detected = bool(component_base.get("complexType")) or (not component_base.get("npyData") and any(
+        _complex_components(value, options.get("npyData")) is not None
+        for column in elements for value in column
+    ))
     element_options = dict(options, arrayElement=True)
     completed = [
-        complete_previous_value(dict(component_base, points=element), element_options, complex_detected)
+        complete_previous_value(channel(element), element_options, complex_detected)
         for element in elements
     ]
     return {
         "arrayElements": completed,
         "complexDetected": complex_detected,
-        "pointCount": len(elements[0]),
-        "firstIndex": points[0]["index"],
-        "lastIndex": points[-1]["index"],
-        "explicitIndex": bool(parsed_signal.get("explicitIndex"))
+        "pointCount": len(indices),
+        "firstIndex": indices[0],
+        "lastIndex": indices[-1],
+        "explicitIndex": bool(component_base.get("explicitIndex"))
     }
 
 
@@ -880,18 +934,21 @@ def complete_previous_value(parsed_signal, options=None, force_complex=False):
         opts["npyData"] = True
         opts["valueMode"] = "data"
     force_complex = force_complex or bool(parsed_signal.get("complexType"))
-    if isinstance(parsed_signal, dict) and parsed_signal.get("repeatedIndex"):
+    if isinstance(parsed_signal, dict) and (parsed_signal.get("repeatedIndex") or "indexedRows" in parsed_signal):
         return _complete_indexed_array(parsed_signal, opts)
     points = _validated_points(parsed_signal, opts)
-    detected_components = []
-    complex_detected = force_complex
-    for point in points:
-        components = _complex_components(point["value"], opts.get("npyData"))
+    detected_components = [] if force_complex else None
+    npy_data = opts.get("npyData")
+    for index, point in enumerate(points):
+        components = _complex_components(point["value"], npy_data)
+        if detected_components is None:
+            if components is None:
+                continue
+            # A complex sample can occur after a real-only prefix.
+            detected_components = [None] * index
         detected_components.append(components)
-        if components is not None:
-            complex_detected = True
 
-    if not complex_detected:
+    if detected_components is None:
         result = _complete_scalar_signal(parsed_signal, points, opts)
         result["complexDetected"] = False
         return result
@@ -971,6 +1028,18 @@ def _normalized_path(value):
     return os.path.normcase(os.path.realpath(os.path.abspath(value)))
 
 
+def _required_file_prefix(pattern):
+    # Keep Python re authoritative. Only bucket a literal run after ^ when
+    # no branch, flag or quantifier can make part of that prefix optional.
+    text = pattern.pattern
+    if "|" in text or pattern.flags & (re.I | re.M | re.X):
+        return ""
+    match = re.match(r"\^([\w -]+)", text)
+    if not match or text[match.end():match.end() + 1] in ("?", "*", "{"):
+        return ""
+    return match.group(1)
+
+
 def _search_python_regex(payload):
     if not isinstance(payload, dict):
         raise FileProcError("regex search input must be an object")
@@ -986,8 +1055,18 @@ def _search_python_regex(payload):
     if max_visited < 1 or max_matches < 1:
         raise FileProcError("regex search limits must be positive")
 
-    rules = []
-    matches = {}
+    # Resolve each folder once for this scan, not once per expanded rule.
+    resolved_paths = {}
+
+    def search_folder(value):
+        raw_path = str(value or "")
+        if raw_path not in resolved_paths:
+            resolved_paths[raw_path] = _normalized_path(raw_path)
+        return resolved_paths[raw_path]
+
+    matches = []
+    shared = {}
+    folders = {}
     for position, raw_rule in enumerate(raw_rules):
         if not isinstance(raw_rule, dict):
             raise FileProcError("regex search rule %d must be an object" % position)
@@ -995,10 +1074,14 @@ def _search_python_regex(payload):
             entry_index = int(raw_rule.get("entryIndex"))
         except (TypeError, ValueError):
             raise FileProcError("regex search rule %d has an invalid entryIndex" % position)
-        search_path = _normalized_path(str(raw_rule.get("searchPath") or ""))
+        search_path = search_folder(raw_rule.get("searchPath"))
         pattern_text = raw_rule.get("pattern")
         if not isinstance(pattern_text, str):
             raise FileProcError("regex search rule %d pattern must be a string" % position)
+        key = (search_path, pattern_text)
+        if key in shared:
+            matches.append({"entryIndex": entry_index, "paths": shared[key]})
+            continue
         try:
             pattern = re.compile(pattern_text)
         except re.error as error:
@@ -1006,20 +1089,17 @@ def _search_python_regex(payload):
                 "paths[%d].grepKeys is invalid Python re syntax: %s"
                 % (entry_index, error)
             )
-        rules.append({
-            "entryIndex": entry_index,
-            "searchPath": search_path,
-            "pattern": pattern
-        })
-        matches[entry_index] = []
+        paths = shared[key] = []
+        matches.append({"entryIndex": entry_index, "paths": paths})
+        prefix = _required_file_prefix(pattern)
+        lengths = folders.setdefault(search_path, {})
+        buckets = lengths.setdefault(len(prefix), {})
+        buckets.setdefault(prefix, []).append((entry_index, pattern, paths))
 
     visited = 0
     for raw_root in raw_roots:
-        scan_root = _normalized_path(str(raw_root or ""))
-        active_rules = [
-            rule for rule in rules
-            if rule["searchPath"] == scan_root
-        ]
+        scan_root = search_folder(raw_root)
+        lengths = folders.get(scan_root, {})
         try:
             with os.scandir(scan_root) as directory_entries:
                 for directory_entry in directory_entries:
@@ -1032,25 +1112,22 @@ def _search_python_regex(payload):
                         raise FileProcError(
                             "search folders contain more than %d files" % max_visited
                         )
-                    for rule in active_rules:
-                        if rule["pattern"].search(file_name) is None:
-                            continue
-                        rule_matches = matches[rule["entryIndex"]]
-                        if len(rule_matches) >= max_matches:
-                            raise FileProcError(
-                                "paths[%d] matched more than %d files"
-                                % (rule["entryIndex"], max_matches)
-                            )
-                        rule_matches.append(source_path)
+                    for length, buckets in lengths.items():
+                        for index, pattern, paths in buckets.get(file_name[:length], ()):
+                            if pattern.search(file_name) is None:
+                                continue
+                            if len(paths) >= max_matches:
+                                raise FileProcError(
+                                    "paths[%d] matched more than %d files"
+                                    % (index, max_matches)
+                                )
+                            paths.append(source_path)
         except OSError as error:
             raise FileProcError("cannot search folder: %s" % error)
 
     return {
         "visitedFiles": visited,
-        "matches": [
-            {"entryIndex": rule["entryIndex"], "paths": matches[rule["entryIndex"]]}
-            for rule in rules
-        ]
+        "matches": matches
     }
 
 
@@ -1058,7 +1135,7 @@ def _parse_args(argv):
     parser = argparse.ArgumentParser(description="VisualWaveDrom row waveform file parser")
     parser.add_argument(
         "--mode",
-        choices=("parse", "regex-search", "session"),
+        choices=("parse", "regex-search", "session", "batch"),
         default="parse",
         help="operation mode"
     )
@@ -1082,7 +1159,27 @@ def _run_file_parser(parser_name, file_path, options):
         )
     if not isinstance(options, dict):
         raise FileProcError("options-json must contain an object")
-    parsed_signal = parser_function(file_path, options)
+    result = _parse_and_complete(parser_function, file_path, options)
+    if not result.get("npyPreview"):
+        result["parser"] = parser_name
+        result["completion"] = "complete_previous_value"
+    return result
+
+
+def _parse_and_complete(parser_function, file_path, options):
+    if parser_function is parse_npy_data:
+        from npyProc import ArrayLengthError, open_columns, scalar_value
+        try:
+            with open_columns(file_path, options) as (indices, elements, complex_type):
+                base = {"explicitIndex": bool(options.get("hasIndex")),
+                        "complexType": complex_type, "npyData": True}
+                return _complete_columns(base, options, indices, elements, scalar_value)
+        except (ValueError, ArrayLengthError) as error:
+            raise FileProcError(str(error))
+    if parser_function in (parse_index_data, parse_csv_index_data, parse_tsv_index_data):
+        parsed_signal = parser_function(file_path, options, stream_arrays=True)
+    else:
+        parsed_signal = parser_function(file_path, options)
     if parsed_signal.get("npyPreview"):
         return parsed_signal
     if parsed_signal.get("tableDetected"):
@@ -1098,7 +1195,7 @@ def _run_file_parser(parser_name, file_path, options):
             completed_signals.append(completed)
             if completed.get("complexDetected"):
                 complex_signal_names.append(signal_name)
-        result = {
+        return {
             "tableDetected": True,
             "headerRow": parsed_signal.get("headerRow"),
             "pointCount": parsed_signal.get("sourceRowCount", 0),
@@ -1108,11 +1205,28 @@ def _run_file_parser(parser_name, file_path, options):
             "complexSignalNames": complex_signal_names,
             "signals": completed_signals
         }
-    else:
-        result = complete_previous_value(parsed_signal, options)
-    result["parser"] = parser_name
-    result["completion"] = "complete_previous_value"
-    return result
+    return complete_previous_value(parsed_signal, options)
+
+
+def _parse_batch_line(raw):
+    # A worker reuses only the interpreter. File contents and array mappings
+    # belong to this request and must not be cached across independent files.
+    request = json.loads(raw.decode("utf-8"))
+    result = _run_file_parser(request.get("parser"), request.get("file"), request.get("options", {}))
+    return json.dumps({"ok": True, "result": result}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _run_parser_batch():
+    for raw in sys.stdin.buffer:
+        try:
+            response = _parse_batch_line(raw)
+        except Exception as error:
+            response = json.dumps({"ok": False, "error": "fileProc: " + str(error)}).encode("ascii")
+        sys.stdout.buffer.write(response)
+        sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+        del response
+    return 0
 
 
 def _run_parser_session():
@@ -1152,6 +1266,8 @@ def _run_parser_session():
 
 def main(argv=None):
     args = _parse_args(argv)
+    if args.mode == "batch":
+        return _run_parser_batch()
     if args.mode == "session":
         return _run_parser_session()
     if args.mode == "regex-search":

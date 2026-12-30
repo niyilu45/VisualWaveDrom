@@ -14,6 +14,60 @@ import (
 	"time"
 )
 
+func TestCollectionImportRowResponse(t *testing.T) {
+	updates := make([]map[string]any, 12)
+	for i := range updates {
+		updates[i] = map[string]any{
+			"signal": fmt.Sprintf("通道\n%d", i),
+			"wave":   strings.Repeat("=", 7000),
+			"data":   []string{"a\nb", "引号\"\\", "18446744073709551615"},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		rows int
+		opt  bool
+		want string
+	}{
+		{"old client", 12, false, ""},
+		{"small", 2, true, ""},
+		{"stream", 12, true, "12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{"ok": true, "updates": updates[:tc.rows], "note": "first\nsecond"}
+			want, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "/api/import-wave-collection", nil)
+			if tc.opt {
+				req.Header.Set("X-VWD-Import-Rows", "1")
+			}
+			rec := httptest.NewRecorder()
+			sendCollectionImport(rec, req, payload)
+			if rec.Code != http.StatusOK || rec.Header().Get("X-VWD-Import-Rows") != tc.want {
+				t.Fatalf("unexpected response: %d %v", rec.Code, rec.Header())
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := json.Marshal(decoded); string(got) != string(want) {
+				t.Fatal("response changed metadata or signal data")
+			}
+			if tc.want != "" {
+				lines := strings.Split(strings.TrimSuffix(rec.Body.String(), "\n"), "\n")
+				if len(lines) != tc.rows+2 || !strings.HasSuffix(lines[0], `,"updates":[`) || lines[len(lines)-1] != "]}" {
+					t.Fatal("incorrect row boundaries")
+				}
+				for i, line := range lines[1 : len(lines)-1] {
+					row, _ := json.Marshal(updates[i])
+					if (i > 0) != strings.HasPrefix(line, ",") || strings.TrimPrefix(line, ",") != string(row) {
+						t.Fatalf("unexpected row %d", i)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestTableHeaderAndPreviewPreserveColumns(t *testing.T) {
 	rule := effectiveCollectionPresetPath(collectionRuleConfig{ImportMode: "table"}, collectionRuleConfig{})
 	match := collectionFileMatch{FileName: "capture.tsv"}
@@ -94,6 +148,21 @@ func TestComplexHintRequiresNumericLiteral(t *testing.T) {
 
 func TestCollectionPresetUsePersistsAcrossServiceInstances(t *testing.T) {
 	directory := t.TempDir()
+	checkRecordCount := func(want int) {
+		t.Helper()
+		db, err := openOperations(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM operation_records WHERE key GLOB 'collection-preset-use:*'").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != want {
+			t.Fatalf("got %d collection records, want %d", count, want)
+		}
+	}
 	call := func(action, library, wave string, state *collectionPresetUse, last bool) struct {
 		State  *collectionPresetUse `json:"state"`
 		Scoped bool                 `json:"scoped"`
@@ -119,11 +188,29 @@ func TestCollectionPresetUsePersistsAcrossServiceInstances(t *testing.T) {
 	second := &collectionPresetUse{PresetPath: "b.json", PresetText: `{"paths":[]}`, Variables: map[string]string{"run": "3"}}
 	call("remember-use", "library-a", "wave-a", first, true)
 	call("remember-use", "library-a", "wave-b", second, true)
+	checkRecordCount(3) // Two scoped records and one fallback reference.
 	if result := call("read-use", "library-a", "wave-a", nil, false); !result.Scoped || result.State == nil || result.State.PresetPath != "a.json" || result.State.Variables["run"] != "2" {
 		t.Fatalf("first wave's saved config did not survive: %#v", result)
 	}
 	if result := call("read-use", "library-b", "wave-a", nil, false); result.Scoped || result.State == nil || result.State.PresetPath != "b.json" {
 		t.Fatalf("last imported preset was not used as fallback: %#v", result)
+	}
+	for _, path := range []string{"saved.json", "saved-again.json"} {
+		saved := &collectionPresetUse{PresetPath: path, PresetText: `{"paths":[{}]}`}
+		call("remember-use", "library-a", "wave-b", saved, false)
+		checkRecordCount(4) // One snapshot, even after saving a second time.
+		if result := call("read-use", "library-a", "wave-b", nil, false); !result.Scoped || result.State == nil || result.State.PresetPath != path {
+			t.Fatalf("wave did not remember its saved preset: %#v", result)
+		}
+		if result := call("read-use", "library-b", "wave-a", nil, false); result.Scoped || result.State == nil || result.State.PresetPath != "b.json" || result.State.Variables["run"] != "3" {
+			t.Fatalf("save replaced the last successful import: %#v", result)
+		}
+	}
+	call("remember-use", "library-a", "wave-a", first, true)
+	call("remember-use", "library-a", "wave-b", second, false)
+	checkRecordCount(3)
+	if result := call("read-use", "library-b", "wave-a", nil, false); result.Scoped || result.State == nil || result.State.PresetPath != "a.json" {
+		t.Fatalf("new import did not replace the fallback: %#v", result)
 	}
 }
 
@@ -252,7 +339,7 @@ func TestCollectionSearchExposesComplexOutputNamesToFormulas(t *testing.T) {
 	}
 	if err := os.WriteFile(
 		filepath.Join(root, "table.csv"),
-		[]byte("Tick,Feedback,State\n0,5+6j,1\n1,7+8j,0\n"),
+		[]byte("Tick,Feedback,State\n0,\"(5 + 6j)\",1\n1,(7+8j),0\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
@@ -463,6 +550,27 @@ func TestCollectionSearchSubstitutesVariables(t *testing.T) {
 	}
 }
 
+func TestCollectionPresetExplicitPathLimit(t *testing.T) {
+	paths := make([]any, collectionMaxExpandedRules+1)
+	for i := range paths {
+		paths[i] = map[string]any{"usrGen": map[string]any{
+			"grepKeys": fmt.Sprintf("^file%d[.]csv$", i),
+		}}
+	}
+	for _, n := range []int{170, collectionMaxExpandedRules} {
+		preset, err := normalizeCollectionPreset(map[string]any{"paths": paths[:n]})
+		if err != nil {
+			t.Fatalf("%d explicit rules rejected: %v", n, err)
+		}
+		if len(preset.Paths) != n || preset.Paths[n-1].GrepKeys != fmt.Sprintf("^file%d[.]csv$", n-1) {
+			t.Fatalf("%d explicit rules truncated or reordered", n)
+		}
+	}
+	if _, err := normalizeCollectionPreset(map[string]any{"paths": paths}); err == nil {
+		t.Fatal("accepted more explicit paths than the expanded search limit")
+	}
+}
+
 func TestCollectionPresetInfersVariablesFromGrepKeys(t *testing.T) {
 	preset, err := normalizeCollectionPreset(map[string]any{
 		"paths": []any{
@@ -636,6 +744,43 @@ func TestCollectionPresetDiscoveryRecognizesHandwrittenPresets(t *testing.T) {
 	manualPreset, _, err := loadCollectionPreset(manualPath, root)
 	if err != nil || len(manualPreset.Paths) != 1 {
 		t.Fatalf("manual preset without InnerType should still load: %#v %v", manualPreset, err)
+	}
+}
+
+func TestCollectionExpandedTablesKeepIndependentHeaders(t *testing.T) {
+	root := t.TempDir()
+	for name, data := range map[string]string{
+		"rx0.csv": "shared,left\n1,10\n2,11\n",
+		"rx1.csv": "right,shared,extra\n20,1,0\n21,2,1\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preset, err := normalizeCollectionPreset(map[string]any{
+		"paths": []any{map[string]any{
+			"usrGen": map[string]any{"folder": ".", "grepKeys": "^rx{idx}[.]csv$", "importMode": "table"},
+			"autoGen": map[string]any{"columns": []any{
+				map[string]any{"source": "left", "name": "renamed"},
+				map[string]any{"source": "right", "filter": ">=21"},
+				map[string]any{"source": "shared", "enabled": false},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 1; pass <= 2; pass++ {
+		result, err := searchCollectionFiles(root, root, preset, map[string]string{"idx": "0,1"}, runTestCollectionRegexSearch)
+		if err != nil || len(result.Entries) != 2 {
+			t.Fatalf("search %d: %v, got %d files", pass, err, len(result.Entries))
+		}
+		first, second := result.Entries[0].Columns, result.Entries[1].Columns
+		if len(first) != 2 || first[0].Enabled || first[1].Name != "renamed" ||
+			len(second) != 3 || second[0].Filter != ">=21" || second[1].Enabled || second[2].Name != "extra" {
+			t.Fatalf("search %d: wrong columns: %+v / %+v", pass, first, second)
+		}
+		preset = result.Preset
 	}
 }
 

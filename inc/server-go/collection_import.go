@@ -33,7 +33,6 @@ import (
 const (
 	collectionPresetMaxBytes          = 1024 * 1024
 	collectionMaxVariables            = 64
-	collectionMaxPaths                = 128
 	collectionMaxVisitedFiles         = 100000
 	collectionMaxMatchesPerPath       = 100
 	collectionMaxTotalColumns         = 20 * 1000 * 1000
@@ -162,6 +161,11 @@ type collectionFileMatch struct {
 	FileName     string `json:"fileName"`
 	Size         int64  `json:"size"`
 	ModifiedAt   string `json:"modifiedAt"`
+}
+
+func (match collectionFileMatch) sameVersion(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() == match.Size &&
+		info.ModTime().UTC().Format(timeFormatRFC3339Nano) == match.ModifiedAt
 }
 
 type collectionSearchEntry struct {
@@ -854,8 +858,10 @@ func normalizeCollectionPreset(value any) (collectionPreset, error) {
 	if !ok {
 		return collectionPreset{}, errors.New("paths must be an array")
 	}
-	if len(rawPaths) > collectionMaxPaths {
-		return collectionPreset{}, fmt.Errorf("paths cannot contain more than %d items", collectionMaxPaths)
+	// One explicit path produces at least one rule. Apply the same budget
+	// here and after variable expansion, regardless of how the preset was written.
+	if len(rawPaths) > collectionMaxExpandedRules {
+		return collectionPreset{}, fmt.Errorf("paths 最多支持 %d 条，当前为 %d 条", collectionMaxExpandedRules, len(rawPaths))
 	}
 	for index, rawPath := range rawPaths {
 		entry, ok := rawPath.(map[string]any)
@@ -1513,6 +1519,41 @@ func collectionFileInFolder(folderPath, filePath string) bool {
 	return collectionPathKey(filepath.Dir(filePath)) == collectionPathKey(folderPath)
 }
 
+var errCollectionFileOutsideRoot = errors.New("a matched file moved outside the selected data folder")
+
+type collectionFileProbe struct {
+	path string
+	info os.FileInfo
+	err  error
+}
+
+// Resolving a path can require a filesystem round trip for every directory.
+// Probe distinct paths concurrently, then validate in preset order.
+func probeCollectionFiles(root string, files map[string]*collectionFileProbe) {
+	queue := make([]*collectionFileProbe, 0, len(files))
+	for raw := range files {
+		file := &collectionFileProbe{path: raw}
+		files[raw] = file
+		queue = append(queue, file)
+	}
+	workers := min(runtime.GOMAXPROCS(0), collectionParserWorkers, len(queue))
+	var wg sync.WaitGroup
+	for start := range workers {
+		wg.Go(func() {
+			for i := start; i < len(queue); i += workers {
+				file := queue[i]
+				file.path = canonicalExistingPath(file.path)
+				if !pathInside(root, file.path) {
+					file.err = errCollectionFileOutsideRoot
+					continue
+				}
+				file.info, file.err = os.Stat(file.path)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func scanCollectionFiles(
 	rootPath string,
 	rules []collectionCompiledRule,
@@ -1550,8 +1591,9 @@ func scanCollectionFiles(
 	}
 	result.VisitedFiles = response.VisitedFiles
 	seenGroups := make(map[int]bool)
+	files := make(map[string]*collectionFileProbe)
 	for _, group := range response.Matches {
-		rule, found := rulesByEntry[group.EntryIndex]
+		_, found := rulesByEntry[group.EntryIndex]
 		if !found || seenGroups[group.EntryIndex] {
 			return errors.New("Python regex matcher returned an invalid rule result")
 		}
@@ -1563,37 +1605,49 @@ func scanCollectionFiles(
 				collectionMaxMatchesPerPath,
 			)
 		}
+		for _, rawPath := range group.Paths {
+			files[rawPath] = nil
+		}
+	}
+	if len(seenGroups) != len(rules) {
+		return errors.New("Python regex matcher returned incomplete rule results")
+	}
+	probeCollectionFiles(rootPath, files)
+	matches := make(map[string]collectionFileMatch, len(files))
+	for _, group := range response.Matches {
+		rule := rulesByEntry[group.EntryIndex]
 		seenPaths := make(map[string]bool, len(group.Paths))
 		for _, rawPath := range group.Paths {
-			path := canonicalExistingPath(rawPath)
+			file := files[rawPath]
+			path := file.path
 			pathKey := collectionPathKey(path)
 			if seenPaths[pathKey] || !collectionFileInFolder(rule.searchPath, path) {
 				return errors.New("Python regex matcher returned an invalid file path")
 			}
 			seenPaths[pathKey] = true
-			info, statErr := os.Stat(path)
-			if statErr != nil || !info.Mode().IsRegular() {
-				if statErr != nil {
-					return statErr
-				}
+			if match, known := matches[rawPath]; known {
+				result.Entries[group.EntryIndex].Matches = append(result.Entries[group.EntryIndex].Matches, match)
+				continue
+			}
+			if file.err != nil {
+				return file.err
+			}
+			info := file.info
+			if !info.Mode().IsRegular() {
 				return fmt.Errorf("matched path is not a regular file: %s", path)
 			}
 			relative, relativeErr := filepath.Rel(rootPath, path)
 			if relativeErr != nil {
 				relative = filepath.Base(path)
 			}
-			result.Entries[group.EntryIndex].Matches = append(
-				result.Entries[group.EntryIndex].Matches,
-				collectionFileMatch{
-					Path: path, RelativePath: filepath.ToSlash(relative),
-					FileName: filepath.Base(path), Size: info.Size(),
-					ModifiedAt: info.ModTime().UTC().Format(timeFormatRFC3339Nano),
-				},
-			)
+			match := collectionFileMatch{
+				Path: path, RelativePath: filepath.ToSlash(relative),
+				FileName: filepath.Base(path), Size: info.Size(),
+				ModifiedAt: info.ModTime().UTC().Format(timeFormatRFC3339Nano),
+			}
+			matches[rawPath] = match
+			result.Entries[group.EntryIndex].Matches = append(result.Entries[group.EntryIndex].Matches, match)
 		}
-	}
-	if len(seenGroups) != len(rules) {
-		return errors.New("Python regex matcher returned incomplete rule results")
 	}
 	return nil
 }
@@ -2632,6 +2686,116 @@ func prepareCollectionTextEntry(rule collectionPresetPath, match collectionFileM
 	return prepared, entry, nil
 }
 
+// A variable expansion can match tables with different headers. Remember
+// choices by source, not a copy of whichever file happened to come last.
+func expandedTableConfig(config collectionRuleConfig, rule collectionPresetPath, tables []*collectionSearchEntry) collectionRuleConfig {
+	mixed := false
+	for _, table := range tables {
+		if table.SchemaHash != config.SchemaHash {
+			mixed = true
+			break
+		}
+	}
+	if !mixed {
+		return config
+	}
+	config.SchemaHash = ""
+	config.Columns = nil
+	sources := make(map[string]bool)
+	for _, table := range tables {
+		for _, column := range table.Columns {
+			sources[column.Source] = true
+		}
+	}
+	if sources[rule.IndexColumn] {
+		config.IndexColumn = rule.IndexColumn
+	}
+	// Use the submitted choices, not stale copies from the preview cache.
+	// Unmodified columns will come from each file's header.
+	for _, column := range rule.Columns {
+		if sources[column.Source] && (!column.Enabled || column.Name != column.Source || column.Filter != "") {
+			config.Columns = append(config.Columns, column)
+		}
+	}
+	return config
+}
+
+// Each file owns a read scope, even when different rules interpret its first
+// column differently. Only the ordered pass below publishes detected schemas.
+func prepareCollectionPreviews(entries []collectionSearchEntry, preset collectionPreset, manager *importManager) []collectionRuleConfig {
+	generated := make([]collectionRuleConfig, len(entries))
+	prepare := func(index int, reads *collectionReadScope) {
+		entry := &entries[index]
+		sourceIndex := collectionEntryRuleIndex(*entry)
+		runtimeRule := preset.Paths[sourceIndex]
+		runtimeRule.Name = entry.Name
+		if runtimeRule.Name == "" {
+			runtimeRule.Name = collectionDefaultSignalName(entry.Matches[0].FileName) + entry.NameSuffix
+		}
+		preparedRule, preparedEntry, prepareErr := reads.prepare(runtimeRule, entry.Matches[0], manager)
+		if prepareErr != nil {
+			entry.Status = "config-error"
+			entry.Message = prepareErr.Error()
+			entry.ImportMode = runtimeRule.ImportMode
+			entry.HeaderRow = runtimeRule.HeaderRow
+			if preparedEntry.ImportMode == "table" {
+				entry.ImportMode = "table"
+				entry.HeaderRow = preparedEntry.HeaderRow
+			}
+			entry.IndexColumn = runtimeRule.IndexColumn
+			entry.Delimiter = runtimeRule.Delimiter
+			entry.Parser = runtimeRule.Parser
+			entry.Columns = runtimeRule.Columns
+			return
+		}
+		generated[index] = preparedRule.AutoGen
+		entry.Name = preparedEntry.Name
+		entry.HasSeq = preparedEntry.HasSeq
+		entry.ImportMode = preparedEntry.ImportMode
+		entry.HeaderRow = preparedEntry.HeaderRow
+		entry.IndexColumn = preparedEntry.IndexColumn
+		entry.Delimiter = preparedEntry.Delimiter
+		entry.Parser = preparedEntry.Parser
+		entry.Columns = preparedEntry.Columns
+		entry.SchemaHash = preparedEntry.SchemaHash
+		entry.OutputNames = preparedEntry.OutputNames
+		entry.SingleLayouts = preparedEntry.SingleLayouts
+		suffixCollectionTableNames(entry)
+		entry.ComplexDetected = preparedEntry.ComplexDetected
+		entry.ComplexSources = preparedEntry.ComplexSources
+		entry.PreviewColumns = preparedEntry.PreviewColumns
+		entry.PreviewRows = preparedEntry.PreviewRows
+		entry.PreviewTruncated = preparedEntry.PreviewTruncated
+		entry.NPY = preparedEntry.NPY
+		entry.AutoGenChanged = preparedEntry.AutoGenChanged
+	}
+
+	groups := groupCollectionImports(entries)
+	workers := min(runtime.GOMAXPROCS(0), collectionParserWorkers, len(groups))
+	var wg sync.WaitGroup
+	var numpy sync.Mutex // NPY preview starts a separate interpreter.
+	for start := range workers {
+		wg.Go(func() {
+			for i := start; i < len(groups); i += workers {
+				group := groups[i]
+				npy := isNPYFile(entries[group[0]].Matches[0].Path)
+				if npy {
+					numpy.Lock()
+				}
+				reads := newCollectionReadScope()
+				for _, index := range group {
+					prepare(index, reads)
+				}
+				if npy {
+					numpy.Unlock()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return generated
+}
+
 func searchCollectionFiles(
 	rawRootPath string,
 	baseDir string,
@@ -2641,7 +2805,6 @@ func searchCollectionFiles(
 	managers ...*importManager,
 ) (collectionSearchResult, error) {
 	startedAt := time.Now()
-	reads := newCollectionReadScope()
 	var manager *importManager
 	if len(managers) > 0 {
 		manager = managers[0]
@@ -2660,6 +2823,7 @@ func searchCollectionFiles(
 		return collectionSearchResult{}, err
 	}
 	rules := make([]collectionCompiledRule, 0, len(preset.Paths))
+	resolvedFolders := make(map[string]string)
 	defaults := make(map[string]string, len(options))
 	for name, candidates := range options {
 		defaults[name] = candidates[0]
@@ -2745,22 +2909,27 @@ func searchCollectionFiles(
 				GrepKeys: rule.GrepKeys, ResolvedPattern: patternText,
 				HasSeq: rule.HasSeq, Name: signalName, Matches: []collectionFileMatch{},
 			}
-			info, statErr := os.Stat(searchPath)
-			if statErr != nil || !info.IsDir() {
+			resolved, known := resolvedFolders[searchPath]
+			if !known {
+				if info, statErr := os.Stat(searchPath); statErr == nil && info.IsDir() {
+					resolved = canonicalExistingPath(searchPath)
+					if !pathInside(rootPath, resolved) {
+						return collectionSearchResult{}, fmt.Errorf("paths[%d].folder resolves outside the selected folder", index)
+					}
+				}
+				resolvedFolders[searchPath] = resolved
+			}
+			if resolved == "" {
 				entry.Status = "folder-missing"
 				entry.Message = "搜索目录不存在"
 				result.Entries = append(result.Entries, entry)
 				continue
 			}
-			searchPath = canonicalExistingPath(searchPath)
-			entry.SearchPath = searchPath
-			if !pathInside(rootPath, searchPath) {
-				return collectionSearchResult{}, fmt.Errorf("paths[%d].folder resolves outside the selected folder", index)
-			}
+			entry.SearchPath = resolved
 			entryIndex := len(result.Entries)
 			result.Entries = append(result.Entries, entry)
 			rules = append(rules, collectionCompiledRule{
-				entryIndex: entryIndex, searchPath: searchPath, pattern: patternText,
+				entryIndex: entryIndex, searchPath: resolved, pattern: patternText,
 			})
 		}
 	}
@@ -2772,18 +2941,18 @@ func searchCollectionFiles(
 	if err = scanCollectionFiles(rootPath, rules, &result, runner); err != nil {
 		return collectionSearchResult{}, fmt.Errorf("collection search failed: %w", err)
 	}
-	remainingReads := make(map[string]int)
+	// Never use an earlier match's detected schema to parse its siblings.
+	result.Preset.Paths = append([]collectionPresetPath{}, preset.Paths...)
+	expandedTables := make(map[int][]*collectionSearchEntry)
 	for _, entry := range result.Entries {
 		sort.Slice(entry.Matches, func(left, right int) bool {
 			return entry.Matches[left].RelativePath < entry.Matches[right].RelativePath
 		})
-		if len(entry.Matches) > 0 {
-			remainingReads[collectionPathKey(canonicalExistingPath(entry.Matches[0].Path))]++
-		}
 	}
+	generated := prepareCollectionPreviews(result.Entries, preset, manager)
 	for index := range result.Entries {
 		entry := &result.Entries[index]
-		if entry.Status == "formula" {
+		if entry.Status == "formula" || entry.Status == "config-error" {
 			continue
 		}
 		switch len(entry.Matches) {
@@ -2798,62 +2967,26 @@ func searchCollectionFiles(
 			entry.Status = "multiple"
 			entry.Message = "匹配到多个文件，默认选择排序后的第一个文件"
 		}
-		if entry.Status != "matched" && entry.Status != "multiple" {
+		if len(entry.Matches) == 0 {
 			continue
 		}
 		sourceIndex := collectionEntryRuleIndex(*entry)
-		runtimeRule := preset.Paths[sourceIndex]
-		runtimeRule.Name = entry.Name
-		if runtimeRule.Name == "" {
-			runtimeRule.Name = collectionDefaultSignalName(entry.Matches[0].FileName) + entry.NameSuffix
-		}
-		preparedRule, preparedEntry, prepareErr := reads.prepare(runtimeRule, entry.Matches[0], manager)
-		readKey := collectionPathKey(canonicalExistingPath(entry.Matches[0].Path))
-		remainingReads[readKey]--
-		if remainingReads[readKey] == 0 {
-			delete(reads.sources, readKey)
-		}
-		if prepareErr != nil {
-			entry.Status = "config-error"
-			entry.Message = prepareErr.Error()
-			entry.ImportMode = runtimeRule.ImportMode
-			entry.HeaderRow = runtimeRule.HeaderRow
-			if preparedEntry.ImportMode == "table" {
-				entry.ImportMode = "table"
-				entry.HeaderRow = preparedEntry.HeaderRow
-			}
-			entry.IndexColumn = runtimeRule.IndexColumn
-			entry.Delimiter = runtimeRule.Delimiter
-			entry.Parser = runtimeRule.Parser
-			entry.Columns = runtimeRule.Columns
-			continue
-		}
-		preset.Paths[sourceIndex] = effectiveCollectionPresetPath(
+		result.Preset.Paths[sourceIndex] = effectiveCollectionPresetPath(
 			preset.Paths[sourceIndex].UsrGen,
-			preparedRule.AutoGen,
+			generated[index],
 		)
-		entry.Name = preparedEntry.Name
-		entry.HasSeq = preparedEntry.HasSeq
-		entry.ImportMode = preparedEntry.ImportMode
-		entry.HeaderRow = preparedEntry.HeaderRow
-		entry.IndexColumn = preparedEntry.IndexColumn
-		entry.Delimiter = preparedEntry.Delimiter
-		entry.Parser = preparedEntry.Parser
-		entry.Columns = preparedEntry.Columns
-		entry.SchemaHash = preparedEntry.SchemaHash
-		entry.OutputNames = preparedEntry.OutputNames
-		entry.SingleLayouts = preparedEntry.SingleLayouts
-		suffixCollectionTableNames(entry)
-		entry.ComplexDetected = preparedEntry.ComplexDetected
-		entry.ComplexSources = preparedEntry.ComplexSources
-		entry.PreviewColumns = preparedEntry.PreviewColumns
-		entry.PreviewRows = preparedEntry.PreviewRows
-		entry.PreviewTruncated = preparedEntry.PreviewTruncated
-		entry.NPY = preparedEntry.NPY
-		entry.AutoGenChanged = preparedEntry.AutoGenChanged
+		if entry.Expanded && entry.ImportMode == "table" {
+			expandedTables[sourceIndex] = append(expandedTables[sourceIndex], entry)
+		}
 		result.ResultCount++
 	}
-	result.Preset = preset
+	for index, tables := range expandedTables {
+		rule := result.Preset.Paths[index]
+		if len(tables) > 1 && rule.ImportMode == "table" {
+			result.Preset.Paths[index] = effectiveCollectionPresetPath(
+				rule.UsrGen, expandedTableConfig(rule.AutoGen, preset.Paths[index], tables))
+		}
+	}
 	result.Ready = result.ResultCount > 0
 
 	nameEntries := make(map[string][]int)
@@ -2956,8 +3089,9 @@ func validateCachedCollectionFiles(
 	if mustBeReady && !result.Ready {
 		return errors.New("cached search results are incomplete")
 	}
-	matchedCount := 0
+	matches := make([]collectionFileMatch, 0, len(result.Entries))
 	formulaCount := 0
+	files := make(map[string]*collectionFileProbe)
 	for _, entry := range result.Entries {
 		if entry.Status == "formula" && entry.ImportMode == "formula" {
 			formulaCount++
@@ -2972,24 +3106,26 @@ func validateCachedCollectionFiles(
 		if len(entry.Matches) < 1 {
 			return errors.New("cached search results are incomplete")
 		}
-		matchedCount++
 		match := entry.Matches[0]
-		sourcePath := canonicalExistingPath(match.Path)
-		if !pathInside(result.RootPath, sourcePath) {
-			return errors.New("a matched file moved outside the selected data folder")
-		}
-		info, err := os.Stat(sourcePath)
-		if err != nil || !info.Mode().IsRegular() {
-			return fmt.Errorf("matched file is no longer available: %s", match.RelativePath)
-		}
-		if info.Size() != match.Size ||
-			info.ModTime().UTC().Format(timeFormatRFC3339Nano) != match.ModifiedAt {
-			return fmt.Errorf("matched file changed after searching: %s", match.RelativePath)
-		}
+		matches = append(matches, match)
+		files[match.Path] = nil
 	}
-	selectedCount := matchedCount + formulaCount
+	selectedCount := len(matches) + formulaCount
 	if selectedCount == 0 || (mustBeReady && selectedCount != result.ResultCount) {
 		return errors.New("cached search result count is invalid")
+	}
+	probeCollectionFiles(result.RootPath, files)
+	for _, match := range matches {
+		file := files[match.Path]
+		if file.err == errCollectionFileOutsideRoot {
+			return file.err
+		}
+		if file.err != nil || !file.info.Mode().IsRegular() {
+			return fmt.Errorf("matched file is no longer available: %s", match.RelativePath)
+		}
+		if !match.sameVersion(file.info) {
+			return fmt.Errorf("matched file changed after searching: %s", match.RelativePath)
+		}
 	}
 	return nil
 }
@@ -3040,7 +3176,13 @@ func (s *service) parseCollectionEntry(
 		return collectionImportEntryResult{err: err}
 	}
 	match := entry.Matches[0]
-	sourcePath := canonicalExistingPath(match.Path)
+	scope, _ := ctx.Value(collectionReadScopeKey{}).(*collectionReadScope)
+	if scope != nil && scope.sourcePath != "" {
+		match.Path = scope.sourcePath
+	} else {
+		match.Path = canonicalExistingPath(match.Path)
+	}
+	sourcePath := match.Path
 	if !pathInside(search.RootPath, sourcePath) {
 		return collectionImportEntryResult{
 			err: errors.New("a matched file moved outside the selected data folder"),
@@ -3053,7 +3195,7 @@ func (s *service) parseCollectionEntry(
 	var preparedRule collectionPresetPath
 	var preparedEntry collectionSearchEntry
 	var err error
-	if scope, ok := ctx.Value(collectionReadScopeKey{}).(*collectionReadScope); ok {
+	if scope != nil {
 		preparedRule, preparedEntry, err = scope.prepare(rule, match, s.imports)
 	} else {
 		preparedRule, preparedEntry, err = prepareCollectionEntry(rule, match, 0)
@@ -3097,12 +3239,19 @@ func (s *service) parseCollectionEntry(
 			}
 		}
 		parser = recommended["parser"]
-		result, err = s.imports.runLocalFileWithOptionsContext(
+		// Use the same validated scheme snapshot that produced the recommendation.
+		// runSourceFileContext copies its options before applying per-signal overrides.
+		scheme, ok := catalog.byID[stringValue(recommended["schemeId"])]
+		if !ok {
+			return collectionImportEntryResult{err: fmt.Errorf("missing parser preset for %s", match.RelativePath)}
+		}
+		result, err = s.imports.runSourceFileContext(
 			ctx,
-			stringValue(recommended["schemeId"]),
+			scheme,
 			intValue(recommended["mappingIndex"], -1),
 			preparedEntry.Name,
 			sourcePath,
+			match.FileName,
 			preparedRule.HasSeq,
 			map[string]any{
 				"tbl":                     preparedRule.Tbl,
@@ -3407,16 +3556,7 @@ func (s *service) importCollectionFiles(
 	}
 	entryResults := make([]collectionImportEntryResult, len(importEntries))
 	groups := groupCollectionImports(importEntries)
-	workerCount := runtime.GOMAXPROCS(0)
-	if workerCount > collectionParserWorkers {
-		workerCount = collectionParserWorkers
-	}
-	if workerCount > len(groups) {
-		workerCount = len(groups)
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
+	workerCount := min(runtime.GOMAXPROCS(0), collectionParserWorkers, len(groups))
 	parseStartedAt := time.Now()
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -3424,6 +3564,11 @@ func (s *service) importCollectionFiles(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			var worker *importBatchWorker
+			if len(groups) > workerCount {
+				worker = &importBatchWorker{}
+				defer worker.close()
+			}
 			for {
 				var index int
 				var ok bool
@@ -3435,7 +3580,7 @@ func (s *service) importCollectionFiles(
 						return
 					}
 				}
-				s.parseCollectionImportGroup(ctx, catalog, search, preset, importEntries, groups[index], entryResults, progressToken, python)
+				s.parseCollectionImportGroup(ctx, catalog, search, preset, importEntries, groups[index], entryResults, progressToken, python, worker)
 			}
 		}()
 	}
@@ -3542,6 +3687,16 @@ func (s *service) previewCollectionEntry(
 	userConfig := preset.Paths[sourceIndex].UsrGen
 	if userConfig.HeaderRow > 0 {
 		userConfig.HeaderRow = preparedRule.AutoGen.HeaderRow
+	}
+	if cachedEntry.Expanded && preparedEntry.ImportMode == "table" {
+		tables := []*collectionSearchEntry{&preparedEntry}
+		for i := range search.Entries {
+			other := &search.Entries[i]
+			if other != cachedEntry && collectionEntryRuleIndex(*other) == sourceIndex && other.ImportMode == "table" {
+				tables = append(tables, other)
+			}
+		}
+		preparedRule.AutoGen = expandedTableConfig(preparedRule.AutoGen, runtimeRule, tables)
 	}
 	preset.Paths[sourceIndex] = effectiveCollectionPresetPath(
 		userConfig,
@@ -3692,6 +3847,7 @@ func (s *service) previewCollectionSingleFile(
 }
 
 const lastCollectionUseKey = "collection-preset-use:last"
+const lastCollectionSnapshotKey = "collection-preset-use:last-snapshot"
 
 type collectionPresetUse struct {
 	RootPath                     string            `json:"rootPath"`
@@ -3703,6 +3859,44 @@ type collectionPresetUse struct {
 	Variables                    map[string]string `json:"variables"`
 }
 
+func saveCollectionUse(db *libraryDB, key string, state collectionPresetUse, imported bool) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ref, _ := json.Marshal(key)
+	if imported {
+		// Normally the last import points directly at the wave's own record.
+		if _, err = tx.Exec("DELETE FROM operation_records WHERE key=?", lastCollectionSnapshotKey); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT OR REPLACE INTO operation_records(key,value) VALUES(?,?)", lastCollectionUseKey, string(ref)); err != nil {
+			return err
+		}
+	} else {
+		// Saving a preset is not an import. If this wave owns the fallback,
+		// move its old record aside before replacing it. Keep at most one.
+		if _, err = tx.Exec(`UPDATE OR REPLACE operation_records SET key=?
+WHERE key=? AND (SELECT value FROM operation_records WHERE key=?)=?`,
+			lastCollectionSnapshotKey, key, lastCollectionUseKey, string(ref)); err != nil {
+			return err
+		}
+		snapshot, _ := json.Marshal(lastCollectionSnapshotKey)
+		if _, err = tx.Exec("UPDATE operation_records SET value=? WHERE key=? AND value=?", string(snapshot), lastCollectionUseKey, string(ref)); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec("INSERT OR REPLACE INTO operation_records(key,value) VALUES(?,?)", key, string(data)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *service) handleCollectionPresetUse(writer http.ResponseWriter, action string, payload map[string]any) {
 	libraryID, waveID := stringValue(payload["libraryId"]), stringValue(payload["waveId"])
 	if libraryID == "" || waveID == "" || len(libraryID) > 512 || len(waveID) > 512 || strings.ContainsRune(libraryID+waveID, '\x00') {
@@ -3711,22 +3905,27 @@ func (s *service) handleCollectionPresetUse(writer http.ResponseWriter, action s
 	}
 	key := fmt.Sprintf("collection-preset-use:%x", sha256.Sum256([]byte(libraryID+"\x00"+waveID)))
 	var state collectionPresetUse
+	db, err := openOperations(s.config.tempDir)
+	if err != nil {
+		sendJSON(writer, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	defer db.Close()
 	if action == "read-use" {
-		err := readOperationRecord(s.config.tempDir, key, &state)
-		scoped := err == nil
-		if errors.Is(err, sql.ErrNoRows) {
-			var last string
-			err = readOperationRecord(s.config.tempDir, lastCollectionUseKey, &last)
-			if err == nil {
-				err = readOperationRecord(s.config.tempDir, last, &state)
-			}
+		// Resolve the reference and its content in one consistent SQLite read.
+		var found, value string
+		err := db.QueryRow(`SELECT key,value FROM operation_records WHERE key=COALESCE(
+  (SELECT key FROM operation_records WHERE key=?),
+  (SELECT json_extract(value, '$') FROM operation_records WHERE key=?))`, key, lastCollectionUseKey).Scan(&found, &value)
+		if err == nil {
+			err = json.Unmarshal([]byte(value), &state)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			sendJSON(writer, 200, map[string]any{"state": nil, "scoped": false})
 		} else if err != nil {
 			sendJSON(writer, 500, map[string]any{"error": err.Error()})
 		} else {
-			sendJSON(writer, 200, map[string]any{"state": state, "scoped": scoped})
+			sendJSON(writer, 200, map[string]any{"state": state, "scoped": found == key})
 		}
 		return
 	}
@@ -3736,25 +3935,49 @@ func (s *service) handleCollectionPresetUse(writer http.ResponseWriter, action s
 		sendJSON(writer, 400, map[string]any{"error": "预设导入配置无效或超过大小限制"})
 		return
 	}
-	if boolValue(payload["lastImport"], false) {
-		// Save the per-wave state and last-used reference together, without a second copy of the preset.
-		db, openErr := openOperations(s.config.tempDir)
-		err = openErr
-		if openErr == nil {
-			defer db.Close()
-			stateJSON, _ := json.Marshal(state)
-			last, _ := json.Marshal(key)
-			_, err = db.Exec(`INSERT INTO operation_records(key,value) VALUES(?,?),(?,?)
-ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, string(stateJSON), lastCollectionUseKey, string(last))
-		}
-	} else {
-		err = writeOperationRecord(s.config.tempDir, key, state)
-	}
-	if err != nil {
+	if err := saveCollectionUse(db, key, state, boolValue(payload["lastImport"], false)); err != nil {
 		sendJSON(writer, 500, map[string]any{"error": err.Error()})
 		return
 	}
 	sendJSON(writer, 200, map[string]any{"ok": true})
+}
+
+// Keep the response valid JSON for ordinary clients. Opted-in browsers can
+// parse one signal per line without buffering a second copy of the full batch.
+func sendCollectionImport(writer http.ResponseWriter, request *http.Request, result map[string]any) {
+	updates, _ := result["updates"].([]map[string]any)
+	if request.Header.Get("X-VWD-Import-Rows") != "1" || len(updates) < 8 {
+		sendJSON(writer, http.StatusOK, result)
+		return
+	}
+	meta := maps.Clone(result)
+	delete(meta, "updates")
+	header, err := json.Marshal(meta)
+	if err != nil {
+		sendJSON(writer, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	writer.Header().Set("X-VWD-Import-Rows", strconv.Itoa(len(updates)))
+	out := bufio.NewWriterSize(writer, 64*1024)
+	out.Write(header[:len(header)-1])
+	out.WriteString(",\"updates\":[\n")
+	encoder := json.NewEncoder(out)
+	for i, row := range updates {
+		if request.Context().Err() != nil {
+			return
+		}
+		if i != 0 {
+			out.WriteByte(',')
+		}
+		if err := encoder.Encode(row); err != nil {
+			// Do not close a partial document: a client must reject it.
+			return
+		}
+	}
+	out.WriteString("]}\n")
+	out.Flush()
 }
 
 func (s *service) handleImportCollection(writer http.ResponseWriter, request *http.Request) {
@@ -3993,7 +4216,7 @@ func (s *service) handleImportCollection(writer http.ResponseWriter, request *ht
 			}
 		}
 		result["ok"] = true
-		sendJSON(writer, 200, result)
+		sendCollectionImport(writer, request, result)
 	default:
 		sendJSON(writer, 400, map[string]any{"error": "unknown collection import action"})
 	}

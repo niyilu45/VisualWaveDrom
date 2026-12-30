@@ -327,6 +327,11 @@
       }
       if (this.db) this.releaseTemporaryDatabase(this.db);
       this.db = empty;
+      this.snapshotChanges = null;
+    }
+
+    changeCount() {
+      return this.query('SELECT total_changes() AS count')[0].count;
     }
 
     query(sql, bind) {
@@ -418,18 +423,27 @@
           document.descriptionCache, document.contentLength, document.extraJson
         ]
       });
+      // Trim removed blocks (including a return to inline storage) but leave identical
+      // SQLite pages untouched. Compare the actual text, not a lossy fingerprint.
+      const chunks = document.contentChunks;
       this.db.exec({
-        sql: 'DELETE FROM vwd_document_chunks WHERE document_name=?',
-        bind: [document.name]
+        sql: 'DELETE FROM vwd_document_chunks WHERE document_name=? AND chunk_index>=?',
+        bind: [document.name, chunks.length]
       });
-      document.contentChunks.forEach((chunk, index) => {
-        this.db.exec({
-          sql: `INSERT INTO vwd_document_chunks (
-            document_name, chunk_index, content_chunk
-          ) VALUES (?, ?, ?)`,
-          bind: [document.name, index, chunk]
-        });
-      });
+      if (!chunks.length) return;
+      const encoder = new TextEncoder();
+      const statement = this.db.prepare(`INSERT INTO vwd_document_chunks (
+        document_name, chunk_index, content_chunk
+      ) VALUES (?, ?, CAST(? AS TEXT))
+      ON CONFLICT(document_name, chunk_index) DO UPDATE SET content_chunk=excluded.content_chunk
+      WHERE vwd_document_chunks.content_chunk IS NOT excluded.content_chunk`);
+      try {
+        for (let index = 0; index < chunks.length; index++) {
+          statement.bind([document.name, index, encoder.encode(chunks[index])]).stepReset();
+        }
+      } finally {
+        statement.finalize();
+      }
     }
 
     writeBundle(bundle) {
@@ -552,11 +566,11 @@
       return library;
     }
 
-    readDocument(name) {
-      const row = this.query(`SELECT name, content, hscale, wave_edit_mode, revision, saved_at,
+    readDocument(name, summaryOnly = false) {
+      const row = this.query(`SELECT name, ${summaryOnly ? '' : 'content,'} hscale, wave_edit_mode, revision, saved_at,
         title_cache, description_cache, content_length, extra_json
         FROM vwd_documents WHERE name=? LIMIT 1`, [String(name || '')])[0];
-      return row ? this.documentFromRow(row, false, this.readDocumentChunkContent(row)) : null;
+      return row ? this.documentFromRow(row, summaryOnly, summaryOnly ? null : this.readDocumentChunkContent(row)) : null;
     }
 
     patchState(payload, options = {}) {
@@ -585,7 +599,10 @@
       incomingDocuments.forEach((incoming) => {
         const name = incoming && String(incoming.name || '').trim();
         if (!name || typeof incoming.content !== 'string') throw new Error('波形图数据无效');
-        const previous = this.readDocument(name);
+        // Normal edits replace all content. Read the old chunks only to verify a replay.
+        const row = this.query(`SELECT name, sort_order, hscale, wave_edit_mode, revision, saved_at,
+          extra_json FROM vwd_documents WHERE name=?`, [name])[0];
+        const previous = row && this.documentFromRow(row, true);
         if (!previous && !payload.directories && !options.restoreMissing) {
           const error = new Error('波形图已在其他窗口删除，未覆盖当前波形库：' + name);
           error.code = 'WAVE_DELETE_CONFLICT';
@@ -593,9 +610,9 @@
         }
         const expectedRevision = Number(incoming.revision);
         if (previous && Number.isInteger(expectedRevision) && expectedRevision !== previous.revision) {
-          const sameState = incoming.content === previous.content
-            && Number(incoming.hscale) === Number(previous.hscale)
-            && incoming.waveEditMode === previous.waveEditMode;
+          const sameState = Number(incoming.hscale) === Number(previous.hscale)
+            && incoming.waveEditMode === previous.waveEditMode
+            && incoming.content === this.readDocument(name).content;
           if (!sameState) {
             const error = new Error('波形图版本冲突，未覆盖其他窗口的修改：' + name);
             error.code = 'WAVE_DOCUMENT_CONFLICT';
@@ -604,15 +621,12 @@
           revisions.push({ name, revision: previous.revision, savedAt: previous.savedAt });
           return;
         }
-        const sortRow = previous
-          ? this.query('SELECT sort_order FROM vwd_documents WHERE name=? LIMIT 1', [name])[0]
-          : null;
         const savedAt = new Date().toISOString();
         const document = prepareDocument(Object.assign({}, previous || {}, incoming, {
           name,
           revision: previous ? previous.revision + 1 : minRevision,
           savedAt
-        }), sortRow ? Number(sortRow.sort_order) : nextSortOrder++);
+        }), row ? Number(row.sort_order) : nextSortOrder++);
         preparedDocuments.push(document);
         revisions.push({ name, revision: document.revision, savedAt });
       });
@@ -661,6 +675,7 @@
         if (!row) throw new Error('波形不存在，请先在主界面保存波形库');
         const extra = JSON.parse(row.extra_json);
         const previous = typeof extra.presentation === 'string' ? extra.presentation : '';
+        if (previous === value) return value;
         if (expected !== undefined && previous !== expected && previous !== value) {
           throw new Error('演讲步骤已被其他窗口修改，请重新打开演讲者模式后再保存');
         }
@@ -759,6 +774,7 @@
         }
       }
       if (previous) this.releaseTemporaryDatabase(previous);
+      this.snapshotChanges = null;
       this.fileName = String(fileName || this.fileName || 'VisualWaveDrom-library.sqlite');
       this.libraryId = summary.libraryId;
       return summary;
@@ -787,14 +803,8 @@
       tx.commit?.();
     }
 
-    async readExitChanges() {
-      const prefix = this.exitPrefix();
-      const entries = await new Promise((resolve, reject) => {
-        const tx = this.snapshotDatabase.transaction(SNAPSHOT_STORE_NAME, 'readonly');
-        const request = tx.objectStore(SNAPSHOT_STORE_NAME).getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'));
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
+    localExitChanges(prefix) {
+      const entries = [];
       let keys;
       try { keys = Object.keys(localStorage); } catch (_) { return entries; }
       for (const key of keys) {
@@ -806,16 +816,63 @@
           if (entry.id === key) entries.push(entry);
         } catch (_) { /* Keep a damaged draft for inspection without blocking the library. */ }
       }
-      return entries.sort((a, b) => a.id.localeCompare(b.id));
+      return entries;
     }
 
-    async snapshotChanged() {
-      if (!this.libraryId) return false;
-      const entry = await readSnapshot(this.snapshotDatabase, CATALOG_KEY_PREFIX + this.libraryId);
-      return !!entry?.writeId && entry.writeId !== this.snapshotId;
+    async readExitChanges() {
+      const prefix = this.exitPrefix();
+      const entries = await new Promise((resolve, reject) => {
+        const tx = this.snapshotDatabase.transaction(SNAPSHOT_STORE_NAME, 'readonly');
+        const request = tx.objectStore(SNAPSHOT_STORE_NAME).getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      return entries.concat(this.localExitChanges(prefix)).sort((a, b) => a.id.localeCompare(b.id));
+    }
+
+    async snapshotChanged(onlyDocument) {
+      return await this.snapshotStatus(onlyDocument) === 'changed';
+    }
+
+    async snapshotStatus(onlyDocument) {
+      if (!this.libraryId) return 'missing';
+      const libraryId = this.libraryId;
+      // Closing before the debounce expires leaves a journal entry, not a new catalog revision.
+      // Only inspect the key of a large draft until the writer lock has been acquired.
+      const prefix = this.exitPrefix();
+      if (this.localExitChanges(prefix).length) return 'changed';
+      return new Promise((resolve, reject) => {
+        const tx = this.snapshotDatabase.transaction(SNAPSHOT_STORE_NAME, 'readonly');
+        const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+        const catalog = store.get(CATALOG_KEY_PREFIX + libraryId);
+        const library = store.getKey(LIBRARY_KEY_PREFIX + libraryId);
+        const draft = store.getKey(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+        tx.oncomplete = () => {
+          if (draft.result) return resolve('changed');
+          const entry = catalog.result;
+          if (!library.result || !entry?.writeId || entry.libraryId !== libraryId) return resolve('missing');
+          if (entry.writeId === this.snapshotId) return resolve('current');
+          // A single view may ignore unrelated edits for display only. Keep snapshotId
+          // at the actual SQLite version so its next write still reloads the full library.
+          const seen = this.observedSnapshot;
+          const base = seen && seen.name === onlyDocument && seen.snapshotId === this.snapshotId
+            ? seen.writeId : this.snapshotId;
+          if (onlyDocument && base && entry.changedDocument && entry.changedDocument !== onlyDocument
+              && (entry.previousWriteId === base || entry.writeId === base)) {
+            this.observedSnapshot = { name: onlyDocument, snapshotId: this.snapshotId, writeId: entry.writeId };
+            return resolve('unrelated');
+          }
+          resolve('changed');
+        };
+        tx.onabort = () => reject(tx.error || new Error('无法检查浏览器波形库更新'));
+      });
     }
 
     async loadPersisted(withLock) {
+      // Never reuse an uncommitted database, including after a failed IndexedDB write.
+      const current = this.db;
+      if (this.snapshotId && this.snapshotChanges != null && await this.snapshotStatus() === 'current'
+          && this.db === current && this.snapshotChanges === this.changeCount()) return true;
       let record = this.libraryId
         ? await readSnapshot(this.snapshotDatabase, LIBRARY_KEY_PREFIX + this.libraryId)
         : await readSnapshot(this.snapshotDatabase);
@@ -839,7 +896,10 @@
       }
       const summary = await this.importBytes(new Uint8Array(record.bytes), record.fileName, { expectedId });
       if (!summary) return false;
+      // Saving/exporting can load a peer's edits before the editor's next refresh.
+      if (this.snapshotId && this.snapshotId !== record.writeId) this.revisionsPending = true;
       this.snapshotId = record.writeId;
+      this.snapshotChanges = this.changeCount();
       this.fileHandle = record.fileHandle || null;
       if (pending.length) {
         const archives = [];
@@ -871,12 +931,15 @@
           try { localStorage.removeItem(item.id); } catch (_) { /* replay remains revision checked */ }
         }
         this.recovery = { restored: pending.length - archives.length, archived: archives.length };
+        this.revisionsPending = true;
       } else if (record.id === SNAPSHOT_KEY) await this.persist({ makeActive: true });
       return true;
     }
 
     persist(options) {
       this.libraryId = this.validate();
+      const db = this.db;
+      const changes = this.changeCount();
       const documentCount = this.query('SELECT COUNT(*) AS total FROM vwd_documents')[0].total;
       const bytes = this.exportBytes();
       const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
@@ -898,11 +961,21 @@
         documentCount,
         updatedAt: record.updatedAt
       }];
+      const write = options?.write;
+      if (this.snapshotId && !write?.structure && write?.revisions?.length === 1) {
+        records[1].previousWriteId = this.snapshotId;
+        records[1].changedDocument = write.revisions[0].name;
+      }
       if (options && options.makeActive) records.push({ id: SNAPSHOT_KEY, libraryId: this.libraryId });
       if (options?.archives) records.push(...options.archives);
       const saving = writeSnapshot(this.snapshotDatabase, records, options?.consumed, {
         key: CATALOG_KEY_PREFIX + this.libraryId, writeId: this.snapshotId
-      }).then(() => { this.snapshotId = record.writeId; });
+      }).then(() => {
+        if (this.db !== db) throw new Error('波形库已重新载入，请核对保存结果');
+        this.snapshotId = record.writeId;
+        this.snapshotChanges = changes;
+        return new Uint8Array(copy);
+      });
       if (!options?.write) return saving;
       this.inFlight = options.write;
       return saving.finally(() => {

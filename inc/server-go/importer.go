@@ -56,6 +56,7 @@ type importScheme struct {
 type importCatalog struct {
 	Schemes []map[string]any `json:"schemes"`
 	Invalid []map[string]any `json:"invalid"`
+	byID    map[string]importScheme
 }
 
 type importManager struct {
@@ -369,7 +370,7 @@ func publicScheme(scheme importScheme) map[string]any {
 }
 
 func (m *importManager) listSchemes() importCatalog {
-	catalog := importCatalog{Schemes: []map[string]any{}, Invalid: []map[string]any{}}
+	catalog := importCatalog{Schemes: []map[string]any{}, Invalid: []map[string]any{}, byID: make(map[string]importScheme)}
 	entries, err := os.ReadDir(m.schemeDir)
 	if err != nil {
 		return catalog
@@ -387,6 +388,7 @@ func (m *importManager) listSchemes() importCatalog {
 			continue
 		}
 		catalog.Schemes = append(catalog.Schemes, publicScheme(scheme))
+		catalog.byID[scheme.ID] = scheme
 	}
 	return catalog
 }
@@ -429,6 +431,12 @@ func splitSampleColumns(line, delimiter string) []string {
 		}
 		return parts
 	case "whitespace":
+		// NumPy-style complex literals can contain spaces inside one column.
+		if strings.Contains(line, "(") {
+			line = importSpacedComplex.ReplaceAllStringFunc(line, func(s string) string {
+				return strings.Join(strings.Fields(s), "")
+			})
+		}
 		return strings.Fields(line)
 	default:
 		return []string{strings.TrimSpace(line)}
@@ -452,10 +460,17 @@ const importDecimal = `(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`
 
 var importNumber = regexp.MustCompile(`^[+-]?` + importDecimal + `$`)
 var importComplex = regexp.MustCompile(`^[+-]?(?:` + importDecimal + `[+-])?(?:` + importDecimal + `)?[iIjJ]$`)
+var importSpacedComplex = regexp.MustCompile(`\([+\-0-9.eE\s]*[iIjJ]\s*\)`)
 var importComplexPair = regexp.MustCompile(`^[(\[]\s*[+-]?` + importDecimal + `\s*[,;]\s*[+-]?` + importDecimal + `\s*[)\]]$`)
 
 func looksComplexLiteral(value string) bool {
 	text := strings.TrimSpace(value)
+	if len(text) >= 2 && text[0] == '(' && text[len(text)-1] == ')' {
+		if importComplexPair.MatchString(text) {
+			return true
+		}
+		return importComplex.MatchString(strings.Join(strings.Fields(text[1:len(text)-1]), ""))
+	}
 	if text == "" {
 		return false
 	}
@@ -919,18 +934,36 @@ func (m *importManager) runParserContext(
 	mapping importMapping,
 	python pythonRuntime,
 ) (map[string]any, error) {
-	if parent != nil {
-		if scope, ok := parent.Value(collectionReadScopeKey{}).(*collectionReadScope); ok && scope.parser != nil {
-			if err := parent.Err(); err != nil {
-				return nil, err
-			}
-			result, err := scope.parser.run(mapping)
-			if err != nil {
-				return nil, err
-			}
-			return normalizePythonParserResult(mapping, result)
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	scope, _ := parent.Value(collectionReadScopeKey{}).(*collectionReadScope)
+	if scope == nil || (scope.parser == nil && scope.worker == nil) {
+		return m.runIsolatedParser(parent, mapping, python)
+	}
+	var result map[string]any
+	var err error
+	if scope.parser != nil {
+		result, err = scope.parser.run(mapping)
+	} else {
+		switch mapping.Parser {
+		case "parse_index_data", "parse_csv_index_data", "parse_tsv_index_data", "parse_single_column", "parse_table_data", "parse_npy_data":
+			result, err = scope.worker.run(parent, m, mapping, python)
+		default:
+			scope.worker.close()
+			return m.runIsolatedParser(parent, mapping, python)
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	return normalizePythonParserResult(mapping, result)
+}
+
+func (m *importManager) runIsolatedParser(parent context.Context, mapping importMapping, python pythonRuntime) (map[string]any, error) {
 	if info, err := os.Stat(m.fileProcPath); err != nil || info.IsDir() {
 		return nil, fmt.Errorf("file parser was not found: %s", m.fileProcPath)
 	}
@@ -941,9 +974,6 @@ func (m *importManager) runParserContext(
 	args := append(append([]string{}, python.PrefixArgs...),
 		m.fileProcPath, "--parser", mapping.Parser, "--file", mapping.SourcePath,
 		"--options-json", string(optionsJSON))
-	if parent == nil {
-		parent = context.Background()
-	}
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, python.Command, args...)
@@ -1316,15 +1346,19 @@ func (m *importManager) runSourceFile(
 	hasIndex bool,
 	optionOverrides map[string]any,
 ) (map[string]any, error) {
+	scheme, err := m.loadScheme(schemeID)
+	if err != nil {
+		return nil, err
+	}
 	return m.runSourceFileContext(
-		context.Background(), schemeID, mappingIndex, signalName, sourcePath,
+		context.Background(), scheme, mappingIndex, signalName, sourcePath,
 		displayName, hasIndex, optionOverrides,
 	)
 }
 
 func (m *importManager) runSourceFileContext(
 	ctx context.Context,
-	schemeID string,
+	scheme importScheme,
 	mappingIndex int,
 	signalName string,
 	sourcePath string,
@@ -1336,7 +1370,7 @@ func (m *importManager) runSourceFileContext(
 	if !python.Available {
 		return nil, errors.New(python.Error)
 	}
-	info, err := os.Stat(sourcePath)
+	info, err := importSourceInfo(ctx, sourcePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("waveform data file is not available")
 	}
@@ -1345,10 +1379,6 @@ func (m *importManager) runSourceFileContext(
 	}
 	if info.Size() > importMaxUploadBytes {
 		return nil, errors.New("waveform data file exceeds 128 MB")
-	}
-	scheme, err := m.loadScheme(schemeID)
-	if err != nil {
-		return nil, err
 	}
 	if mappingIndex < 0 || mappingIndex >= len(scheme.Mappings) {
 		return nil, errors.New("invalid import scheme mapping")
@@ -1455,7 +1485,7 @@ func (m *importManager) runTableSourceFileWithOptionsContext(
 	if !python.Available {
 		return nil, errors.New(python.Error)
 	}
-	info, err := os.Stat(sourcePath)
+	info, err := importSourceInfo(ctx, sourcePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("waveform table file is not available")
 	}
@@ -1625,23 +1655,7 @@ func (m *importManager) runLocalFileWithOptions(
 	hasIndex bool,
 	options map[string]any,
 ) (map[string]any, error) {
-	return m.runLocalFileWithOptionsContext(
-		context.Background(), schemeID, mappingIndex, signalName, sourcePath,
-		hasIndex, options,
-	)
-}
-
-func (m *importManager) runLocalFileWithOptionsContext(
-	ctx context.Context,
-	schemeID string,
-	mappingIndex int,
-	signalName string,
-	sourcePath string,
-	hasIndex bool,
-	options map[string]any,
-) (map[string]any, error) {
-	return m.runSourceFileContext(
-		ctx,
+	return m.runSourceFile(
 		schemeID,
 		mappingIndex,
 		signalName,

@@ -91,20 +91,12 @@
     async query(queries) {
       const s = this.scope, raw = [], local = [];
       queries.forEach(query => {
-        const row = s.meta.rows[query.rowIndex], model = s.simplifiedDisplayActive && s.simplified?.model;
-        const simplified = model && !row.multiWave && model.rows[query.rowIndex];
+        const row = s.meta.rows[query.rowIndex], simplified = s.displayedSimplifiedRow(query.rowIndex);
         if (!simplified) { raw.push(query); return; }
-        const columns = model.columns, values = simplified.values;
-        let lo = 0, hi = columns.length;
-        while (lo < hi) { const middle = (lo + hi) >> 1; if (columns[middle] <= query.column) lo = middle + 1; else hi = middle; }
-        const index = lo - 1, left = values[index], right = values[index + 1];
-        if (index < 0 || query.column >= model.rangeEnd || left == null || !Number.isFinite(Number(left))) return;
-        if (!simplified.stepInterpolation && query.column > columns[columns.length - 1]) return;
-        const fraction = index + 1 < columns.length ? (query.column - columns[index]) / (columns[index + 1] - columns[index]) : 0;
-        const value = simplified.stepInterpolation || right == null || !Number.isFinite(Number(right))
-          ? Number(left) : Number(left) * (1 - fraction) + Number(right) * fraction;
+        const value = s.simplifiedValueAt(simplified, query.column);
+        if (!Number.isFinite(value)) return;
         local.push({ id: query.id, rowIndex: row.index, rowId: row.rowId, sourceRowId: '', name: row.name,
-          column: query.column, value, range: s.analogDisplayRange(row.index, null, values) });
+          column: query.column, value, range: s.analogDisplayRange(row.index, null, simplified.values) });
       });
       return local.concat(raw.length ? await s.worker.call('label-points', {
         queries: raw, analogFormats: s.analogFormats,

@@ -28,6 +28,7 @@
     // Observe render failures even when ClipboardItem rejects before consuming its promises.
     resolved.catch(function () {});
     const attempt = async function (method, payload) {
+      options.checkCurrent?.();
       const types = Object.keys(payload);
       try {
         await root.navigator.clipboard.write([new root.ClipboardItem(payload)]);
@@ -117,5 +118,66 @@
     }
   }
 
-  root.VisualWaveDromImageClipboard = { capabilities, write, copyHtml };
+  // WebKit can spend seconds inside toBlob before returning to the event
+  // loop. Transfer pixels, not an ImageBitmap (some ports turn it black).
+  function pngWorker() {
+    let surface, context;
+    self.onmessage = async ({ data: { width, height, y, pixels } }) => {
+      try {
+        if (!surface) {
+          surface = new OffscreenCanvas(width, height);
+          context = surface.getContext('2d', { willReadFrequently: true });
+        }
+        const band = new ImageData(pixels, width);
+        context.putImageData(band, 0, y);
+        self.postMessage(y + band.height < height ? 'next' : await surface.convertToBlob({ type: 'image/png' }));
+      } catch (_) {
+        self.postMessage(null);
+      }
+    };
+  }
+
+  async function encodeLargePng(context, checkCurrent) {
+    const agent = root.navigator.userAgent;
+    if (!/AppleWebKit\//.test(agent) || /Chrom(?:e|ium)\//.test(agent)
+        || !root.Worker || !root.OffscreenCanvas?.prototype.convertToBlob) return null;
+    const { width, height } = context.canvas;
+    // Keep just one band in transit. Retain the original for native fallback
+    // when workers are blocked or the browser cannot allocate a second canvas.
+    const rows = Math.max(1, Math.floor(1048576 / width));
+    let url, worker, timer;
+    try {
+      url = URL.createObjectURL(new Blob(['(', pngWorker.toString(), ')()'], { type: 'text/javascript' }));
+      worker = new Worker(url);
+      return await new Promise((resolve, reject) => {
+        let y = 0;
+        const send = () => {
+          try {
+            checkCurrent?.();
+            const pixels = context.getImageData(0, y, width, Math.min(rows, height - y)).data;
+            worker.postMessage({ width, height, y, pixels }, [pixels.buffer]);
+            y += rows;
+          } catch (error) {
+            reject(error);
+          }
+        };
+        worker.onmessage = ({ data }) => {
+          if (data === 'next' && y < height) send();
+          else resolve(data instanceof Blob && data.type === 'image/png' && data.size ? data : null);
+        };
+        worker.onerror = worker.onmessageerror = () => resolve(null);
+        timer = setTimeout(() => resolve(null), 30000);
+        send();
+      });
+    } catch (error) {
+      if (error.name === 'AbortError') throw error;
+      return null;
+    } finally {
+      clearTimeout(timer);
+      worker?.terminate();
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+
+  root.VisualWaveDromImageClipboard = { capabilities, write, copyHtml, encodeLargePng };
 })(window);

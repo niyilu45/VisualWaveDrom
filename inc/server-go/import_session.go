@@ -25,6 +25,20 @@ type collectionSourceRead struct {
 type collectionReadScope struct {
 	sources map[string]collectionSourceRead
 	parser  *importParserSession
+	worker  *importBatchWorker
+	// Set only for a group of rules importing one physical file.
+	sourcePath string
+	sourceInfo os.FileInfo
+}
+
+func importSourceInfo(ctx context.Context, path string) (os.FileInfo, error) {
+	if ctx != nil {
+		if scope, ok := ctx.Value(collectionReadScopeKey{}).(*collectionReadScope); ok &&
+			scope.sourceInfo != nil && scope.sourcePath == path {
+			return scope.sourceInfo, nil
+		}
+	}
+	return os.Stat(path)
 }
 
 func newCollectionReadScope() *collectionReadScope {
@@ -32,7 +46,7 @@ func newCollectionReadScope() *collectionReadScope {
 }
 
 func (scope *collectionReadScope) text(path string, headerRow int) (collectionTextPreview, error) {
-	key := collectionPathKey(canonicalExistingPath(path))
+	key := collectionPathKey(path)
 	if source, ok := scope.sources[key]; ok && source.err == nil && (headerRow < collectionPreviewLines || source.text.headerStart == headerRow) {
 		return source.text, source.err
 	}
@@ -52,7 +66,7 @@ func (scope *collectionReadScope) prepare(rule collectionPresetPath, match colle
 	if manager == nil {
 		return rule, collectionSearchEntry{}, errors.New("NPY preview requires the local import service")
 	}
-	key := collectionPathKey(canonicalExistingPath(match.Path))
+	key := collectionPathKey(match.Path)
 	source, found := scope.sources[key]
 	if !found {
 		source.npy, source.err = manager.npyPreview(match.Path, false, 1, 5)
@@ -79,7 +93,35 @@ func importSampleForContext(ctx context.Context, path string) ([]string, error) 
 	return readImportSampleLines(path)
 }
 
-// A session belongs to one physical source file and dies with that import job.
+// Each worker belongs to one import and handles its files sequentially.
+// Custom parsers keep the isolated process they had before batching.
+type importBatchWorker struct {
+	parser *importParserSession
+}
+
+func (w *importBatchWorker) close() {
+	if w.parser != nil {
+		w.parser.close()
+		w.parser = nil
+	}
+}
+
+func (w *importBatchWorker) run(ctx context.Context, m *importManager, mapping importMapping, python pythonRuntime) (map[string]any, error) {
+	if w.parser == nil {
+		session, err := m.startParserProcess(ctx, python, "batch")
+		if err != nil {
+			return nil, err
+		}
+		w.parser = session
+	}
+	result, err := w.parser.run(mapping)
+	if err != nil {
+		// Do not send another file down a possibly interrupted pipe.
+		w.close()
+	}
+	return result, err
+}
+
 type importParserSession struct {
 	command *exec.Cmd
 	input   io.WriteCloser
@@ -91,8 +133,12 @@ type importParserSession struct {
 }
 
 func (m *importManager) startParserSession(ctx context.Context, python pythonRuntime) (*importParserSession, error) {
+	return m.startParserProcess(ctx, python, "session")
+}
+
+func (m *importManager) startParserProcess(ctx context.Context, python pythonRuntime, mode string) (*importParserSession, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	command := exec.CommandContext(ctx, python.Command, append(append([]string{}, python.PrefixArgs...), m.fileProcPath, "--mode", "session")...)
+	command := exec.CommandContext(ctx, python.Command, append(append([]string{}, python.PrefixArgs...), m.fileProcPath, "--mode", mode)...)
 	command.Dir = m.rootDir
 	input, err := command.StdinPipe()
 	if err != nil {
@@ -168,7 +214,11 @@ func groupCollectionImports(entries []collectionSearchEntry) [][]int {
 	groups := make([][]int, 0, len(entries))
 	indices := make(map[string]int)
 	for index, entry := range entries {
-		key := collectionPathKey(canonicalExistingPath(entry.Matches[0].Path))
+		if len(entry.Matches) == 0 {
+			continue // A preview can also contain formulas and unmatched rules.
+		}
+		// Matches already store canonical paths from the validated scan.
+		key := collectionPathKey(entry.Matches[0].Path)
 		group, ok := indices[key]
 		if !ok {
 			group = len(groups)
@@ -186,13 +236,25 @@ func unchangedImportSource(before os.FileInfo, path string) bool {
 }
 
 func (s *service) parseCollectionImportGroup(ctx context.Context, catalog importCatalog, search collectionSearchResult, preset collectionPreset,
-	entries []collectionSearchEntry, group []int, results []collectionImportEntryResult, progressToken string, python pythonRuntime) {
-	path := canonicalExistingPath(entries[group[0]].Matches[0].Path)
+	entries []collectionSearchEntry, group []int, results []collectionImportEntryResult, progressToken string, python pythonRuntime, worker *importBatchWorker) {
+	match := entries[group[0]].Matches[0]
+	path := canonicalExistingPath(match.Path)
 	before, groupErr := os.Stat(path)
+	// A group may wait in the worker queue after validation. Check its snapshot
+	// again on entry, and reject the entire group if it changes before completion.
+	if groupErr == nil && (path != match.Path || !match.sameVersion(before)) {
+		groupErr = errors.New("文件在搜索后发生变化，请重新搜索后导入")
+	}
 	scope := newCollectionReadScope()
+	scope.worker = worker
+	scope.sourcePath = path
+	scope.sourceInfo = before
 	defer clear(scope.sources)
 	ctx = context.WithValue(ctx, collectionReadScopeKey{}, scope)
 	if groupErr == nil && len(group) > 1 {
+		if worker != nil {
+			worker.close()
+		}
 		scope.parser, groupErr = s.imports.startParserSession(ctx, python)
 		if scope.parser != nil {
 			defer scope.parser.close()

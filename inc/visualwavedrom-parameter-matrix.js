@@ -7,10 +7,13 @@
     const additions = [], ids = new Set(tables.map((table) => table.id));
     tables.forEach((table) => {
       const used = new Set();
-      const reserved = new Set(table.rows.filter((row) => row && typeof row.id === 'string' && row.id).map((row) => row.id));
+      let reserved, legacyRows = false;
       table.rows.forEach((row, index) => {
         if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('参数行格式错误：' + table.name + ' 第 ' + (index + 1) + ' 行');
+        if (own(row, 'commonPresent')) legacyRows = true;
         if (typeof row.id !== 'string' || !row.id || used.has(row.id)) {
+          // Reserve later IDs only during legacy ID repair, not on every edit.
+          if (!reserved) reserved = new Set(table.rows.map((item) => item?.id));
           const previous = row.id, base = 'row-' + table.id + '-' + index;
           let next = base, suffix = 1;
           while (used.has(next) || reserved.has(next)) next = base + '-' + suffix++;
@@ -38,8 +41,13 @@
         });
         delete table.scenarios;
       }
-      table.rows = table.rows.filter((row) => row.commonPresent !== false);
-      table.rows.forEach((row) => { delete row.commonPresent; });
+      if (legacyRows) {
+        table.rows = table.rows.filter((row) => row.commonPresent !== false);
+        table.rows.forEach((row) => { delete row.commonPresent; });
+      } else {
+        // Keep the live row list separate from undo snapshots of its order.
+        table.rows = table.rows.slice();
+      }
     });
     tables.push(...additions); return tables;
   }
@@ -81,8 +89,10 @@
       const table = originals.get(key);
       if (!table) return null;
       if (stack.has(key) || stack.size >= 128) throw new Error('参数表循环引用或层级过深：' + table.name);
+      const refs = table.references;
+      if (!refs?.length) { result.set(key, table); return table; }
       stack.add(key);
-      const refs = table.references || [], rows = table.rows.slice(), names = new Set(rows.map((row) => raw(row.name)));
+      const rows = table.rows.slice(), names = new Set(rows.map((row) => raw(row.name)));
       refs.forEach((ref) => {
         const source = resolve(ref.tableId);
         if (!source) return;
@@ -94,20 +104,20 @@
           rows.push(Object.assign({}, row, { referenceSource: row.referenceSource || { tableId: source.id, name: source.name }, referencePath: [source.id, ...(row.referencePath || [])] }));
         });
       });
-      const next = refs.length ? Object.assign({}, table, { rows, referenceOwnerId: table.id }) : table;
+      const next = Object.assign({}, table, { rows, referenceOwnerId: table.id });
       stack.delete(key); result.set(key, next); return next;
     }
     return tables.map((table) => resolve(table.id));
   }
   function referenceSections(tables, tableId, columns) {
     const resolved = columns || all(tables), table = resolved.find((item) => item.id === tableId);
-    if (!table) return [];
+    if (!table?.references?.length) return [];
     const winners = new Map(table.rows.map((row) => [raw(row.name), row]));
-    return (table.references || []).map((ref) => {
+    return table.references.map((ref) => {
       const source = resolved.find((item) => item.id === ref.tableId);
       const selected = own(ref, 'rowIds') ? new Set(ref.rowIds) : null;
       const namedRows = source ? source.rows.filter((row) => raw(row.name).trim()) : [];
-      const available = new Set(namedRows.map((row) => row.id));
+      const available = selected && new Set(namedRows.map((row) => row.id));
       const rows = namedRows.filter((row) => !selected || selected.has(row.id)).map((row) => {
         const winner = winners.get(raw(row.name));
         return { row, winner, used: !!winner && !!winner.referencePath && winner.referencePath[0] === source.id && winner.id === row.id };
@@ -122,9 +132,10 @@
   function editEffective(tables, tableId, edits, makeId) {
     const table = owner(tables, tableId);
     if (!table) throw new Error('参数表已不存在');
+    const index = edits.length > 1 ? new Map(table.rows.map((row) => [row.id, row])) : null;
     edits.forEach(({ before, after }) => {
       // Only a local row ID identifies an edit. Overrides are new rows; let validation reject duplicate names.
-      let row = before && !before.referenceSource && table.rows.find((item) => item.id === before.id);
+      let row = before && !before.referenceSource && (index ? index.get(before.id) : table.rows.find((item) => item.id === before.id));
       if (!row) { row = { id: makeId(), name: after.name, val: raw(after.val), description: raw(after.description) }; table.rows.push(row); }
       ['name', 'val', 'description'].forEach((field) => { if (!before || raw(before[field]) !== raw(after[field])) row[field] = raw(after[field]); });
     });

@@ -45,6 +45,8 @@ label { display: inline-flex; gap: 0.35rem; align-items: center; }
 .timing-detail { overflow: auto; max-height: 52%; min-height: 8rem; padding: 0.75rem; border-top: 1px solid var(--border); }
 .timing-detail h2 { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
 .timing-detail p { margin-bottom: 0.6rem; overflow-wrap: anywhere; font-size: 0.8rem; }
+.timing-detail-batch { display: block; content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--entries) * 3.25rem); }
+.timing-detail p .timing-detail-batch { contain-intrinsic-block-size: auto calc(var(--entries) * 1.25rem); }
 #timing-diagnostic-details > summary { width: fit-content; max-width: 100%; min-height: 2rem; padding: 0.25rem 0.55rem; border: 1px solid var(--border); border-radius: 4px; background: #232b34; cursor: pointer; }
 #timing-diagnostic-details > summary:hover { background: #303e4b; }
 #timing-diagnostic-details > div { margin-top: 0.6rem; }
@@ -72,7 +74,7 @@ label { display: inline-flex; gap: 0.35rem; align-items: center; }
 .timing-scroll { position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; touch-action: pan-y; }
 #timing-spacer, #timing-original-spacer { width: 100%; pointer-events: none; }
 .timing-pan { position: relative; flex: none; height: 20px; margin: 0.2rem 0.75rem; background: #10171f; box-shadow: inset 0 0 0 1px var(--border); border-radius: 4px; touch-action: none; user-select: none; }
-.timing-pan-thumb { position: absolute; top: 3px; height: 14px; left: 0; width: 100%; border-radius: 3px; background: #829bb2; cursor: grab; }
+.timing-pan-thumb { position: absolute; top: 3px; height: 14px; left: 0; width: 100%; min-width: min(28px, 100%); border-radius: 3px; background: #829bb2; cursor: grab; }
 .timing-pan-thumb:hover, .timing-pan.dragging .timing-pan-thumb { background: #b1c6d9; }
 .timing-pan.dragging .timing-pan-thumb { cursor: grabbing; }
 .timing-pan-thumb[aria-disabled="true"] { background: #5c6b79; cursor: default; }

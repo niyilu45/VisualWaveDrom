@@ -20,9 +20,17 @@ import (
 // The pointer lives outside the movable database. A pending choice is applied
 // only while no process from this installation can be using the old location.
 type cacheLocation struct {
-	Installation string  `json:"installation,omitempty"`
-	Parent       string  `json:"parent"`
-	Next         *string `json:"next,omitempty"`
+	Installation string          `json:"installation,omitempty"`
+	Parent       string          `json:"parent"`
+	Next         *string         `json:"next,omitempty"`
+	Stage        string          `json:"stage,omitempty"`
+	Move         *cacheMoveProof `json:"move,omitempty"`
+	Previous     *string         `json:"previous,omitempty"`
+}
+
+type cacheMoveProof struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
 }
 
 func cacheLocationPath(root string) string {
@@ -84,10 +92,13 @@ func loadCacheDirectory(cfg *config) (cacheLocation, error) {
 	if err != nil {
 		return loc, err
 	}
-	if loc.Parent != "" {
-		// Never create an empty replacement for an unplugged cache disk.
+	if loc.Parent != "" || loc.Stage != "" || loc.Previous != nil {
+		// Never replace a missing original with an empty database during retry.
 		if _, err = os.Stat(operationsPath(dir)); err != nil {
 			return loc, fmt.Errorf("configured cache unavailable, reconnect its disk: %w", err)
+		}
+		if (loc.Stage != "" || loc.Previous != nil) && !hasSQLiteHeader(operationsPath(dir)) {
+			return loc, errors.New("原缓存为空或已损坏，已保留迁移副本，请先恢复原缓存")
 		}
 	}
 	cfg.tempDir, cfg.statePath = dir, filepath.Join(dir, ".visualwavedrom-state.json")
@@ -118,13 +129,51 @@ func measureCache(dir string) (cacheUsage, error) {
 
 const cacheReserve = 64 << 20
 
+var errCacheSpace = errors.New("磁盘空间不足，请在设置 → 缓存管理中清理缓存或更换目录")
+
 func checkCacheSpace(dir string, size int64) error {
 	if dir != "" {
 		if free, err := cacheFreeBytes(dir); err == nil && free-size < cacheReserve {
-			return errors.New("磁盘空间不足，请在设置 → 缓存管理中清理缓存或更换目录")
+			return errCacheSpace
 		}
 	}
 	return nil
+}
+
+// Only scan existing chunks when there is too little room for a full rewrite.
+// The same transaction will keep identical chunks, even in older libraries
+// whose chunk boundaries need not match the current writer's.
+func checkDraftChunkBudget(tx *libraryTx, doc preparedDocument, available int64) error {
+	if available < 0 {
+		return errCacheSpace
+	}
+	needed := int64(len(doc.Content))
+	if needed <= available {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT chunk_index, content_chunk FROM vwd_document_chunks
+		WHERE document_name=? AND chunk_index>=0 AND chunk_index<?`, doc.Name, len(doc.ContentChunks))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var old string
+		if err := rows.Scan(&i, &old); err != nil {
+			return err
+		}
+		if old == doc.ContentChunks[i] {
+			needed -= int64(len(old))
+			if needed <= available {
+				return nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return errCacheSpace
 }
 
 // A legacy file keeps its space after DELETE. Do not attempt an in-place
@@ -229,8 +278,117 @@ func rebaseDrafts(from, to, stage string) error {
 	return tx.Commit()
 }
 
+var cacheMoveName = regexp.MustCompile(`^\.cache-move-[0-9]+$`)
+
+// A killed VACUUM INTO can leave most of the database on the destination
+// disk. Only reclaim the recorded scratch files, never a published database.
+func discardCacheStage(target, name string) {
+	if !cacheMoveName.MatchString(name) {
+		return
+	}
+	stage := filepath.Join(target, name)
+	if info, err := os.Lstat(stage); err != nil || !info.IsDir() || plainToolPath(stage) != nil {
+		return
+	}
+	for _, suffix := range []string{"-journal", "-wal", "-shm", ""} {
+		file := operationsPath(stage) + suffix
+		if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
+			if e := os.Remove(file); e != nil {
+				log.Printf("Could not remove interrupted cache copy: %v", e)
+			}
+		}
+	}
+	_ = os.Remove(stage) // Leaves any unrelated files in place.
+}
+
+// A published copy can outlive the process on either side of the location
+// switch. A filename alone never authorizes adopting it or removing its source.
+func cacheCopyProof(source, target string) (*cacheMoveProof, error) {
+	for _, file := range []string{source, target} {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(file + suffix); !errors.Is(err, os.ErrNotExist) {
+				return nil, errors.New("缓存仍有数据库日志，已保留两份文件")
+			}
+		}
+	}
+	from, err := hashToolFile(source)
+	if err != nil {
+		return nil, err
+	}
+	to, err := hashToolFile(target)
+	if err != nil {
+		return nil, err
+	}
+	return &cacheMoveProof{Source: from, Target: to}, nil
+}
+
+func verifyCacheMove(cfg config, loc cacheLocation, source, target string) error {
+	if loc.Move == nil || loc.Installation != cacheInstallation(cfg.rootDir) || samePath(source, target) {
+		return errors.New("无法确认迁移记录，已保留两份文件")
+	}
+	proof, err := cacheCopyProof(source, target)
+	if err != nil {
+		return err
+	}
+	if *proof != *loc.Move {
+		return errors.New("迁移中断后缓存已改变，已保留两份文件")
+	}
+	return nil
+}
+
+func retireCacheSource(root, oldPath, parent string) error {
+	if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeCacheLocation(root, cacheLocation{Parent: parent})
+}
+
+func resumeCacheRetirement(cfg config, loc cacheLocation) error {
+	previous, err := cacheDirectory(cfg, *loc.Previous)
+	if err != nil {
+		return err
+	}
+	oldPath := operationsPath(previous)
+	if _, err = os.Lstat(oldPath); errors.Is(err, os.ErrNotExist) {
+		return writeCacheLocation(cfg.rootDir, cacheLocation{Parent: loc.Parent})
+	}
+	if err = verifyCacheMove(cfg, loc, oldPath, operationsPath(cfg.tempDir)); err != nil {
+		return err
+	}
+	return retireCacheSource(cfg.rootDir, oldPath, loc.Parent)
+}
+
 func moveCache(cfg config, loc cacheLocation) error {
 	from := cfg.tempDir
+	oldPath := operationsPath(from)
+	if err := plainToolPath(oldPath); err != nil {
+		return err
+	}
+	activate := func() error {
+		return writeCacheLocation(cfg.rootDir, cacheLocation{Parent: *loc.Next, Previous: &loc.Parent, Move: loc.Move})
+	}
+	if loc.Move != nil && cacheMoveName.MatchString(loc.Stage) {
+		target, err := cacheDirectory(cfg, *loc.Next)
+		if err != nil {
+			return err
+		}
+		newPath := operationsPath(target)
+		if _, err = os.Lstat(newPath); err == nil {
+			stage := filepath.Join(target, loc.Stage)
+			if _, e := os.Lstat(operationsPath(stage)); !errors.Is(e, os.ErrNotExist) {
+				return errors.New("目标缓存已经存在")
+			}
+			if err = verifyCacheMove(cfg, loc, oldPath, newPath); err != nil {
+				return err
+			}
+			if info, e := os.Lstat(stage); e == nil && info.IsDir() && plainToolPath(stage) == nil {
+				_ = os.Remove(stage) // Only an empty staging directory.
+			}
+			return activate()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if err := migrateLegacyOperations(cfg); err != nil {
 		return err
 	}
@@ -238,19 +396,26 @@ func moveCache(cfg config, loc cacheLocation) error {
 	if err != nil {
 		return err
 	}
+	if loc.Stage != "" && loc.Installation == cacheInstallation(cfg.rootDir) {
+		if target, e := cacheDirectory(cfg, *loc.Next); e == nil {
+			discardCacheStage(target, loc.Stage)
+		}
+	}
 	to, err := cacheDestination(cfg, *loc.Next, usage.Bytes-usage.Unused)
 	if err != nil {
 		return err
 	}
-	oldPath, newPath := operationsPath(from), operationsPath(to)
-	if err = plainToolPath(oldPath); err != nil {
-		return err
-	}
+	newPath := operationsPath(to)
 	stage, err := os.MkdirTemp(to, ".cache-move-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	loc.Stage = filepath.Base(stage)
+	loc.Move = nil
+	defer discardCacheStage(to, loc.Stage)
+	if err = writeCacheLocation(cfg.rootDir, loc); err != nil {
+		return err
+	}
 	src, err := openOperations(from)
 	if err != nil {
 		return err
@@ -268,18 +433,22 @@ func moveCache(cfg config, loc cacheLocation) error {
 	if err = rebaseDrafts(from, to, stage); err != nil {
 		return err
 	}
+	loc.Move, err = cacheCopyProof(oldPath, operationsPath(stage))
+	if err != nil {
+		return err
+	}
+	if err = writeCacheLocation(cfg.rootDir, loc); err != nil {
+		return err
+	}
 	if _, e := os.Lstat(newPath); !errors.Is(e, os.ErrNotExist) {
 		return errors.New("目标缓存已经存在")
 	}
 	if err = os.Rename(operationsPath(stage), newPath); err != nil {
 		return err
 	}
-	if err = writeCacheLocation(cfg.rootDir, cacheLocation{Parent: *loc.Next}); err != nil {
+	if err = activate(); err != nil {
 		_ = os.Remove(newPath)
 		return err
-	}
-	if err = os.Remove(oldPath); err != nil {
-		log.Printf("Old cache retained: %v", err)
 	}
 	return nil
 }
@@ -299,11 +468,22 @@ func prepareCache(cfg *config) (func(), error) {
 				}
 			}
 		}
-		if err == nil && loc.Next != nil {
+		var cleanupErr error
+		if err == nil && loc.Previous != nil {
+			cleanupErr = resumeCacheRetirement(*cfg, loc)
+		} else if err == nil && loc.Next != nil {
 			if err = moveCache(*cfg, loc); err != nil {
 				cfg.cacheWarning = "迁移未完成，仍使用原缓存：" + err.Error()
 				log.Print(cfg.cacheWarning)
+			} else {
+				// Still under the exclusive installation lock. Only retire
+				// the source we just copied, never a re-read settings path.
+				cleanupErr = retireCacheSource(root, operationsPath(cfg.tempDir), *loc.Next)
 			}
+		}
+		if cleanupErr != nil {
+			cfg.cacheWarning = "旧缓存未清理：" + cleanupErr.Error()
+			log.Print(cfg.cacheWarning)
 		}
 		lock()
 	}
@@ -423,7 +603,7 @@ func (s *service) cacheStatus(action, directory string) (map[string]any, error) 
 	fallback := filepath.Join(cfg.rootDir, ".tmp")
 	released := int64(0)
 	var warning string
-	if loc.Next != nil {
+	if loc.Next != nil || loc.Previous != nil {
 		warning = cfg.cacheWarning
 	}
 	switch action {
@@ -435,7 +615,7 @@ func (s *service) cacheStatus(action, directory string) (map[string]any, error) 
 				parent = ""
 			}
 		}
-		loc.Next = nil
+		loc.Next, loc.Stage, loc.Move, loc.Previous = nil, "", nil, nil
 		if parent != loc.Parent && (parent == "" || loc.Parent == "" || !samePath(parent, loc.Parent)) {
 			target, e := cacheDestination(cfg, parent, usage.Bytes-usage.Unused)
 			if e != nil {

@@ -278,13 +278,20 @@
     if (!trigger || !dialog) return;
     const directory = get('directory');
     const status = get('status');
+    const browserOnly = !/^https?:$/.test(location.protocol);
+    if (browserOnly) {
+      get('path-controls').hidden = true;
+      get('free').parentElement.hidden = true;
+      get('save').hidden = true;
+      get('clean').title = '只清理已关闭窗口的撤销记录，保留正在编辑的内容和旧版记录';
+    }
     const size = n => n < 0 ? '未知' : n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GiB'
       : n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : Math.ceil(n / 1024) + ' KiB';
     let info = null;
     let busy = false;
     function controls() {
       for (const control of get('form').elements) {
-        control.disabled = control !== get('close') && (busy || !info);
+        control.disabled = control !== get('close') && (busy || !info || (browserOnly && control !== get('clean')));
       }
       get('save').disabled ||= !directory.value.trim() || directory.value.trim() === info?.directory;
     }
@@ -295,7 +302,15 @@
       status.dataset.error = 'false';
       status.textContent = action === 'clean' ? '正在清理缓存…' : action === 'save' ? '正在检查目录…' : '正在读取…';
       try {
-        if (!/^https?:$/.test(location.protocol)) throw new Error('本地缓存管理需要通过 BAT 或 SH 启动。直接打开 HTML 时，缓存由浏览器管理。');
+        if (browserOnly) {
+          info = await window.VisualWaveDromUndoArchive.browserCache(action === 'clean');
+          get('current').textContent = '浏览器撤销缓存（不含旧版记录）';
+          get('size').textContent = size(info.bytes);
+          get('unused').textContent = size(info.unused);
+          get('target').textContent = '仅清理已关闭窗口的撤销记录。通过 BAT 或 SH 启动可设置本地缓存目录。';
+          status.textContent = action === 'clean' ? '已清理 ' + size(info.released) + '。' : '';
+          return;
+        }
         const options = { cache: 'no-store' };
         if (action) {
           options.method = 'POST';
@@ -342,7 +357,7 @@
     get('close').addEventListener('click', () => dialog.close());
     get('pick').addEventListener('click', () => run('pick'));
     get('clean').addEventListener('click', () => run('clean'));
-    get('form').addEventListener('submit', event => { event.preventDefault(); void run('save'); });
+    get('form').addEventListener('submit', event => { event.preventDefault(); if (!browserOnly) void run('save'); });
     dialog.addEventListener('keydown', event => event.stopPropagation());
   }
 

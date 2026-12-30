@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=clock-runs-v1';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=compare-samples-v1';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -17,6 +17,7 @@
   const CURSOR_HIT_RADIUS = 10;
   const PAN_PREFETCH_VIEWPORTS = 1;
   const PAN_BUFFER_MAX_CSS_WIDTH = 8192;
+  const PAN_BATCH_SEGMENTS = 16384;
   const ZOOM_PREVIEW_WIDTH = 2400;
   const WIDE_ZOOM_MARGIN = 2.25;
   const DENSE_ZOOM_CYCLES_PER_PIXEL = 0.7;
@@ -29,15 +30,18 @@
   // but the regular scope is faster drawing its initial view directly.
   const linuxChromium = /^Linux\b/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
   const windowsWebKit = webKit && /^Win/.test(platform);
-  const preferBusStrips = windowsWebKit || linuxChromium;
   const firefox = /Firefox\//.test(userAgent);
+  const OVERLAY_BAND_MIN_PIXELS = 2 * 1024 * 1024;
   // On wide Windows Chromium canvases the per-column drawing commands
   // can fill the graphics queue faster than a single native path.
   const preferWidePaths = /^Win/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
   const preferBusTiles = firefox || windowsWebKit;
+  const preferComparisonTiles = preferBusTiles || linuxChromium;
   const BUS_TILE_CELLS = 16;
+  const BUS_CACHE_PIXELS = 1536 * 1024;
   const MIN_TILED_RUN = 64;
   const BUS_LABEL_WIDTH = 38;
+  const MIN_DIGIT_LABEL_WIDTH = 17;
 
   function scopeStartupElapsedMs() {
     const state = global.__visualWaveDromScopeBootstrap;
@@ -201,10 +205,10 @@
     return { time, value, first, stop, count };
   }
 
-  function initialTargetPointCount(totalColumns) {
-    const total = Math.max(2, Math.floor(Number(totalColumns) || 2));
+  function initialTargetPointCount(totalColumns, step) {
+    const total = Math.max(1, Math.floor(Number(totalColumns) || 1));
     return total <= FULL_RESOLUTION_TARGET_LIMIT
-      ? total
+      ? Math.max(2, total / step)
       : Math.min(total, LARGE_WAVE_TARGET_POINTS);
   }
 
@@ -240,10 +244,11 @@
   // Worker responses are immutable. Reuse merged runs across redraws without
   // retaining the samples of viewports that have since been discarded.
   const displayBucketCache = new WeakMap();
-  function mergedDisplayBuckets(items) {
-    if (!Array.isArray(items)) return [];
+  function forEachDisplayBucket(items, visit) {
+    if (items?.busLabels) return global.VisualWaveDromScopeWorkerCore.visitBusPixels(items, visit);
+    if (!Array.isArray(items)) return;
     const cached = displayBucketCache.get(items);
-    if (cached) return cached;
+    if (cached) return cached.forEach(visit);
     const result = [];
     let extended = false;
     items.forEach((candidate) => {
@@ -270,7 +275,7 @@
       result.push(candidate);
     });
     displayBucketCache.set(items, result);
-    return result;
+    result.forEach(visit);
   }
 
   function normalizeTransientFormulaState(value) {
@@ -497,47 +502,13 @@
     return { radix, bitWidth, signed };
   }
 
-  function parseBusInteger(value) {
-    let token = String(value == null ? '' : value).trim().replace(/_/g, '');
-    if (!token || /^(x|z)$/i.test(token)) return null;
-    let negative = false;
-    if (token[0] === '+' || token[0] === '-') {
-      negative = token[0] === '-';
-      token = token.slice(1);
-    }
-    if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+)$/.test(token)) {
-      return null;
-    }
-    try {
-      const parsed = BigInt(token);
-      return negative ? -parsed : parsed;
-    } catch (_error) {
-      return null;
-    }
-  }
-
-  function formatBusValue(value, candidate) {
-    const text = String(value == null ? '' : value).trim();
-    if (!text || /^(x|z)$/i.test(text)) return text.toLowerCase();
-    const integer = parseBusInteger(text);
-    if (integer == null) return text;
-    const format = normalizeBusFormat(candidate);
-    const interpreted = format.signed
-      ? BigInt.asIntN(format.bitWidth, integer)
-      : BigInt.asUintN(format.bitWidth, integer);
-    const negative = interpreted < 0n;
-    const magnitude = negative ? -interpreted : interpreted;
-    let digits = magnitude.toString(format.radix);
-    if (format.radix === 16) digits = digits.toUpperCase();
-    // Avoid allocating thousands of leading zeroes per sample on very wide buses.
-    if (!negative && format.radix !== 10 && format.bitWidth <= 1024) {
-      const groupSize = format.radix === 2 ? 1 : (format.radix === 8 ? 3 : 4);
-      digits = digits.padStart(Math.ceil(format.bitWidth / groupSize), '0');
-    }
-    const prefix = format.radix === 2
-      ? '0b'
-      : (format.radix === 8 ? '0o' : (format.radix === 16 ? '0x' : ''));
-    return (negative ? '-' : '') + prefix + digits;
+  function fitsBusLabel(value, pixelWidth) {
+    if (pixelWidth > BUS_LABEL_WIDTH) return true;
+    // Short integers and array markers fit narrower cells. Allow both
+    // bevels and seven pixels per character without measuring each sample.
+    if (pixelWidth < MIN_DIGIT_LABEL_WIDTH) return false;
+    const text = String(value);
+    return text.length * 7 + 10 <= pixelWidth && (text === 'arr' || /^-?\d+$/.test(text));
   }
 
   function compactBusLabel(value, pixelWidth) {
@@ -566,10 +537,8 @@
   function cacheBusShape(tiles, key, canvas) {
     // Share the original 6 MiB pixel budget between tiles and native strips.
     let pixels = canvas.width * canvas.height;
-    if (preferBusStrips) {
-      for (const tile of tiles.values()) pixels += tile.width * tile.height;
-    }
-    while (tiles.size && (tiles.size >= 32 || pixels > 1536 * 1024)) {
+    for (const tile of tiles.values()) pixels += tile.width * tile.height;
+    while (tiles.size && (tiles.size >= 32 || pixels > BUS_CACHE_PIXELS)) {
       const [oldKey, old] = tiles.entries().next().value;
       tiles.delete(oldKey);
       pixels -= old.width * old.height;
@@ -580,38 +549,67 @@
 
   // Reuse native strips only on pixel boundaries. Fractional pans need the
   // original pattern so the anti-aliased edges keep their exact position.
-  function paintBusStrip(ctx, tiles, tile, key, left, top, width, period) {
+  function paintBusStrip(ctx, tiles, tile, key, left, top, width, period, count, maxPixels) {
     const t = ctx.getTransform();
     if (t.b || t.c || t.d !== t.a || (linuxChromium && t.a <= 1)) return false;
     const x = left * t.a + t.e, y = top * t.d + t.f;
     if (!Number.isInteger(x)) return false;
     const iy = Math.floor(y), dy = y - iy;
-    const w = Math.ceil(width * t.a), h = Math.ceil(tile.height * t.d / 2 + dy);
-    if (w * h > 160 * 1024) return false;
-    const id = [key, t.a, width, dy].join('/');
+    const pixels = width * t.a;
+    const h = Math.ceil(tile.height * t.d / 2 + dy);
+    let w = Math.ceil(pixels);
+    let repeats = 1;
+    if (w * h > maxPixels) {
+      // A wide strip can share a shorter image only when each copy ends
+      // on both a device pixel and a complete tile, with no fractional seam.
+      for (let n = 2; n <= 8; n++) {
+        if (count % (n * BUS_TILE_CELLS) || pixels % n || pixels / n * h > maxPixels) continue;
+        repeats = n;
+        w = pixels / n;
+        break;
+      }
+      // For uneven spans Firefox still benefits from caching a substantial
+      // prefix. Keep the pattern origin unchanged when drawing the tail.
+      if (repeats === 1) {
+        w = Math.floor(maxPixels / h);
+        if (!firefox || w * 3 < pixels) return false;
+      }
+    }
+    const id = [key, t.a, width, dy, w].join('/');
+    const scaleX = t.a * period / tile.width;
     let strip = tiles.get(id);
-    if (!strip) {
+    const cacheMiss = !strip;
+    if (cacheMiss) {
       strip = document.createElement('canvas');
       strip.width = w;
       strip.height = h;
       const paint = strip.getContext('2d');
       const pattern = paint && paint.createPattern(tile, 'repeat-x');
       if (!pattern) return false;
-      paint.setTransform(t.a * period / tile.width, 0, 0, t.d / 2, 0, dy);
+      paint.setTransform(scaleX, 0, 0, t.d / 2, 0, dy);
       paint.fillStyle = pattern;
       paint.fillRect(0, 0, width * tile.width / period, tile.height);
-      cacheBusShape(tiles, id, strip);
     }
+    const partial = repeats * w < pixels;
+    const tail = partial && ctx.createPattern(tile, 'repeat-x');
+    if (partial && !tail) return false;
     ctx.save();
     ctx.resetTransform();
-    ctx.drawImage(strip, x, iy);
+    for (let i = 0; i < repeats; i++) ctx.drawImage(strip, x + i * w, iy);
+    if (tail) {
+      ctx.setTransform(scaleX, 0, 0, t.d / 2, x, y);
+      ctx.fillStyle = tail;
+      ctx.fillRect(w / scaleX, 0, (pixels - w) / scaleX, tile.height);
+    }
     ctx.restore();
+    // Cache insertion can evict and zero the tile used to paint the tail.
+    if (cacheMiss) cacheBusShape(tiles, id, strip);
     return true;
   }
 
   // At high density the geometry of adjacent, unlabelled cells repeats.
   // Cache only the painted shape, never samples, signal names or positions.
-  function paintBusRun(ctx, tiles, left, right, count, top, bottom, color) {
+  function paintBusRun(ctx, tiles, left, right, count, top, bottom, color, comparison) {
     const height = bottom - top;
     const period = BUS_TILE_CELLS * (right - left) / count;
     const key = [color, height, period.toFixed(5)].join(':');
@@ -634,7 +632,11 @@
       paint.stroke();
       cacheBusShape(tiles, key, tile);
     }
-    if (preferBusStrips && paintBusStrip(ctx, tiles, tile, key, left, top - 5, right - left, period)) return true;
+    // Leave room for both panes' default colors. Oversized strips would
+    // evict one another on every draw at high device scales.
+    const stripBudget = comparison ? BUS_CACHE_PIXELS / (2 * COLORS.length) - tile.width * tile.height
+      : windowsWebKit ? 160 * 1024 : 0;
+    if (stripBudget > 0 && paintBusStrip(ctx, tiles, tile, key, left, top - 5, right - left, period, count, stripBudget)) return true;
     const pattern = ctx.createPattern(tile, 'repeat-x');
     if (!pattern) return false;
     ctx.save();
@@ -697,32 +699,70 @@
     };
   }
 
-  function simplifiedBusSegments(row, columns, rangeEnd, busFormat) {
+  function simplifiedBusValue(row, index, busFormat) {
+    const value = row.values[index];
+    return value == null || value === '' ? ''
+      : global.VisualWaveDromScopeWorkerCore.formatBusValue(row.labels?.[index] ?? value, busFormat);
+  }
+
+  // Index runs only for wide windows. A zoomed-in edit must not need a
+  // full-row scan, and an obsolete snapshot must not keep its index alive.
+  const simplifiedBusRuns = new WeakMap();
+  function simplifiedBusBoundaries(row, busFormat) {
+    const cached = simplifiedBusRuns.get(row);
+    if (cached && cached.format === busFormat) return cached.starts;
+    const format = global.VisualWaveDromScopeWorkerCore.busLabelFormatter(row, busFormat);
+    const starts = new Uint32Array(row.values.length);
+    let previous, count = 0;
+    for (let i = 0; i < starts.length; i++) {
+      const raw = row.values[i];
+      const value = raw == null || raw === '' ? '' : format(row.labels?.[i] ?? raw);
+      if (previous !== value) starts[count++] = i;
+      previous = value;
+    }
+    const runs = count < starts.length / 2 ? starts.slice(0, count) : starts.subarray(0, count);
+    simplifiedBusRuns.set(row, {format: busFormat, starts: runs});
+    return runs;
+  }
+
+  function simplifiedBusSegments(row, columns, rangeEnd, busFormat, pixelSpan, first = 0, last = columns.length - 1) {
     const segments = [];
-    columns.forEach((column, pointIndex) => {
-      const rawValue = row.values[pointIndex];
-      const unknown = rawValue == null || rawValue === '';
-      const value = unknown
-        ? ''
-        : formatBusValue(
-          row.labels && row.labels[pointIndex] != null
-            ? row.labels[pointIndex]
-            : rawValue,
-          busFormat
-        );
-      const end = pointIndex + 1 < columns.length
-        ? columns[pointIndex + 1]
-        : rangeEnd;
+    const runs = last - first >= 1024 && simplifiedBusBoundaries(row, busFormat);
+    let cursor = runs ? global.VisualWaveDromScopeWorkerCore.retainedPointIndex(runs, first) : first;
+    const limit = runs ? runs.length : last + 1;
+    for (; cursor < limit; cursor++) {
+      const pointIndex = runs ? runs[cursor] : cursor;
+      if (pointIndex > last) break;
+      const column = columns[pointIndex];
+      const next = runs ? runs[cursor + 1] : cursor + 1;
+      const end = columns[next] ?? rangeEnd;
       const previous = segments[segments.length - 1];
-      if (previous
-          && previous.unknown === unknown
-          && (unknown || previous.value === value)
-          && Math.abs(previous.end - column) < 1e-7) {
-        previous.end = end;
-      } else {
-        segments.push({ start: column, end, value, unknown });
+      // Adjacent subpixel boxes overlap. Paint their union, keeping
+      // isolated pulses, readable plateaus and unknown bands distinct.
+      if (runs && end - column <= pixelSpan) {
+        const raw = row.values[pointIndex];
+        const unknown = raw == null || raw === '';
+        if (previous?.dense && !previous.mixed && previous.unknown === unknown) previous.end = end;
+        else if (previous?.dense && end - previous.start <= pixelSpan) {
+          previous.end = end;
+          previous.unknown = previous.mixed = true;
+        } else segments.push({start: column, end, unknown, dense: true});
+        continue;
       }
-    });
+      const value = simplifiedBusValue(row, pointIndex, busFormat);
+      if (!runs && previous && previous.value === value) previous.end = end;
+      else segments.push({start: column, end, value, unknown: !value});
+    }
+    // A series alternating data and x can have thousands of mixed pixels.
+    // Merge adjacent mixed buckets only after both states were seen in each.
+    if (runs) {
+      let count = 0;
+      for (const segment of segments) {
+        if (segment.mixed && segments[count - 1]?.mixed) segments[count - 1].end = segment.end;
+        else segments[count++] = segment;
+      }
+      segments.length = count;
+    }
     return segments;
   }
 
@@ -737,6 +777,9 @@
       this.windowCancelTimer = 0;
       this.closed = false;
       this.fallback = global.VisualWaveDromScopeWorkerCore || null;
+    }
+
+    startWorker() {
       try {
         const worker = this.worker = new Worker(WORKER_URL);
         worker.addEventListener('message', (event) => {
@@ -788,19 +831,44 @@
       pending.resolve(response.result);
     }
 
+    releaseRetainedNavigation() {
+      if (!this.retainedNavigation) return;
+      this.retainedNavigation = null;
+      this.worker?.postMessage({type: 'release-retained'});
+    }
+
     call(type, payload) {
       if (this.closed) return Promise.reject(new Error('Scope window closed'));
+      // The opener may still be reading history. A reload while waiting
+      // should not start and immediately tear down an unused worker.
+      if (!this.sequence) this.startWorker();
       const requestId = ++this.sequence;
       const request = Object.assign({}, payload || {}, { type, requestId });
       // Only digital traces draw clock and gap markers, never bus traces.
-      if (type === 'window' || type === 'compare-window') request.omitBusDecorations = true;
+      if (type === 'window' || type === 'compare-window') {
+        request.omitBusDecorations = true;
+        request.compactBusPixels = !!this.fallback?.visitBusPixels;
+      }
       if (this.worker) {
+        // Worker messages are ordered. Keep just the last searched trace,
+        // and send only its id for subsequent lookups on the same snapshot.
+        if (type === 'prepare') this.retainedNavigation = null;
+        if (type === 'navigate' && request.retained && this.workerReady) {
+          const prior = this.retainedNavigation;
+          const {columns, values, mode} = request.retained;
+          request.retained = prior && prior.columns === columns && prior.values === values && prior.mode === mode
+            ? {id: prior.id} : {id: requestId, columns, values, mode};
+        }
         if ((type === 'window' || type === 'compare-window') && this.fallback?.unpackWindowResult) {
           request.packWindow = true;
+          request.compactBusSegments = !!this.fallback.readBusSegment;
         }
         return new Promise((resolve, reject) => {
           this.pending.set(requestId, { resolve, reject, request: this.workerReady ? null : request });
-          try { this.worker.postMessage(request); }
+          try {
+            this.worker.postMessage(request);
+            if (request.retained?.id === requestId) this.retainedNavigation = request.retained;
+          }
           catch (error) { this.pending.delete(requestId); reject(error); }
         });
       }
@@ -838,7 +906,7 @@
     }
 
     cancelWindowWork() {
-      if (this.closed) return this.windowGeneration;
+      if (this.closed || !this.sequence) return this.windowGeneration;
       this.windowGeneration += 1;
       if (this.windowCancelTimer) return this.windowGeneration;
       this.windowCancelTimer = global.setTimeout(() => {
@@ -865,11 +933,11 @@
       if (this.windowCancelTimer) global.clearTimeout(this.windowCancelTimer);
       this.windowCancelTimer = 0;
       if (this.worker) this.worker.terminate();
-      else {
+      else if (this.sequence) {
         const core = this.fallback || global.VisualWaveDromScopeWorkerCore;
         if (core) void core.handleRequest({ type: 'dispose' });
       }
-      this.worker = null; this.fallback = null;
+      this.worker = null; this.fallback = null; this.retainedNavigation = null;
       this.pending.forEach((item) => {
         if (item.timer) global.clearTimeout(item.timer);
         item.reject(new Error('Scope window closed'));
@@ -905,6 +973,8 @@
       this.windowData = null;
       this.simplified = null;
       this.simplifiedDisplayActive = false;
+      this.simplifiedRanges = new WeakMap();
+      this.simplifiedAnalogSeries = new WeakMap();
       this.outputContent = '';
       this.viewStart = 0;
       this.viewEnd = 1;
@@ -961,12 +1031,14 @@
       this.drawFrame = 0;
       this.pendingDrawOptions = null;
       this.viewportPaintDeferred = false;
+      this.pendingFit = null;
       this.plotBaseCanvas = null;
       this.plotBaseCacheKey = '';
-      this.plotOverlayBands = null;
+      this.plotOverlayLayer = null;
       this.plotBaseRevision = 0;
       this.plotPanBuffer = null;
       this.plotPanBufferTimer = 0;
+      this.panBufferBuild = null;
       this.backgroundWindowPausedUntil = 0;
       this.buildSequence = 0;
       this.simplifySequence = 0;
@@ -1055,6 +1127,8 @@
       this.zoomFallback = null;
       this.shortcutEvents?.abort();
       this.pointLabels.dispose();
+      this.cancelPanBufferBuild();
+      this.drag?.mouseEvents?.abort();
       ['windowRequestSequence', 'visibleWindowRequestSequence', 'overviewDataRequestSequence',
         'formulaRefreshSequence', 'cursorInspectSequence', 'cursorNavigationSequence', 'buildSequence'].forEach((key) => { this[key]++; });
       ['scheduleWindowRequest', 'scheduleBuild', 'scheduleOverviewDataRequest',
@@ -1086,10 +1160,13 @@
       if (this.analogStrip?.ctx) canvases.add(this.analogStrip.ctx.canvas);
       this.analogStrip = null;
       canvases.forEach((canvas) => { canvas.width = 0; canvas.height = 0; });
-      ['document', 'meta', 'windowData', 'windowFormats', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
-        'plotPanBuffer', 'windowBuildPromise', 'windowBackgroundPromise', 'overviewDataRequestPromise',
+      this.plotOverlayLayer?.remove();
+      this.plotOverlayLayer = null;
+      ['document', 'meta', 'windowData', 'windowFormats', 'hiddenFilterAnchor', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
+        'plotPanBuffer', 'pendingFit', 'windowBuildPromise', 'windowBackgroundPromise', 'overviewDataRequestPromise',
         'drag', 'overviewDrag', 'rowResize', 'signalRowDrag', 'multiWaveLegendDrag', 'signalNameEditor'].forEach((key) => { this[key] = null; });
       this.formulaDrafts.clear(); this.signalRowTargets.clear(); this.cursorValueTargets.clear();
+      this.preparedSignalWindow = null;
       this.undoStack = []; this.redoStack = [];
       this.signalNames = []; this.rowOffsets = []; this.rowHeights = [];
       this.transientFormulaState = null;
@@ -1180,7 +1257,7 @@
       this.titleEl.textContent = this.meta.title;
       document.title = this.meta.title + ' - 示波器';
       this.updateTimelineLimits(this.meta.totalColumns);
-      this.targetInput.value = String(initialTargetPointCount(this.meta.totalColumns));
+      this.targetInput.value = String(initialTargetPointCount(this.meta.totalColumns, this.simplifyStep()));
       this.rangeStartInput.value = '1';
       this.rangeEndInput.value = String(this.meta.totalColumns);
       this.renderSignalRows();
@@ -1319,7 +1396,7 @@
               <span>显示</span>
             </div>
             <div class="scope-signal-scroll" id="scope-signal-scroll">
-              <div id="scope-signal-list"></div>
+              <div id="scope-signal-list" class="${firefox || webKit ? 'scope-buffered-signals' : ''}"></div>
             </div>
             <div class="scope-overview-label">
               <div class="scope-overview-label-header">
@@ -1356,6 +1433,7 @@
             </div>
             <canvas class="scope-overview" id="scope-overview" aria-label="全局波形预览"></canvas>
           </section>
+          <span class="scope-filter-loading" role="status">正在载入波形…</span>
         </main>
         <section class="scope-editor-strip">
           <div class="scope-point-editor" id="scope-point-editor">
@@ -1598,6 +1676,7 @@
       });
 
       this.root = root;
+      this.workspace = root.querySelector('.scope-workspace');
       this.titleEl = root.querySelector('#scope-title');
       this.libraryNameEl = root.querySelector('#scope-library-name');
       this.signalScroll = root.querySelector('#scope-signal-scroll');
@@ -1886,6 +1965,14 @@
       });
       this.root.querySelector('#scope-use-view').addEventListener('click', () => this.useCurrentViewRange());
       this.root.querySelector('#scope-simplify').addEventListener('click', () => this.runSimplify(true));
+      this.methodSelect.addEventListener('change', () => {
+        if (!this.meta) return;
+        const wasFull = this.targetInput.value === this.targetInput.max;
+        this.updateTimelineLimits(this.meta.totalColumns);
+        if (wasFull || Number(this.targetInput.value) > Number(this.targetInput.max)) {
+          this.targetInput.value = this.targetInput.max;
+        }
+      });
       this.root.querySelector('#scope-save-instance').addEventListener('click', () => this.saveInstance());
       this.saveSourceButton.addEventListener('click', () => this.saveChanges());
       this.root.querySelector('#scope-open-normal').addEventListener('click', () => this.adapter.openNormalView());
@@ -2037,6 +2124,11 @@
         if (!row) return;
         this.setActiveCursorRow(Number(row.dataset.scopeSignalRow));
       });
+      this.signalList.addEventListener('focusin', event => {
+        if (event.target.matches('[data-scope-signal-row]')) {
+          this.prepareSignalControls(Number(event.target.dataset.scopeSignalRow));
+        }
+      });
       this.signalList.addEventListener('keydown', (event) => {
         const handle = event.target.closest('[data-scope-row-resize]');
         if (handle && /^(ArrowUp|ArrowDown|Home)$/.test(event.key)) {
@@ -2068,10 +2160,28 @@
       });
 
       this.plotViewport.addEventListener('scroll', () => {
-        this.closeDisplayPopover();
-        this.closeStylePopover();
+        // A queued scroll from bringing the clicked row into view can arrive
+        // after its popover opened. Only dismiss when the row actually moves.
+        if ((this.displayPopoverAnchor || this.stylePopoverAnchor)
+            && Math.abs(this.plotViewport.scrollTop - this.rowPopoverScrollTop) > 0.01) {
+          this.closeDisplayPopover();
+          this.closeStylePopover();
+        }
         this.syncVerticalScrollPosition();
         this.scheduleVerticalScrollSync();
+      }, { passive: true });
+      this.signalScroll.addEventListener('scroll', () => {
+        // Tabbing through row controls scrolls the name pane natively.
+        if (!this.destroyed && this.signalList.contains(document.activeElement)
+            && Math.abs(this.signalScroll.scrollTop - this.plotViewport.scrollTop) >= 1) {
+          // A restored name input can scroll its pane after preventScroll.
+          // Only a change of keyboard focus should pull the plot along.
+          if (this.signalNameEditor?.input === document.activeElement) {
+            this.signalScroll.scrollTop = this.plotViewport.scrollTop;
+          } else {
+            this.setVerticalScrollTop(this.signalScroll.scrollTop);
+          }
+        }
       }, { passive: true });
       this.signalScroll.addEventListener('wheel', (event) => {
         if (event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -2081,6 +2191,11 @@
       }, { passive: false });
 
       this.plotCanvas.addEventListener('pointerdown', (event) => this.onPlotPointerDown(event));
+      // Some older input stacks dispatch a middle mousedown without a
+      // pointerdown. Never start a second drag after normal pointer capture.
+      this.plotCanvas.addEventListener('mousedown', (event) => {
+        if (event.button === 1 && !(event.buttons & 1) && !this.drag && !this.destroyed) this.onPlotPointerDown(event);
+      });
       this.plotCanvas.addEventListener('pointermove', (event) => this.onPlotPointerMove(event));
       this.plotCanvas.addEventListener('pointerup', (event) => this.onPlotPointerUp(event));
       this.plotCanvas.addEventListener('pointercancel', (event) => this.cancelPlotDrag(event));
@@ -2119,7 +2234,7 @@
 
       global.addEventListener('keydown', (event) => {
         if (document.getElementById('wave-collection-import-modal')?.hidden === false) return;
-        if (this.destroyed || this.root.inert) return;
+        if (this.destroyed || this.root.inert || this.signalFilterDialog) return;
         if (event.key === 'Escape' && (this.rowResize || this.multiWaveLegendDrag)) {
           event.preventDefault();
           this.finishRowResize(null, true);
@@ -2303,7 +2418,7 @@
     markDraftDirty(kind) {
       this.draftRevision++;
       if (kind === 'data') {
-        this.pointLabels.invalidate();
+        this.invalidateSimplifiedQueries();
         this.updateAnalogRangePlaceholders();
       }
       this.overviewBaseCache = null;
@@ -2332,6 +2447,10 @@
       return !!this.filteredSignalIds?.has(this.meta?.rows[rowIndex]?.rowId);
     }
 
+    filteredRowIndices(ids = this.filteredSignalIds) {
+      return ids.size ? this.meta.rows.filter(row => ids.has(row.rowId)).map(row => row.index) : [];
+    }
+
     filterSignals() {
       return this.meta.rows.map(row => ({ id: row.rowId, name: this.signalDisplayName(row.index) }));
     }
@@ -2346,6 +2465,10 @@
         return result;
       };
       this.filteredSignalIds = remap(this.filteredSignalIds);
+      if (this.hiddenFilterAnchor) {
+        const row = rowsByOldId.get(this.hiddenFilterAnchor.id);
+        this.hiddenFilterAnchor = row ? { id: row.rowId, offset: this.hiddenFilterAnchor.offset } : null;
+      }
       this.root.querySelector('#scope-signal-filter').classList.toggle('active', this.filteredSignalIds.size > 0);
       this.signalFilterDialog?.refresh(this.filterSignals(), remap);
     }
@@ -2355,6 +2478,16 @@
           && [...ids].every(id => this.filteredSignalIds.has(id))) return;
       if (this.signalNameEditor) this.finishSignalNameEdit(true);
       const anchor = this.captureVerticalScrollAnchor();
+      const hidden = this.hiddenFilterAnchor;
+      if (this.rowOffsets.at(-1) && ids.size === this.meta.rows.length) {
+        // Keep the position even after GC. A quick reversal may also reuse the
+        // exact same samples, without pinning a hidden waveform in memory.
+        this.hiddenFilterAnchor = {
+          id: this.meta.rows[anchor.rowIndex].rowId, offset: anchor.offset,
+          samples: this.windowData && typeof WeakRef === 'function' ? new WeakRef(this.windowData) : null
+        };
+      }
+      const previousFilter = this.filteredSignalIds;
       this.filteredSignalIds = ids;
       this.root.querySelector('#scope-signal-filter').classList.toggle('active', ids.size > 0);
       if (this.columnSelection && this.isSignalFiltered(this.columnSelection.rowIndex)) this.columnSelection = null;
@@ -2363,14 +2496,34 @@
       if (connection && (this.isSignalFiltered(connection.start.rowIndex)
           || this.isSignalFiltered(connection.end.rowIndex))) this.selectedConnectionId = '';
       this.connectionDraftStart = this.connectionHover = null;
-      this.renderSignalRows();
-      this.updatePointEditor();
-      this.updateCursorControls();
-      this.updateMeasurements();
+      // Request the visible rows while the main thread rebuilds the signal list.
+      this.rebuildRowOffsets();
       this.restoreVerticalScrollAnchor(anchor);
+      // Only reuse the previous samples for a filter-only change. Hiding an array
+      // header can expose its elements, and losing a scrollbar can change the width.
+      let previousRows;
+      const restored = hidden?.samples?.deref();
+      if (restored && restored.viewportKey === this.windowRequestKey(this.windowRequestConfig())) {
+        previousRows = restored.rows;
+      } else if (this.windowData) {
+        const config = this.windowRequestConfig();
+        config.filteredRows = this.filteredRowIndices(previousFilter);
+        if (this.windowData.viewportKey === this.windowRequestKey(config)) previousRows = this.windowData.rows;
+      }
+      const revealing = this.filterRevealPending || previousFilter.size === this.meta.rows.length;
+      this.resetWindowCache({ filterOnly: true });
+      void this.requestWindow('', previousRows);
+      // When the previous screen was empty, reveal the labels and first traces
+      // together. Partial filters must continue to show already available rows.
+      if (revealing && !this.windowData?.complete && this.windowBuildPromise) {
+        this.workspace.setAttribute('aria-busy', 'true');
+        this.filterRevealPending = true;
+      }
+      this.renderSignalList(null, true);
+      this.signalScroll.scrollTop = this.plotViewport.scrollTop;
       this.positionPlotCanvas();
-      this.resetWindowCache();
-      this.scheduleWindowRequest();
+      this.updatePointEditor();
+      this.updateMeasurements();
       this.scheduleOverviewDataRequest();
       this.scheduleCursorReadout();
       this.draw();
@@ -2447,6 +2600,11 @@
 
     captureVerticalScrollAnchor() {
       if (!this.meta || !this.meta.rows.length) return { rowIndex: 0, offset: 0 };
+      if (!this.rowOffsets.at(-1)) {
+        const anchor = this.hiddenFilterAnchor;
+        const index = anchor ? this.meta.rows.findIndex(row => row.rowId === anchor.id) : -1;
+        return index < 0 ? { rowIndex: 0, offset: 0 } : { rowIndex: index, offset: anchor.offset };
+      }
       const scrollTop = Math.max(0, this.plotViewport.scrollTop);
       const rowIndex = clamp(
         this.rowIndexAtOffset(scrollTop),
@@ -2572,6 +2730,7 @@
         offsets.push(offsets[rowIndex] + this.rowHeight(rowIndex));
       }
       this.rowOffsets = offsets;
+      if (offsets.at(-1)) this.hiddenFilterAnchor = null;
       if (this.plotSpacer) {
         this.plotSpacer.style.height = offsets[offsets.length - 1] + 'px';
       }
@@ -2599,7 +2758,7 @@
     signalDisplayName(rowIndex) {
       const index = Math.max(0, Math.floor(Number(rowIndex) || 0));
       const name = this.signalNames[index] == null ? '' : String(this.signalNames[index]);
-      return name || ('signal_' + (index + 1));
+      return name || global.VisualWaveDromScopeWorkerCore.fallbackSignalName(this.meta?.rows[index]?.rowId, index);
     }
 
     syncSignalNameMetadata() {
@@ -2678,7 +2837,9 @@
         nextName = previousName;
         this.setStatus('信号名不能重复：' + enteredName, true);
       }
-      editor.button.textContent = nextName || ('signal_' + (index + 1));
+      const row = this.meta.rows[index];
+      const previousDisplayName = this.signalDisplayName(index);
+      editor.button.textContent = this.signalDelayLabel(previousDisplayName, row.delays);
       editor.input.replaceWith(editor.button);
       if (!commit || nextName === previousName) {
         this.updateDraftState();
@@ -2688,15 +2849,16 @@
         });
         return;
       }
-      const row = this.meta.rows[index];
-      const previousDisplayName = this.signalDisplayName(index);
-      const ownsReferences = this.meta.rows.find(item => item.name === previousDisplayName) === row;
-      const displayName = nextName || ('signal_' + (index + 1));
-      const renames = new Map([[previousDisplayName, displayName]]);
-      if (ownsReferences && !FormulaEngine.isReferenceName(displayName)
-          && [...Object.values(this.transientFormulaState.formulas), ...this.formulaDrafts.values()]
-            .some(formula => FormulaEngine.renameFormulaReferences(formula, renames) !== formula)) {
-        editor.button.textContent = previousDisplayName;
+      const displayName = nextName || global.VisualWaveDromScopeWorkerCore.fallbackSignalName(row.rowId, index);
+      const core = global.VisualWaveDromScopeWorkerCore;
+      const plan = core.scopeRenamePlan(this.meta.rows
+        .filter(item => item.name === previousDisplayName && item.arrayGroup?.index !== -1)
+        .map(item => ({ rowId: item.rowId, name: item.name,
+          nextName: item === row ? displayName : item.name, importPreset: item.importPreset })));
+      if (!FormulaEngine.isReferenceName(displayName)
+          && [...Object.entries(this.transientFormulaState.formulas), ...this.formulaDrafts]
+            .some(([id, formula]) => FormulaEngine.renameFormulaReferences(formula,
+              core.scopeRowRenames(plan, this.transientFormulaState, id)) !== formula)) {
         this.updateDraftState();
         this.setStatus('该信号被公式引用，新名称会被误解为自身或偏移，请更换名称', true);
         return;
@@ -2713,8 +2875,7 @@
         );
         if (extra) extra.name = nextName;
       }
-      const multiWaveReferencesChanged = ownsReferences && previousDisplayName !== displayName
-        && this.renameSignalReferences(renames);
+      const multiWaveReferencesChanged = previousDisplayName !== displayName && this.renameSignalReferences(plan);
       if (this.simplified && this.simplified.model.rows[index]) {
         this.simplified.model.rows[index].name = nextName;
       }
@@ -2723,6 +2884,11 @@
       );
       if (rowElement) {
         rowElement.setAttribute('aria-label', '选择信号 ' + displayName);
+        const collapse = rowElement.querySelector('[data-scope-toggle-row]');
+        if (collapse) {
+          collapse.title = '收起信号：' + displayName;
+          collapse.setAttribute('aria-label', '收起信号 ' + displayName);
+        }
         const swatch = rowElement.querySelector('[data-scope-swatch-row]');
         if (swatch) {
           swatch.title = '设置 ' + displayName + ' 的波形和背景颜色';
@@ -2733,9 +2899,9 @@
         const resizeHandle = rowElement.querySelector('[data-scope-row-resize]');
         if (resizeHandle) resizeHandle.setAttribute('aria-label', '调整 ' + displayName + ' 行高');
         const nameContainer = rowElement.querySelector('.scope-signal-name');
-        if (nameContainer) nameContainer.title = displayName;
+        if (nameContainer) nameContainer.title = displayName + '；按住鼠标左键拖动调整行顺序';
       }
-      editor.button.textContent = displayName;
+      editor.button.textContent = this.signalDelayLabel(displayName, row.delays);
       editor.button.title = '点击修改信号名：' + displayName;
       editor.button.setAttribute('aria-label', '修改信号名 ' + displayName);
       this.updateCursorControls();
@@ -2774,11 +2940,13 @@
       }
     }
 
-    renameSignalReferences(renames) {
+    renameSignalReferences(plan) {
+      const core = global.VisualWaveDromScopeWorkerCore;
       for (const [id, draft] of this.formulaDrafts) {
+        const renames = core.scopeRowRenames(plan, this.transientFormulaState, id);
         this.formulaDrafts.set(id, FormulaEngine.renameFormulaReferences(draft, renames));
       }
-      return global.VisualWaveDromScopeWorkerCore.renameTransientReferences(this.transientFormulaState, renames);
+      return core.renameTransientReferences(this.transientFormulaState, plan);
     }
 
     rowId(rowIndex) {
@@ -3114,9 +3282,12 @@
     }
 
     availableMultiWaveSourceRows(rowIndex) {
-      return this.meta.rows.filter((row) => (
+      const candidates = this.meta.rows.filter((row) => (
         row.index !== rowIndex && row.arrayGroup?.index !== -1 && !this.isMultiWaveRow(row.index)
       ));
+      const { first, overrides } = global.VisualWaveDromScopeWorkerCore.scopeReferenceIndex(candidates);
+      const owned = overrides.get(this.meta.rows[rowIndex]?.importPreset);
+      return candidates.filter(row => (owned?.get(row.name) ?? first.get(row.name)) === row);
     }
 
     selectedMultiWaveSources() {
@@ -3495,12 +3666,17 @@
       };
     }
 
+    simplifyStep() {
+      return this.methodSelect.value === 'uniform' ? 1 : this.meta.simplifyStep || 1;
+    }
+
     updateTimelineLimits(total) {
-      this.targetInput.max = String(Math.max(2, total));
+      this.targetInput.max = String(Math.max(2, total / this.simplifyStep()));
       this.root.style.setProperty('--scope-column-width', String(Math.ceil(total)).length + 'ch');
     }
 
     syncTimeline(state, fit = false) {
+      this.finishOverviewDrag();
       const total = this.meta.totalColumns;
       const span = fit ? total : Math.min(state.end - state.start, total);
       this.viewStart = clamp(state.start, 0, total - span);
@@ -3519,7 +3695,7 @@
         }
       }
       this.updateTimelineLimits(total);
-      this.targetInput.value = String(clamp(Number(state.target) || 2, 2, Math.max(2, total)));
+      this.targetInput.value = String(clamp(Number(state.target) || 2, 2, Number(this.targetInput.max)));
       const start = clamp(Number(state.rangeStart) || 1, 1, total);
       this.rangeStartInput.value = String(start);
       this.rangeEndInput.value = String(clamp(Number(state.rangeEnd) || total, start, total));
@@ -4274,11 +4450,9 @@
         this.rowStyles = {};
         this.rowHeights = [];
         this.collapsedRows = new Set();
-        this.signalNames = nextMeta.rows.map((row) => String(row.sourceName == null
-          ? row.name || ''
-          : (this.transientFormulaState.signalNames[row.rowId] == null
-            ? row.name || row.sourceName
-            : this.transientFormulaState.signalNames[row.rowId])));
+        this.signalNames = nextMeta.rows.map(row => String(
+          this.transientFormulaState.signalNames[row.rowId] ?? row.sourceName ?? row.name ?? ''
+        ));
         nextMeta.rows.forEach((row) => {
           const previous = previousById.get(String(row.rowId || ('source:' + row.index)));
           this.modes[row.index] = previous ? previous.mode : row.mode;
@@ -4406,35 +4580,27 @@
     }
 
     renderSignalRows(remappedRows) {
-      this.cursorReadoutSignature = '';
-      this.cursorInspectSequence += 1;
-      this.closeDisplayPopover();
-      this.closeStylePopover();
       this.rebuildRowOffsets();
-      if (!this.rowHeight(this.activeCursorRow)) {
-        this.cursorNavigationSequence++;
-        const visible = row => this.rowHeight(row.index) && !this.isRowCollapsed(row.index);
-        const next = this.meta.rows.find(row => row.index >= this.activeCursorRow && visible(row))
-          || this.meta.rows.find(visible);
-        if (next) this.activeCursorRow = next.index;
-      }
-      const sourceRowsByName = new Map();
-      this.meta.rows.forEach((row) => {
-        const name = this.signalDisplayName(row.index);
-        if (!sourceRowsByName.has(name)) sourceRowsByName.set(name, row);
-      });
-      const editor = this.signalNameEditor;
-      const focused = editor && document.activeElement === editor.input;
-      this.signalList.innerHTML = this.meta.rows.map((row) => {
-        const group = row.groups && row.groups.length ? row.groups.join(' / ') : '';
-        const rowHeight = this.rowHeight(row.index);
-        if (!rowHeight) return '';
-        const packedArray = row.arrayGroup?.index < 0 ? row.arrayGroup : null;
-        const arrayExpanded = packedArray && this.expandedArrayGroups.has(packedArray.name);
-        const name = row.name;
-        const collapsed = this.isRowCollapsed(row.index);
-        const analogMode = !packedArray && this.modes[row.index] === 'analog';
-        const multiWave = this.isMultiWaveRow(row.index);
+      this.renderSignalList(remappedRows);
+    }
+
+    signalRowControls(row, sourceRowsByName) {
+      const group = row.groups && row.groups.length ? row.groups.join(' / ') : '';
+      const rowHeight = this.rowHeight(row.index);
+      const packedArray = row.arrayGroup?.index < 0 ? row.arrayGroup : null;
+      const arrayExpanded = packedArray && this.expandedArrayGroups.has(packedArray.name);
+      const name = row.name;
+      const analogMode = !packedArray && this.modes[row.index] === 'analog';
+      const multiWave = this.isMultiWaveRow(row.index);
+      let multiWaveSources, hiddenMultiWaveSources;
+      if (multiWave) {
+        if (!sourceRowsByName) sourceRowsByName = new Map();
+        if (!sourceRowsByName.size && !Array.isArray(row.multiWave?.sources)) {
+          this.meta.rows.forEach((item) => {
+            const key = this.signalDisplayName(item.index);
+            if (!sourceRowsByName.has(key)) sourceRowsByName.set(key, item);
+          });
+        }
         const rawMultiWaveSources = row.multiWave && Array.isArray(row.multiWave.sources)
           ? row.multiWave.sources
           : this.multiWaveDefinition(row.index).map((name) => {
@@ -4446,9 +4612,119 @@
             }
             return source ? { name, rowIndex: source.index } : { name, rowIndex: -1 };
           });
-        const multiWaveSources = this.orderedMultiWaveEntries(row.index, rawMultiWaveSources);
-        const hiddenMultiWaveSources = new Set(this.multiWaveHiddenDefinition(row.index));
-        const waveColor = this.rowWaveColor(row.index);
+        multiWaveSources = this.orderedMultiWaveEntries(row.index, rawMultiWaveSources);
+        hiddenMultiWaveSources = new Set(this.multiWaveHiddenDefinition(row.index));
+      }
+      const waveColor = this.rowWaveColor(row.index);
+      return `
+        <button type="button" class="scope-row-collapse-button"
+            data-scope-toggle-row="${row.index}" aria-expanded="true"
+            title="收起信号：${escapeHtml(row.name)}"
+            aria-label="收起信号 ${escapeHtml(row.name)}">-</button>
+        ${packedArray ? `<button type="button" class="scope-row-collapse-button"
+            data-scope-toggle-array="${row.index}" aria-expanded="${!!arrayExpanded}"
+            title="${arrayExpanded ? '收起数组' : '展开数组'} ${escapeHtml(name)}"
+            aria-label="${arrayExpanded ? '收起数组' : '展开数组'} ${escapeHtml(name)}">${arrayExpanded ? '▾' : '▸'}</button>` : ''}
+        <button type="button" class="scope-swatch" data-scope-swatch-row="${row.index}"
+            style="background:${waveColor}"
+            title="设置 ${escapeHtml(row.name)} 的波形和背景颜色"
+            aria-label="设置 ${escapeHtml(row.name)} 的波形和背景颜色"
+            aria-haspopup="dialog" aria-expanded="false"></button>
+        <span class="scope-signal-name" ${packedArray ? '' : `data-scope-row-drag="${row.index}"`}
+            title="${escapeHtml(name)}${packedArray ? '' : '；按住鼠标左键拖动调整行顺序'}">
+          ${group ? `<small>${escapeHtml(group)}</small>` : ''}
+          ${packedArray ? `<strong class="scope-array-name" data-scope-delay-name="${row.index}">${escapeHtml(this.signalDelayLabel(name, row.delays))}</strong>` : `<button type="button" class="scope-signal-name-button"
+              data-scope-name-row="${row.index}"
+              data-scope-delay-name="${row.index}"
+              title="点击修改信号名：${escapeHtml(row.name)}"
+              aria-label="修改信号名 ${escapeHtml(row.name)}">${escapeHtml(this.signalDelayLabel(row.name, row.delays))}</button>`}
+          ${multiWave ? `
+            <span class="scope-multi-wave-legend" aria-label="多波形线条图例">
+              ${multiWaveSources.length ? multiWaveSources.map((source, sourceIndex) => {
+                const color = source.rowIndex >= 0
+                  ? this.rowWaveColor(source.rowIndex)
+                  : COLORS[sourceIndex % COLORS.length];
+                const visible = !hiddenMultiWaveSources.has(String(source.name || ''));
+                return `<button type="button"
+                    class="scope-multi-wave-legend-item${visible ? '' : ' is-hidden'}"
+                    data-scope-multi-wave-legend-item="${sourceIndex}"
+                    data-scope-multi-wave-row="${row.index}"
+                    data-scope-multi-wave-name="${escapeHtml(source.name)}"
+                    aria-pressed="${visible}"
+                    aria-label="${escapeHtml(source.name)}，当前${visible ? '显示' : '隐藏'}，单击${visible ? '隐藏' : '显示'}"
+                    title="单击${visible ? '隐藏' : '显示'} ${escapeHtml(source.name)}；按住鼠标左键拖动可调整显示层级">
+                  <i style="--scope-multi-wave-color:${color}" aria-hidden="true"></i>
+                  <span>${escapeHtml(source.name)}</span>
+                </button>`;
+              }).join('') : '<span class="scope-multi-wave-empty">未选择源信号</span>'}
+            </span>
+          ` : ''}
+          <em>
+            <span>${packedArray ? packedArray.length + ' 个元素' : escapeHtml(String(row.sampleCount || 0)) + ' 点'}${row.unit ? ` · ${escapeHtml(row.unit)}` : ''}</span>
+            <b data-scope-cursor-value-row="${row.index}">${escapeHtml(this.activeCursor || '游标')}：--</b>
+          </em>
+        </span>
+        <button type="button" class="scope-display-mode-button"
+            data-scope-display-row="${row.index}"
+            aria-label="${escapeHtml(row.name)} 显示设置"
+            aria-haspopup="dialog" aria-expanded="false"
+            aria-controls="scope-display-popover">
+          <span>${multiWave ? '多波形' : (DISPLAY_MODE_LABELS[this.modes[row.index]] || DISPLAY_MODE_LABELS.bus)}${
+            !multiWave && this.transientFormulaState.formulas[String(row.rowId || ('source:' + row.index))]
+              ? ' · fx'
+              : ''
+          }</span>
+        </button>
+        ${analogMode ? `
+          <span class="scope-row-resize-handle" data-scope-row-resize="${row.index}"
+              role="separator" aria-orientation="horizontal"
+              aria-label="调整 ${escapeHtml(row.name)} 行高"
+              aria-valuemin="${MIN_ANALOG_ROW_HEIGHT}" aria-valuemax="${MAX_ANALOG_ROW_HEIGHT}"
+              aria-valuenow="${rowHeight}" tabindex="0" title="拖动调整模拟波形行高"></span>
+        ` : ''}
+      `;
+    }
+
+    prepareSignalControls(index) {
+      const readout = this.cursorValueTargets.get(index);
+      if (!readout?.hidden) return;
+      // Keep the latest cursor value and title, even if the worker returned
+      // while this row was far outside the viewport.
+      const target = this.signalRowTargets.get(index);
+      target.innerHTML = this.signalRowControls(this.meta.rows[index]);
+      target.querySelector('[data-scope-cursor-value-row]').replaceWith(readout);
+      readout.hidden = false;
+    }
+
+    renderSignalList(remappedRows, filterOnly = false) {
+      this.cursorReadoutSignature = '';
+      this.cursorInspectSequence += 1;
+      this.closeDisplayPopover();
+      this.closeStylePopover();
+      if (!this.rowHeight(this.activeCursorRow)) {
+        this.cursorNavigationSequence++;
+        const visible = row => this.rowHeight(row.index) && !this.isRowCollapsed(row.index);
+        const next = this.meta.rows.find(row => row.index >= this.activeCursorRow && visible(row))
+          || this.meta.rows.find(visible);
+        if (next) this.activeCursorRow = next.index;
+      }
+      const sourceRowsByName = new Map();
+      const editor = this.signalNameEditor;
+      const focused = editor && document.activeElement === editor.input;
+      const editingIndex = editor && remappedRows ? remappedRows.get(editor.rowIndex) : editor?.rowIndex;
+      // Every signal retains its layout, tab stop and readout. Build the rest
+      // of a long list's controls the first time a row nears the viewport.
+      this.deferSignalControls = this.meta.rows.length > 160;
+      const top = this.deferSignalControls ? this.plotViewport.scrollTop : 0;
+      const bottom = this.deferSignalControls ? top + this.plotViewport.clientHeight : 0;
+      const rowMarkup = (row) => {
+        const rowHeight = this.rowHeight(row.index);
+        if (!rowHeight) return '';
+        const packedArray = row.arrayGroup?.index < 0 ? row.arrayGroup : null;
+        const name = row.name;
+        const collapsed = this.isRowCollapsed(row.index);
+        const analogMode = !packedArray && this.modes[row.index] === 'analog';
+        const multiWave = this.isMultiWaveRow(row.index);
         if (collapsed) {
           if (!this.isCollapsedRunStart(row.index)) return '';
           const runRows = [];
@@ -4475,89 +4751,59 @@
             </div>
           `;
         }
+        const defer = this.deferSignalControls && !packedArray && !multiWave
+          && row.index !== editingIndex && row.index !== this.activeCursorRow
+          && (this.rowTop(row.index + 1) < top || this.rowTop(row.index) > bottom);
         return `
           <div class="scope-signal-row${packedArray ? ' scope-array-row' : ''}${row.index === this.activeCursorRow ? ' active' : ''}${analogMode ? ' scope-signal-row-analog' : ''}${multiWave ? ' scope-signal-row-multi-wave' : ''}"
               data-row-index="${row.index}" data-scope-signal-row="${row.index}"
               tabindex="0" aria-label="选择信号 ${escapeHtml(name)}"
               style="height:${rowHeight}px">
-            <button type="button" class="scope-row-collapse-button"
-                data-scope-toggle-row="${row.index}" aria-expanded="true"
-                title="收起信号：${escapeHtml(row.name)}"
-                aria-label="收起信号 ${escapeHtml(row.name)}">-</button>
-            ${packedArray ? `<button type="button" class="scope-row-collapse-button"
-                data-scope-toggle-array="${row.index}" aria-expanded="${!!arrayExpanded}"
-                title="${arrayExpanded ? '收起数组' : '展开数组'} ${escapeHtml(name)}"
-                aria-label="${arrayExpanded ? '收起数组' : '展开数组'} ${escapeHtml(name)}">${arrayExpanded ? '▾' : '▸'}</button>` : ''}
-            <button type="button" class="scope-swatch" data-scope-swatch-row="${row.index}"
-                style="background:${waveColor}"
-                title="设置 ${escapeHtml(row.name)} 的波形和背景颜色"
-                aria-label="设置 ${escapeHtml(row.name)} 的波形和背景颜色"
-                aria-haspopup="dialog" aria-expanded="false"></button>
-            <span class="scope-signal-name" ${packedArray ? '' : `data-scope-row-drag="${row.index}"`}
-                title="${escapeHtml(name)}${packedArray ? '' : '；按住鼠标左键拖动调整行顺序'}">
-              ${group ? `<small>${escapeHtml(group)}</small>` : ''}
-              ${packedArray ? `<strong class="scope-array-name" data-scope-delay-name="${row.index}">${escapeHtml(this.signalDelayLabel(name, row.delays))}</strong>` : `<button type="button" class="scope-signal-name-button"
-                  data-scope-name-row="${row.index}"
-                  data-scope-delay-name="${row.index}"
-                  title="点击修改信号名：${escapeHtml(row.name)}"
-                  aria-label="修改信号名 ${escapeHtml(row.name)}">${escapeHtml(this.signalDelayLabel(row.name, row.delays))}</button>`}
-              ${multiWave ? `
-                <span class="scope-multi-wave-legend" aria-label="多波形线条图例">
-                  ${multiWaveSources.length ? multiWaveSources.map((source, sourceIndex) => {
-                    const color = source.rowIndex >= 0
-                      ? this.rowWaveColor(source.rowIndex)
-                      : COLORS[sourceIndex % COLORS.length];
-                    const visible = !hiddenMultiWaveSources.has(String(source.name || ''));
-                    return `<button type="button"
-                        class="scope-multi-wave-legend-item${visible ? '' : ' is-hidden'}"
-                        data-scope-multi-wave-legend-item="${sourceIndex}"
-                        data-scope-multi-wave-row="${row.index}"
-                        data-scope-multi-wave-name="${escapeHtml(source.name)}"
-                        aria-pressed="${visible}"
-                        aria-label="${escapeHtml(source.name)}，当前${visible ? '显示' : '隐藏'}，单击${visible ? '隐藏' : '显示'}"
-                        title="单击${visible ? '隐藏' : '显示'} ${escapeHtml(source.name)}；按住鼠标左键拖动可调整显示层级">
-                      <i style="--scope-multi-wave-color:${color}" aria-hidden="true"></i>
-                      <span>${escapeHtml(source.name)}</span>
-                    </button>`;
-                  }).join('') : '<span class="scope-multi-wave-empty">未选择源信号</span>'}
-                </span>
-              ` : ''}
-              <em>
-                <span>${packedArray ? packedArray.length + ' 个元素' : escapeHtml(String(row.sampleCount || 0)) + ' 点'}${row.unit ? ` · ${escapeHtml(row.unit)}` : ''}</span>
-                <b data-scope-cursor-value-row="${row.index}">${escapeHtml(this.activeCursor || '游标')}：--</b>
-              </em>
-            </span>
-            <button type="button" class="scope-display-mode-button"
-                data-scope-display-row="${row.index}"
-                aria-label="${escapeHtml(row.name)} 显示设置"
-                aria-haspopup="dialog" aria-expanded="false"
-                aria-controls="scope-display-popover">
-              <span>${multiWave ? '多波形' : (DISPLAY_MODE_LABELS[this.modes[row.index]] || DISPLAY_MODE_LABELS.bus)}${
-                !multiWave && this.transientFormulaState.formulas[String(row.rowId || ('source:' + row.index))]
-                  ? ' · fx'
-                  : ''
-              }</span>
-            </button>
-            ${analogMode ? `
-              <span class="scope-row-resize-handle" data-scope-row-resize="${row.index}"
-                  role="separator" aria-orientation="horizontal"
-                  aria-label="调整 ${escapeHtml(row.name)} 行高"
-                  aria-valuemin="${MIN_ANALOG_ROW_HEIGHT}" aria-valuemax="${MAX_ANALOG_ROW_HEIGHT}"
-                  aria-valuenow="${rowHeight}" tabindex="0" title="拖动调整模拟波形行高"></span>
-            ` : ''}
+            ${defer ? `<b hidden data-scope-cursor-value-row="${row.index}">${escapeHtml(this.activeCursor || '游标')}：--</b>`
+              : this.signalRowControls(row, sourceRowsByName)}
           </div>
         `;
-      }).join('');
+      };
+      // Folded runs can merge or split across hidden rows. Patch the list only
+      // when row identities and the one-to-one layout are both stable.
+      if (!this.rowOffsets.at(-1)) {
+        this.signalList.replaceChildren();
+      } else if (filterOnly && !editor && !this.collapsedRows.size && this.signalRowTargets.size
+          && this.signalRowTargets.size * 2 >= this.meta.rows.length - this.filteredSignalIds.size) {
+        let next = null;
+        for (let index = this.meta.rows.length - 1; index >= 0; index--) {
+          const existing = this.signalRowTargets.get(index);
+          if (!this.rowHeight(index)) {
+            existing?.remove();
+          } else if (existing) {
+            existing.classList.toggle('active', index === this.activeCursorRow);
+            next = existing;
+          } else {
+            const markup = rowMarkup(this.meta.rows[index]).trim();
+            if (next) next.insertAdjacentHTML('beforebegin', markup);
+            else this.signalList.insertAdjacentHTML('beforeend', markup);
+            next = next ? next.previousElementSibling : this.signalList.lastElementChild;
+          }
+        }
+      } else {
+        this.signalList.innerHTML = this.meta.rows.map(rowMarkup).join('');
+      }
       // An import can reorder rows while a name is still being typed. Reattach
       // the live input to the matched signal, never the previous row number.
       if (editor) {
-        const index = remappedRows ? remappedRows.get(editor.rowIndex) : editor.rowIndex;
-        const button = index == null ? null : this.signalList.querySelector('[data-scope-name-row="' + index + '"]');
+        const button = editingIndex == null ? null : this.signalList.querySelector('[data-scope-name-row="' + editingIndex + '"]');
         if (button) {
-          editor.rowIndex = index;
+          editor.rowIndex = editingIndex;
           editor.button = button;
           button.replaceWith(editor.input);
-          if (focused) editor.input.focus({ preventScroll: true });
+          if (focused) {
+            // An offscreen row must be visible to focus the restored input.
+            // Once focused, :focus-within keeps it editable without scrolling.
+            const row = editor.input.closest('[data-scope-signal-row]');
+            row.classList.add('scope-row-ready');
+            editor.input.focus({ preventScroll: true });
+            row.classList.remove('scope-row-ready');
+          }
         } else {
           this.signalNameEditor = null;
           this.updateDraftState();
@@ -4577,11 +4823,21 @@
       this.signalList.querySelectorAll('[data-scope-cursor-value-row]').forEach((target) => {
         this.cursorValueTargets.set(Number(target.dataset.scopeCursorValueRow), target);
       });
+      if (firefox || webKit || this.deferSignalControls) this.prepareSignalWindow(this.plotViewport.scrollTop);
       if (this.cursorAButton) {
         this.updateCollapsedRowControls();
         this.updateCursorControls();
-        void this.updateCursorReadout();
+        if (!filterOnly) void this.updateCursorReadout();
       }
+    }
+
+    captureRowPopoverScroll(anchor) {
+      // Native focus can scroll the signal list before its scroll event fires.
+      if (this.signalList.contains(anchor)
+          && Math.abs(this.signalScroll.scrollTop - this.plotViewport.scrollTop) >= 1) {
+        this.setVerticalScrollTop(this.signalScroll.scrollTop);
+      }
+      this.rowPopoverScrollTop = this.plotViewport.scrollTop;
     }
 
     openDisplayPopover(rowIndex, anchor) {
@@ -4600,6 +4856,7 @@
       this.closeDisplayPopover();
       this.closeStylePopover();
       this.setActiveCursorRow(index);
+      this.captureRowPopoverScroll(anchor);
       this.displayControlRow = index;
       this.displayPopoverAnchor = anchor;
       anchor.classList.add('active');
@@ -4741,6 +4998,7 @@
         this.pushHistorySnapshot(snapshot);
         const timeline = this.timelineState();
         this.meta.totalColumns = result.totalColumns;
+        this.meta.simplifyStep = result.simplifyStep;
         this.meta.rows.forEach((item) => { item.delays = result.delays[item.index]; });
         this.syncTimeline(timeline, timeline.start === 0 && timeline.end === timeline.total);
         this.remapMeasurements();
@@ -4897,8 +5155,7 @@
       if (!this.displayPopover || this.displayPopover.hidden || this.displayControlRow == null) return;
       const row = this.meta && this.meta.rows[this.displayControlRow];
       if (!row || this.modes[row.index] !== 'analog') return;
-      const simplified = this.simplifiedDisplayActive && !row.multiWave
-        && this.simplified && this.simplified.model.rows[row.index];
+      const simplified = this.displayedSimplifiedRow(row.index);
       const data = windowData && windowData.rows[row.index] && windowData.rows[row.index].data;
       const range = simplified ? this.analogDisplayRange(row.index, null, simplified.values)
         : data && data.range || this.analogDisplayRange(row.index, row.range);
@@ -4938,13 +5195,17 @@
     }
 
     analogDisplayRange(rowIndex, range, values) {
-      if (!range && values) {
+      // Only cache the data bounds. Display limits can change without modifying samples.
+      if (!range && values && this.simplifiedRanges.has(values)) {
+        range = this.simplifiedRanges.get(values);
+      } else if (!range && values) {
         let min = Infinity, max = -Infinity;
         values.forEach(value => {
           const number = finiteScopeNumber(value); if (number == null) return;
           min = Math.min(min, number); max = Math.max(max, number);
         });
         range = Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
+        this.simplifiedRanges.set(values, range);
       }
       return global.VisualWaveDromScopeWorkerCore.resolveAnalogDisplayRange(range, this.analogFormats[rowIndex]);
     }
@@ -5054,6 +5315,7 @@
       this.closeDisplayPopover();
       this.closeStylePopover();
       this.setActiveCursorRow(index);
+      this.captureRowPopoverScroll(anchor);
       this.stylePopoverAnchor = anchor;
       anchor.classList.add('active');
       anchor.setAttribute('aria-expanded', 'true');
@@ -5174,12 +5436,24 @@
         : Math.max(1, Math.min(2, global.devicePixelRatio || 1));
       const cssWidth = Math.max(1, Math.floor(width));
       const cssHeight = Math.max(1, Math.floor(height));
-      if (canvas.width !== Math.floor(cssWidth * dpr)
-          || canvas.height !== Math.floor(cssHeight * dpr)) {
-        canvas.width = Math.floor(cssWidth * dpr);
-        canvas.height = Math.floor(cssHeight * dpr);
-        canvas.style.width = cssWidth + 'px';
-        canvas.style.height = cssHeight + 'px';
+      // The plot and its strips must land on the same device pixels at 125%/150%.
+      const aligned = firefox && canvas === this.plotCanvas
+        && Math.round(cssWidth * dpr) * Math.round(cssHeight * dpr) >= OVERLAY_BAND_MIN_PIXELS;
+      const round = aligned ? Math.round : Math.floor;
+      const pixelWidth = round(cssWidth * dpr);
+      const pixelHeight = round(cssHeight * dpr);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        canvas.style.width = (aligned ? pixelWidth / dpr : cssWidth) + 'px';
+        canvas.style.height = (aligned ? pixelHeight / dpr : cssHeight) + 'px';
+        if (canvas === this.plotCanvas) {
+          this.plotBaseCacheKey = '';
+          if (!aligned && this.plotOverlayLayer) {
+            this.plotOverlayLayer.remove();
+            this.plotOverlayLayer = null;
+          }
+        }
       }
       const context = canvas.getContext('2d');
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -5188,24 +5462,21 @@
       return { context, width: cssWidth, height: cssHeight, dpr };
     }
 
-    preparePlotCanvas(canvas) {
-      if (preferReadablePlot) canvas.getContext('2d', { willReadFrequently: true });
+    preparePlotCanvas(canvas, batchedPan = false) {
+      // Windows Chromium can round anti-aliased strokes differently across
+      // frames on an accelerated canvas. Keep only the batched preview on CPU.
+      if (preferReadablePlot || (batchedPan && preferWidePaths)) {
+        canvas.getContext('2d', { willReadFrequently: true });
+      }
     }
 
-    restoreCanvasBase(context, base, bands) {
+    restoreCanvasBase(context, base) {
       // CSS size times fractional DPR can exceed the integer backing size.
       // Copy matching backing stores 1:1, then restore the overlay transform.
       context.save();
       context.setTransform(1, 0, 0, 1, 0, 0);
-      if (bands) {
-        for (const [x, y, w, h] of bands) {
-          context.clearRect(x, y, w, h);
-          context.drawImage(base, x, y, w, h, x, y, w, h);
-        }
-      } else {
-        context.clearRect(0, 0, base.width, base.height);
-        context.drawImage(base, 0, 0);
-      }
+      context.clearRect(0, 0, base.width, base.height);
+      context.drawImage(base, 0, 0);
       context.restore();
     }
 
@@ -5221,6 +5492,7 @@
 
     plotPanBufferKey() {
       if (!this.windowData || !this.windowDataCoversRange(this.viewStart, this.viewEnd)) return '';
+      if (!this.rowOffsets.at(-1) || this.viewEnd - this.viewStart >= this.meta.totalColumns) return '';
       const visible = this.visibleRows();
       for (let index = visible.start; index < visible.end; index += 1) {
         if (!this.windowData.rows[index]) return '';
@@ -5241,10 +5513,40 @@
       ].join('|');
     }
 
-    buildPlotPanBuffer() {
+    cancelPanBufferBuild() {
+      const build = this.panBufferBuild;
+      if (!build) return;
+      global.cancelAnimationFrame(build.frame);
+      build.canvas.width = build.canvas.height = 0;
+      this.panBufferBuild = null;
+    }
+
+    buildPlotPanBuffer(background = false) {
       const key = this.plotPanBufferKey();
       if (!key) return null;
       if (this.plotPanBuffer && this.plotPanBuffer.key === key) return this.plotPanBuffer;
+      if (this.panBufferBuild?.key === key) return null;
+      this.cancelPanBufferBuild();
+      // A long path can take longer to rasterize than to submit. Bound
+      // geometry per frame, including on browsers with deferred rasterization.
+      const visible = this.visibleRows();
+      const batches = [];
+      let from = visible.start, segments = 0;
+      for (let i = from; i < visible.end; i++) {
+        const row = this.windowData.rows[i];
+        if (row?.mode !== 'bus' || row.data?.kind !== 'segments') continue;
+        const count = row.data.items.length;
+        if (segments && segments + count > PAN_BATCH_SEGMENTS) {
+          // A cold drag can already draw from the prefetched window. Never
+          // block pointerdown on a wide preview or expose half-painted rows.
+          if (!background) return null;
+          batches.push({ from, to: i });
+          from = i;
+          segments = 0;
+        }
+        segments += count;
+      }
+      batches.push({ from, to: visible.end });
       const start = Number(this.windowData.start);
       const end = Number(this.windowData.end);
       const width = clamp(
@@ -5254,48 +5556,64 @@
       );
       const height = Math.max(1, Math.floor(this.plotViewport.clientHeight));
       const canvas = document.createElement('canvas');
-      this.preparePlotCanvas(canvas);
-      const savedStart = this.viewStart;
-      const savedEnd = this.viewEnd;
-      this.viewStart = start;
-      this.viewEnd = end;
-      try {
-        this.drawNow({
-          plotOnly: true,
-          isolated: true,
-          renderCanvas: canvas,
-          renderWidth: width,
-          renderHeight: height,
-          renderPixelRatio: 1,
-          skipPanPreview: true
-        });
-      } finally {
-        this.viewStart = savedStart;
-        this.viewEnd = savedEnd;
-      }
-      this.plotPanBuffer = {
+      this.preparePlotCanvas(canvas, batches.length > 1);
+      const buffer = {
         key, canvas, start, end, width, height,
-        span: savedEnd - savedStart,
+        span: this.viewEnd - this.viewStart,
         viewportWidth: this.plotViewport.clientWidth,
         scrollTop: this.plotViewport.scrollTop,
         sequence: this.windowData.sequence
       };
-      this.log('scope-pan', {
-        phase: 'buffer-ready',
-        start,
-        end,
-        width,
-        viewportStart: savedStart,
-        viewportEnd: savedEnd
-      });
-      return this.plotPanBuffer;
+      let index = 0;
+      const paint = () => {
+        if (index && (this.windowData?.sequence !== buffer.sequence || this.plotPanBufferKey() !== key)) {
+          this.cancelPanBufferBuild();
+          return null;
+        }
+        const savedStart = this.viewStart;
+        const savedEnd = this.viewEnd;
+        this.viewStart = start;
+        this.viewEnd = end;
+        try {
+          this.drawNow({
+            isolated: true, renderCanvas: canvas, renderWidth: width,
+            renderHeight: height, renderPixelRatio: 1,
+            panRows: batches[index], continuePan: index > 0
+          });
+        } finally {
+          this.viewStart = savedStart;
+          this.viewEnd = savedEnd;
+        }
+        if (++index < batches.length) {
+          this.panBufferBuild = { key, canvas, frame: global.requestAnimationFrame(paint) };
+          return null;
+        }
+        this.panBufferBuild = null;
+        this.plotPanBuffer = buffer;
+        this.log('scope-pan', {
+          phase: 'buffer-ready', start, end, width, batches: batches.length,
+          viewportStart: savedStart, viewportEnd: savedEnd
+        });
+        return buffer;
+      };
+      return paint();
     }
 
     schedulePlotPanBuffer() {
       if (this.drag || this.overviewDrag || this.rowResize || !this.windowData) return;
       const key = this.plotPanBufferKey();
-      if (!key || (this.plotPanBuffer && this.plotPanBuffer.key === key)) return;
+      if (this.panBufferBuild?.key === key) return;
+      this.cancelPanBufferBuild();
+      if (this.plotPanBuffer?.key === key) return;
+      if (this.plotPanBuffer) {
+        this.plotPanBuffer.canvas.width = this.plotPanBuffer.canvas.height = 0;
+        this.plotPanBuffer = null;
+      }
       if (this.plotPanBufferTimer) global.clearTimeout(this.plotPanBufferTimer);
+      if (!key) {
+        this.plotPanBufferTimer = 0;
+        return;
+      }
       this.plotPanBufferTimer = global.setTimeout(() => {
         this.plotPanBufferTimer = 0;
         const now = global.performance && typeof global.performance.now === 'function'
@@ -5307,13 +5625,13 @@
         // Comparing all signal formats is expensive; do it once after motion.
         if (!this.drag && !this.overviewDrag && !this.rowResize && this.windowData
             && this.windowData.viewportKey === this.windowRequestKey(this.windowRequestConfig())) {
-          this.buildPlotPanBuffer();
+          this.buildPlotPanBuffer(true);
         }
       }, 250);
     }
 
     panBufferForView() {
-      const buffer = this.drag?.kind === 'pan' && this.drag.previewBuffer;
+      const buffer = this.drag?.kind === 'pan' ? this.drag.previewBuffer : this.overviewDrag?.previewBuffer;
       if (!buffer || buffer !== this.plotPanBuffer) return null;
       // Wheel, resize and worker updates can all happen with the button held.
       if (buffer.sequence !== this.windowData?.sequence
@@ -5345,6 +5663,7 @@
     updateLayout() {
       if (this.destroyed) return;
       if (!this.meta || !this.plotViewport.clientWidth) return;
+      this.finishOverviewDrag();
       this.resizeCanvas(this.axisCanvas, this.plotViewport.clientWidth, AXIS_HEIGHT);
       this.resizeCanvas(
         this.plotCanvas,
@@ -5360,28 +5679,67 @@
 
     positionPlotCanvas() {
       this.pointLabels.position();
-      const transform = 'translateY(' + this.plotViewport.scrollTop + 'px)';
+      const top = this.plotViewport.scrollTop;
+      if (firefox || webKit || this.deferSignalControls) this.prepareSignalWindow(top);
+      const transform = 'translateY(' + top + 'px)';
       if (this.plotCanvas.style.transform !== transform) {
         this.plotCanvas.style.transform = transform;
+        if (this.plotOverlayLayer) this.plotOverlayLayer.style.transform = transform;
       }
     }
 
-    resetWindowCache() {
+    prepareSignalWindow(top) {
+      // Firefox and WebKit may skip newly exposed content-visibility:auto
+      // rows for a frame. Keep just the viewport and a small margin ready.
+      if (!this.meta) return;
+      const previous = this.preparedSignalWindow;
+      const bottom = top + this.plotViewport.clientHeight;
+      if (previous && previous.offsets === this.rowOffsets && top >= previous.start && bottom <= previous.end) return;
+      const start = Math.max(0, top - DEFAULT_ROW_HEIGHT * 6);
+      const end = bottom + DEFAULT_ROW_HEIGHT * 6;
+      const rows = new Set();
+      let y = start;
+      while (y < end) {
+        const index = this.rowIndexAtOffset(y);
+        if (index >= this.meta.rows.length) break;
+        const row = this.signalRowTargets.get(index);
+        if (row) {
+          if (this.deferSignalControls) this.prepareSignalControls(index);
+          rows.add(row);
+          if (!previous?.rows.has(row)) row.classList.add('scope-row-ready');
+        }
+        y = this.rowOffsets[index + 1];
+      }
+      previous?.rows.forEach(row => {
+        if (!rows.has(row)) row.classList.remove('scope-row-ready');
+      });
+      this.preparedSignalWindow = { start, end, rows, offsets: this.rowOffsets };
+    }
+
+    resetWindowCache({ filterOnly = false } = {}) {
+      this.cancelPanBufferBuild();
+      this.finishFilterReveal();
+      this.pendingFit = null;
       this.cancelCursorLookup();
       this.zoomFallback = null;
-      this.windowFormats = null;
+      if (!filterOnly) {
+        this.windowFormats = null;
+        this.windowSessionRevision += 1;
+      }
       if (this.worker) this.worker.cancelWindowWork();
       if (this.plotPanBufferTimer) global.clearTimeout(this.plotPanBufferTimer);
       this.plotPanBufferTimer = 0;
       this.plotPanBuffer = null;
-      this.windowSessionRevision += 1;
       this.windowRequestSequence += 1;
       this.visibleWindowRequestSequence += 1;
       this.windowBuildKey = '';
       this.windowBuildPromise = null;
       this.windowBackgroundPromise = null;
-      this.overviewData = null;
-      this.overviewBaseCache = null;
+      if (!filterOnly || this.simplified || !this.overviewData
+          || this.overviewData.requestKey !== this.buildOverviewDataRequestKey(this.overviewDataRequestConfig())) {
+        this.overviewData = null;
+        this.overviewBaseCache = null;
+      }
       this.overviewDataCacheKey = '';
       this.overviewDataRequestSequence += 1;
       this.overviewDataRequestPromise = null;
@@ -5391,6 +5749,7 @@
     }
 
     pauseBackgroundWindowWork(duration) {
+      this.cancelPanBufferBuild();
       if (this.plotPanBufferTimer) global.clearTimeout(this.plotPanBufferTimer);
       this.plotPanBufferTimer = 0;
       const now = global.performance && typeof global.performance.now === 'function'
@@ -5424,11 +5783,15 @@
       );
       if (this.verticalScrollFrame) return;
       this.verticalScrollFrame = global.requestAnimationFrame(() => {
-        this.verticalScrollFrame = 0;
-        const settings = this.pendingVerticalScrollOptions || {};
-        this.pendingVerticalScrollOptions = null;
-        this.syncVerticalScroll(settings);
+        this.flushVerticalScroll();
       });
+    }
+
+    flushVerticalScroll() {
+      this.verticalScrollFrame = 0;
+      const settings = this.pendingVerticalScrollOptions;
+      this.pendingVerticalScrollOptions = null;
+      this.syncVerticalScroll(settings);
     }
 
     syncVerticalScrollPosition() {
@@ -5460,7 +5823,10 @@
       }
       if (settings.redraw !== false) {
         this.plotBaseRevision += 1;
-        this.drawNow({ plotOnly: true });
+        if (!this.pendingDrawOptions) this.drawNow({ plotOnly: true });
+        else if (this.pendingDrawOptions.overlayOnly) {
+          this.pendingDrawOptions = { plotOnly: true, overlayOnly: false };
+        }
       }
       this.scheduleWindowRequest();
     }
@@ -5678,8 +6044,7 @@
         end,
         width,
         ...this.windowFormatSnapshot(),
-        filteredRows: this.filteredSignalIds.size
-          ? this.meta.rows.filter(row => this.isSignalFiltered(row.index)).map(row => row.index) : [],
+        filteredRows: this.filteredRowIndices(),
         hiddenArrayElements: this.hiddenArrayElements(),
         multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden }
       };
@@ -5742,6 +6107,8 @@
             || key !== this.overviewDataCacheKey) return;
         if (result && result.cancelled) {
           this.overviewDataCacheKey = '';
+          // A vertical scroll can preempt the overview without changing the time range.
+          this.scheduleOverviewDataRequest();
           return;
         }
         this.overviewData = Object.assign({}, result, { requestKey: key });
@@ -5873,8 +6240,8 @@
       });
     }
 
-    async buildWindowRows(config, key, sequence, zoomPreview) {
-      const initialVisible = this.visibleRows();
+    async buildWindowRows(config, key, sequence, zoomPreview, previousRows) {
+      let visible = this.visibleRows();
       const cache = {
         start: config.start,
         end: config.end,
@@ -5889,34 +6256,58 @@
       };
       // Mark hidden slots complete so background filling never requests them again.
       config.filteredRows.forEach(index => { cache.rows[index] = { index }; });
+      if (previousRows) {
+        previousRows.forEach((row, index) => {
+          if (row?.data && !cache.rows[index]) {
+            cache.rows[index] = row;
+            cache.computedRowCount++;
+          }
+        });
+        cache.complete = cache.computedRowCount === config.rowCount;
+        this.windowData = cache;
+      }
       if (cache.complete) {
         this.windowData = cache;
         this.rowStart = 0;
-        this.rowEnd = 0;
+        this.rowEnd = config.rowCount === config.filteredRows.length ? 0 : config.rowCount;
         this.draw({ plotOnly: true });
         return;
       }
 
       const padding = this.interactiveWindowInFlight ? 0 : 6 * DEFAULT_ROW_HEIGHT;
-      const initialRange = this.paddedRows(initialVisible, padding, padding);
+      let range = this.paddedRows(visible, padding, padding);
+      if (previousRows) range = this.missingWindowRowRange(cache, range.start, range.end, config.rowCount);
       const requestedAt = performance.now();
-      const initialResult = await this.worker.callWindow(
-        this.windowPayload(config, initialRange.start, initialRange.end),
-        { priority: 'interactive' }
-      );
-      if (sequence !== this.windowRequestSequence || key !== this.windowBuildKey) return;
-      if (initialResult && initialResult.cancelled) return;
+      // The viewport may have moved during the request. Fill only the newly
+      // visible gaps before publishing the new time range to the canvas.
+      while (range) {
+        const result = await this.worker.callWindow(
+          this.windowPayload(config, range.start, range.end, range.rowIndices),
+          { priority: 'interactive' }
+        );
+        if (sequence !== this.windowRequestSequence || key !== this.windowBuildKey) return;
+        if (result?.cancelled) {
+          // A partially reused cache is already on screen. Let the normal
+          // background pass finish it even if scrolling preempted this batch.
+          if (this.windowData === cache) break;
+          if (this.pendingFit || !this.windowData) this.scheduleWindowRequest();
+          return;
+        }
+        // Don't replace usable rows or their analog scale with a late preview.
+        const reversed = zoomPreview === 'in' && this.zoomPreview === 'out';
+        if (this.windowDataCoversRange(this.viewStart, this.viewEnd)
+            && (reversed || !this.windowDataCoversRange(this.viewStart, this.viewEnd, cache))) return;
+        const count = cache.computedRowCount;
+        this.mergeWindowResult(cache, result);
+        if (zoomPreview || cache.computedRowCount === count || cache.computedRowCount >= config.rowCount) break;
+        visible = this.visibleRows();
+        range = this.missingWindowRowRange(cache, visible.start, visible.end, visible.end - visible.start);
+      }
       // A refill taking more than three 60 Hz frames can fall behind the
       // wheel. Extend the next preview only for this zoom-out gesture.
       if (zoomPreview === 'out' && this.zoomPreview === 'out' && performance.now() - requestedAt > 50) {
         this.slowZoomOut = true;
       }
-      // Reversing a zoom can bring the view back into the current cache
-      // before a narrower request finishes. Don't evict the usable rows.
-      const reversed = zoomPreview === 'in' && this.zoomPreview === 'out';
-      if (this.windowDataCoversRange(this.viewStart, this.viewEnd)
-          && (reversed || !this.windowDataCoversRange(this.viewStart, this.viewEnd, cache))) return;
-      this.mergeWindowResult(cache, initialResult);
       this.windowData = cache;
       this.rowStart = 0;
       this.rowEnd = config.rowCount;
@@ -5924,12 +6315,12 @@
       this.scheduleOverviewDataRequest();
       this.log('scope-window', {
         phase: 'visible-ready',
-        rowStart: initialVisible.start,
-        rowEnd: initialVisible.end,
+        rowStart: visible.start,
+        rowEnd: visible.end,
         totalRows: config.rowCount
       });
       const backgroundPromise = this.fillRemainingWindowRows(
-        config, key, sequence, cache, initialVisible
+        config, key, sequence, cache, visible
       );
       this.windowBackgroundPromise = backgroundPromise;
       backgroundPromise.catch((error) => {
@@ -5941,11 +6332,12 @@
       }).finally(() => {
         if (this.windowBackgroundPromise === backgroundPromise) {
           this.windowBackgroundPromise = null;
+          if (this.filterRevealPending) this.draw();
         }
       });
     }
 
-    async requestWindow(zoomPreview = '') {
+    async requestWindow(zoomPreview = '', previousRows) {
       if (this.destroyed || !this.meta || !this.plotViewport.clientWidth) return;
       const endingZoom = this.zoomPreview && !zoomPreview;
       // A queued frame must not replace a full refresh with a smaller
@@ -6001,7 +6393,7 @@
       }
       const sequence = ++this.windowRequestSequence;
       this.windowBuildKey = key;
-      const promise = this.buildWindowRows(config, key, sequence, zoomPreview);
+      const promise = this.buildWindowRows(config, key, sequence, zoomPreview, previousRows);
       this.windowBuildPromise = promise;
       try {
         await promise;
@@ -6010,7 +6402,10 @@
         this.setStatus(error.message || String(error), true);
         this.log('scope-view', { phase: 'window-error', message: error.message || String(error) });
       } finally {
-        if (this.windowBuildPromise === promise) this.windowBuildPromise = null;
+        if (this.windowBuildPromise === promise) {
+          this.windowBuildPromise = null;
+          if (this.filterRevealPending) this.draw();
+        }
       }
     }
 
@@ -6240,7 +6635,7 @@
       this.beginUnknownBand(context, lineWidth);
       this.addUnknownBand(context, left, right, highY, lowY, compact, origin);
       context.stroke();
-      if (!compact && right - left >= 28) {
+      if (!compact && yBottom - yTop >= 12 && right - left >= 28) {
         context.fillStyle = '#4f555d';
         context.font = '600 10px "Segoe UI", sans-serif';
         context.textAlign = 'center';
@@ -6277,7 +6672,7 @@
       context.restore();
     }
 
-    drawSegments(context, rowResult, rowIndex, yTop, yBottom, width, color, flush = false) {
+    drawSegments(context, rowResult, rowIndex, yTop, yBottom, width, color, flush = false, labelY = (yTop + yBottom) / 2) {
       const data = rowResult.data;
       const mode = rowResult.mode;
       const inset = flush ? 0.75 : 5;
@@ -6361,19 +6756,25 @@
           context.fillRect(denseLeft, top, denseRight - denseLeft, height);
           denseLeft = null;
         };
-        mergedDisplayBuckets(data.items).forEach((bucket) => {
+        forEachDisplayBucket(data.items, (bucket) => {
           if (bucket.end < this.viewStart || bucket.start > this.viewEnd) return;
           const x1 = this.xForColumn(bucket.start, width);
           const x2 = this.xForColumn(bucket.end, width);
           const bucketWidth = Math.max(0, x2 - x1);
           if (bucket.unknown) unknowns.push([bucket.start, bucket.end]);
-          if (bucket.bus && !bucket.binary && (!bucket.unknown || bucketWidth <= 2)
+          // In a dense binary run the two-pixel box outlines cover both
+          // rails. Leave isolated pulses and wider boxes intact.
+          const filledBinary = bucket.binary && bucket.high && bucket.low && bucket.changes >= 2
+            && bucketWidth <= 2 && context.lineWidth === 2;
+          if (bucket.bus && (!bucket.binary || filledBinary) && (!bucket.unknown || bucketWidth <= 2)
               && bucket.changes > 0 && bucketWidth <= batchWidth
               && (!flush || context.lineWidth === 2)
               && Number.isFinite(bucket.eventStart) && Number.isFinite(bucket.eventEnd)) {
             // In comparison overlays the two-pixel outlines cover the entire
             // half-row. Keep the first normal stroke and wider boxes intact.
-            if (flush) {
+            if (flush || filledBinary) {
+              if (boxed) flushEvents();
+              boxed = false;
               if (denseLeft != null && Math.abs(x1 + 1 - denseRight) > 1e-7) flushEvents();
               if (denseLeft == null) denseLeft = x1 - 1;
               denseRight = x2 + 1;
@@ -6397,7 +6798,7 @@
             return;
           }
           flushEvents();
-          const busLabelGeometry = bucket.bus && bucketWidth > BUS_LABEL_WIDTH
+          const busLabelGeometry = bucket.bus && yBottom - yTop >= 12 && bucketWidth >= MIN_DIGIT_LABEL_WIDTH
             ? this.visibleBusLabelGeometry(bucket.start, bucket.end, width)
             : null;
           if (bucket.bus) {
@@ -6443,7 +6844,7 @@
           }
           const busLabel = String(bucket.value == null ? '' : bucket.value);
           if (bucket.bus && !bucket.unknown && busLabel && busLabel !== '*'
-              && busLabelGeometry && busLabelGeometry.width > BUS_LABEL_WIDTH) {
+              && busLabelGeometry && fitsBusLabel(data.packedArray ? 'arr' : busLabel, busLabelGeometry.width)) {
             context.fillStyle = '#165d68';
             context.font = '11px "Segoe UI", sans-serif';
             context.textAlign = 'center';
@@ -6451,7 +6852,7 @@
             context.fillText(
               compactBusLabel(data.packedArray ? 'arr' : busLabel, busLabelGeometry.width),
               busLabelGeometry.center,
-              (yTop + yBottom) / 2
+              labelY
             );
           }
           if (!bucket.bus) {
@@ -6496,6 +6897,9 @@
         pendingBusCells = 0;
       };
       const cells = data.items;
+      const packed = cells.packedBus ? cells.numbers : null;
+      const readPacked = packed && global.VisualWaveDromScopeWorkerCore.readBusSegment;
+      const scratch = packed && {};
       // A cell narrower than one CSS pixel can still cover a full device
       // pixel while zooming between detailed samples and summary buckets.
       const tileScale = mode === 'bus' && cells.length >= MIN_TILED_RUN && this.busTiles
@@ -6508,7 +6912,7 @@
       const maxTileWidth = tileScale === 1 && movingBus ? 1.25 : linuxChromium ? 4 : 8;
       let nextRun = 0;
       for (let i = 0; i < cells.length; i++) {
-        const segment = cells[i];
+        const segment = packed ? readPacked(packed, i, scratch) : cells[i];
         if (segment.end < this.viewStart) continue;
         // Anchor comparison strips to the first visible cell. Other canvases
         // may need the adjoining tip when compositing on transparency.
@@ -6541,22 +6945,28 @@
               && i + MIN_TILED_RUN <= cells.length) {
             const step = segment.end - segment.start;
             let j = i + 1;
-            while (j < cells.length && cells[j].kind === 'bus' && cells[j].start < this.viewEnd
-                && cells[j].start === cells[j - 1].end && cells[j].end - cells[j].start === step) j++;
+            if (packed) {
+              while (j < cells.length && packed[j * 2] < this.viewEnd && !Number.isNaN(packed[j * 2 + 1])
+                  && packed[j * 2 + 2] - packed[j * 2] === step) j++;
+            } else {
+              while (j < cells.length && cells[j].kind === 'bus' && cells[j].start < this.viewEnd
+                  && cells[j].start === cells[j - 1].end && cells[j].end - cells[j].start === step) j++;
+            }
             nextRun = j;
             if (j - i >= MIN_TILED_RUN) {
               strokeBus();
-              const right = this.xForColumn(cells[j - 1].end, width);
-              if (paintBusRun(context, this.busTiles, x1, right, j - i, top, bottom, color)) {
+              const right = this.xForColumn(packed ? packed[j * 2] : cells[j - 1].end, width);
+              if (paintBusRun(context, this.busTiles, x1, right, j - i, top, bottom, color, this.tileComparisonRuns)) {
                 i = j - 1;
                 previousY = null;
                 continue;
               }
             }
           }
-          const busLabelGeometry = segmentWidth > BUS_LABEL_WIDTH
+          const busLabelGeometry = yBottom - yTop >= 12 && segmentWidth >= MIN_DIGIT_LABEL_WIDTH
             ? this.visibleBusLabelGeometry(segment.start, segment.end, width) : null;
-          if (pendingBusCells && (x1 !== busRight || busLabelGeometry)) strokeBus();
+          const showLabel = busLabelGeometry && fitsBusLabel(data.packedArray ? 'arr' : segment.value, busLabelGeometry.width);
+          if (pendingBusCells && (x1 !== busRight || showLabel)) strokeBus();
           if (!pendingBusCells) {
             busLeft = x1;
             context.fillStyle = 'rgba(0, 151, 167, 0.08)';
@@ -6567,7 +6977,7 @@
           busOutline(context, x1, x2, top, bottom);
           // Very long paths are expensive in software canvas renderers.
           if (++pendingBusCells >= 24) strokeBus();
-          if (busLabelGeometry && busLabelGeometry.width > BUS_LABEL_WIDTH) {
+          if (showLabel) {
             strokeBus();
             context.fillStyle = '#165d68';
             context.font = '11px "Segoe UI", sans-serif';
@@ -6577,7 +6987,7 @@
             context.fillText(
               compactBusLabel(label, busLabelGeometry.width),
               busLabelGeometry.center,
-              (top + bottom) / 2
+              labelY
             );
           }
           previousY = null;
@@ -6781,6 +7191,90 @@
       }
     }
 
+    drawSimplifiedAnalog(context, row, yTop, yBottom, width, color, first, last, overview = false) {
+      const {columns, rangeEnd} = this.simplified.model;
+      const start = overview ? 0 : this.viewStart;
+      const end = overview ? this.meta.totalColumns : this.viewEnd;
+      const range = this.analogDisplayRange(row.index, null, row.values);
+      const scale = width / (end - start);
+      const endX = Math.min(width, (rangeEnd - start) * scale);
+      const inset = overview ? 0 : 4;
+      const top = yTop + inset, bottom = yBottom - inset;
+      context.save();
+      context.beginPath();
+      context.rect(0, top, width, Math.max(0, bottom - top));
+      context.clip();
+      context.strokeStyle = color;
+      context.lineWidth = overview ? 1 : 1.7;
+      // Sharp reversals within a pixel must not extend past the sample extrema.
+      context.lineJoin = 'bevel';
+      context.beginPath();
+      const path = new Path2D();
+      const pixelSize = 1 / (context.getTransform().a || 1);
+      let previousY = null, unknownX = null, gapStart = null, gapEnd = null;
+      const paintGap = () => {
+        if (gapStart != null) this.drawUnknownDigitalSegment(context, gapStart, gapEnd, yTop, yBottom, 1, true, width);
+      };
+      const finishUnknown = x => {
+        if (gapEnd == null || unknownX - gapEnd >= pixelSize) {
+          paintGap();
+          gapStart = unknownX;
+        }
+        gapEnd = x;
+        unknownX = null;
+      };
+      const gap = i => {
+        if (unknownX != null) return;
+        unknownX = (columns[i] - start) * scale;
+        if (previousY == null) return;
+        path.lineTo(unknownX, previousY);
+        previousY = null;
+      };
+      const point = i => {
+        const value = finiteScopeNumber(row.values[i]);
+        if (value == null) return gap(i);
+        const x = (columns[i] - start) * scale;
+        if (unknownX != null) finishUnknown(x);
+        const y = bottom - this.analogRangeFraction(value, range) * (bottom - top);
+        if (previousY == null) path.moveTo(x, y);
+        else {
+          if (row.stepInterpolation) path.lineTo(x, previousY);
+          path.lineTo(x, y);
+        }
+        previousY = y;
+      };
+      const pixels = Math.ceil(width / pixelSize);
+      if (last - first > pixels * 4) {
+        // Retained times can be irregular. Group by actual screen position
+        // and keep extrema and breaks in order, as in the raw analog plot.
+        const core = global.VisualWaveDromScopeWorkerCore;
+        let series = this.simplifiedAnalogSeries.get(row);
+        if (!series) {
+          series = {samples: row.values, analogLevels: []};
+          core.ensureAnalogLevels(series);
+          this.simplifiedAnalogSeries.set(row, series);
+        }
+        let from = first;
+        for (let pixel = 1; pixel <= pixels && from <= last; pixel++) {
+          const boundary = start + pixel * (end - start) / pixels;
+          const stop = Math.min(last + 1, core.retainedPointIndex(columns, boundary) + 1);
+          if (stop <= from) continue;
+          core.visitAnalogBucket(series, from, stop, point, gap);
+          from = stop;
+        }
+        if (from <= last) core.visitAnalogBucket(series, from, last + 1, point, gap);
+      } else {
+        for (let i = first; i <= last; i++) point(i);
+      }
+      if (unknownX != null && unknownX < endX) finishUnknown(endX);
+      paintGap();
+      if (previousY != null && row.stepInterpolation && last === columns.length - 1) path.lineTo(endX, previousY);
+      // A valid point between two gaps may be less than a pixel wide.
+      context.lineCap = 'round';
+      context.stroke(path);
+      context.restore();
+    }
+
     drawSimplifiedRow(context, rowIndex, yTop, yBottom, width, color, drawMarker) {
       if (!this.simplified || !this.simplified.model.rows[rowIndex]) return;
       const row = this.simplified.model.rows[rowIndex];
@@ -6795,66 +7289,28 @@
       }
       const firstInside = low;
       const firstPoint = Math.max(0, firstInside - 1);
-      let afterWindow = firstInside;
-      while (afterWindow < columns.length && columns[afterWindow] <= this.viewEnd) {
-        afterWindow += 1;
-      }
+      const afterWindow = global.VisualWaveDromScopeWorkerCore.retainedPointIndex(columns, this.viewEnd) + 1;
       const lastPoint = Math.min(columns.length - 1, afterWindow);
-      const visible = [];
-      for (let index = firstPoint; index <= lastPoint; index += 1) visible.push(index);
-      if (!visible.length) return;
       if (row.mode === 'analog') {
-        const range = this.analogDisplayRange(rowIndex, null, row.values);
-        const endX = this.xForColumn(this.simplified.model.rangeEnd, width);
-        context.save(); context.beginPath(); context.rect(0, yTop + 4, width, Math.max(0, yBottom - yTop - 8)); context.clip();
-        context.strokeStyle = color;
-        context.lineWidth = 1.7;
-        context.beginPath();
-        let started = false;
-        let previousY = null;
-        visible.forEach((pointIndex, index) => {
-          const x = this.xForColumn(columns[pointIndex], width);
-          const nextPoint = visible[index + 1];
-          const x2 = nextPoint == null ? Math.min(width, endX) : this.xForColumn(columns[nextPoint], width);
-          const value = finiteScopeNumber(row.values[pointIndex]);
-          if (value == null) {
-            if (started && previousY != null) {
-              context.lineTo(x, previousY);
-              context.stroke();
-            }
-            this.drawUnknownDigitalSegment(context, x, x2, yTop, yBottom, 1, true, width);
-            context.beginPath();
-            started = false;
-            previousY = null;
-            return;
-          }
-          const y = yBottom - 4 - this.analogRangeFraction(value, range) * (yBottom - yTop - 8);
-          if (!started) {
-            context.moveTo(x, y);
-            started = true;
-          } else {
-            if (row.stepInterpolation) context.lineTo(x, previousY);
-            context.lineTo(x, y);
-          }
-          previousY = y;
-        });
-        if (started && row.stepInterpolation && lastPoint === columns.length - 1) {
-          context.lineTo(endX, previousY);
-        }
-        if (started) context.stroke();
-        context.restore();
+        this.drawSimplifiedAnalog(context, row, yTop, yBottom, width, color, firstPoint, lastPoint);
       } else if (row.mode === 'bus') {
         const busSegments = simplifiedBusSegments(
           row,
           columns,
           this.simplified.model.rangeEnd,
-          this.busFormats[rowIndex]
+          this.busFormats[rowIndex],
+          (this.viewEnd - this.viewStart) / (width * (context.getTransform().a || 1)),
+          firstPoint, lastPoint
         );
         busSegments.forEach((segment) => {
           if (segment.end <= this.viewStart || segment.start >= this.viewEnd) return;
           const x1 = this.xForColumn(Math.max(segment.start, this.viewStart), width);
           const x2 = this.xForColumn(Math.min(segment.end, this.viewEnd), width);
           if (segment.unknown) {
+            if (segment.mixed) {
+              context.fillStyle = color;
+              context.fillRect(x1, yTop + 5, Math.max(1, x2 - x1), yBottom - yTop - 10);
+            }
             this.drawUnknownDigitalSegment(
               context,
               x1,
@@ -6862,16 +7318,21 @@
               yTop,
               yBottom,
               1.5,
-              false,
+              !!segment.mixed,
               width
             );
+            return;
+          }
+          if (segment.dense) {
+            context.fillStyle = color;
+            context.fillRect(x1, yTop + 5, Math.max(1, x2 - x1), yBottom - yTop - 10);
             return;
           }
           context.fillStyle = 'rgba(0, 151, 167, 0.1)';
           context.fillRect(x1, yTop + 5, Math.max(1, x2 - x1), yBottom - yTop - 10);
           context.strokeStyle = color;
           context.strokeRect(x1, yTop + 5, Math.max(1, x2 - x1), yBottom - yTop - 10);
-          if (x2 - x1 > 42) {
+          if (fitsBusLabel(segment.value, x2 - x1)) {
             context.fillStyle = '#165d68';
             context.font = '11px "Segoe UI", sans-serif';
             context.textAlign = 'center';
@@ -6879,12 +7340,15 @@
             context.fillText(
               compactBusLabel(segment.value, x2 - x1),
               (x1 + x2) / 2,
-              (yTop + yBottom) / 2
+              (yTop + yBottom) / 2,
+              x2 - x1 - 6
             );
           }
         });
       } else {
         let previousY = null;
+        const visible = [];
+        for (let index = firstPoint; index <= lastPoint; index++) visible.push(index);
         visible.forEach((pointIndex, index) => {
           const x1 = this.xForColumn(columns[pointIndex], width);
           const nextPoint = visible[index + 1];
@@ -7117,6 +7581,11 @@
     }
 
     cursorColumnForRow(column, rowIndex) {
+      if (this.displayedSimplifiedRow(rowIndex)) {
+        const columns = this.simplified.model.columns;
+        const index = global.VisualWaveDromScopeWorkerCore.retainedPointIndex(columns, column);
+        if (columns[index] === column) return column;
+      }
       const step = this.cursorPointStep(rowIndex);
       const lastGridColumn = global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns, step);
       const numericColumn = Number(column);
@@ -7362,17 +7831,23 @@
       if (this.drawFrame) return;
       this.drawFrame = global.requestAnimationFrame(() => {
         this.drawFrame = 0;
+        // Both frame callbacks can be queued in either order. Synchronize
+        // the scroll offsets before the one paint that covers them both.
+        if (this.verticalScrollFrame) {
+          global.cancelAnimationFrame(this.verticalScrollFrame);
+          this.flushVerticalScroll();
+        }
         const pending = this.pendingDrawOptions || {};
         this.pendingDrawOptions = null;
         this.drawNow(pending);
       });
     }
 
-    // Copying the whole backing store for each cursor move is costly in
-    // Firefox at high DPI. Restore only the previous frame's overlay pixels.
+    // In Firefox even a small write to a large visible canvas can copy the
+    // entire backing store. Keep the handles, active row and lines separate.
     overlayBands(width, dpr) {
       const { width: w, height: h } = this.plotCanvas;
-      if (w * h < 2 * 1024 * 1024 || this.connections.length || this.connectionDraftStart
+      if (w * h < OVERLAY_BAND_MIN_PIXELS || this.connections.length || this.connectionDraftStart
           || this.selectedPoint || (this.columnSelection && this.columnSelection.rowIndex !== this.activeCursorRow)) return null;
       const bands = [[0, 0, w, Math.min(h, Math.ceil(22 * dpr))]];
       const row = this.activeCursorRow;
@@ -7392,6 +7867,41 @@
       return bands;
     }
 
+    drawOverlayBands(bands, { width, height, dpr }) {
+      if (!this.plotOverlayLayer) {
+        const layer = document.createElement('div');
+        layer.className = 'scope-plot-overlays';
+        layer.setAttribute('aria-hidden', 'true');
+        layer.style.transform = this.plotCanvas.style.transform;
+        this.plotViewport.appendChild(layer);
+        this.plotOverlayLayer = layer;
+      }
+      const layer = this.plotOverlayLayer;
+      layer.hidden = false;
+      for (let i = 0; i < bands.length; i++) {
+        const [x, y, w, h] = bands[i];
+        const strip = layer.children[i] || layer.appendChild(document.createElement('canvas'));
+        if (strip.width !== w) strip.width = w;
+        if (strip.height !== h) strip.height = h;
+        strip.style.width = w / dpr + 'px';
+        strip.style.height = h / dpr + 'px';
+        strip.style.transform = 'translate(' + x / dpr + 'px,' + y / dpr + 'px)';
+        const ctx = strip.getContext('2d');
+        ctx.resetTransform();
+        ctx.clearRect(0, 0, w, h);
+        ctx.setTransform(dpr, 0, 0, dpr, -x, -y);
+        ctx.lineWidth = 1;
+        this.drawPlotOverlays(ctx, width, height);
+        // Draw intersecting pixels once, including coincident cursor lines.
+        ctx.resetTransform();
+        for (let j = 0; j < i; j++) {
+          const [left, top, bw, bh] = bands[j];
+          ctx.clearRect(left - x, top - y, bw, bh);
+        }
+      }
+      while (layer.children.length > bands.length) layer.lastChild.remove();
+    }
+
     drawPlotOverlays(context, width, height) {
       this.drawActiveRowHighlight(context, width, height);
       this.drawSelectedPointOverlay(context, width, height);
@@ -7400,10 +7910,29 @@
       this.drawCursors(context, width, height);
     }
 
+    finishFilterReveal() {
+      if (!this.filterRevealPending) return;
+      this.filterRevealPending = false;
+      this.workspace.removeAttribute('aria-busy');
+    }
+
     drawNow(options) {
       if (!this.meta || !this.plotViewport.clientWidth) return;
       const settings = options || {};
       const isolated = !!settings.isolated;
+      if (this.filterRevealPending && !isolated) {
+        if (this.windowBuildPromise || this.windowBackgroundPromise) {
+          const top = this.plotViewport.scrollTop;
+          const bottom = top + this.plotViewport.clientHeight;
+          for (let i = this.rowIndexAtOffset(top); i < this.meta.rows.length && this.rowTop(i) < bottom; i++) {
+            if (this.rowHeight(i) && !this.isRowCollapsed(i) && !this.windowData?.rows[i]) return;
+          }
+        }
+        this.finishFilterReveal();
+        this.viewportPaintDeferred = true;
+      }
+      const fit = this.pendingFit;
+      if (!isolated && fit && this.viewStart === fit.start && this.viewEnd === fit.end) return;
       const panPreview = !isolated && !settings.skipPanPreview && this.drawPlotPanPreview();
       let paintData = this.windowData;
       if (!panPreview && paintData && !this.windowDataCoversRange(this.viewStart, this.viewEnd)) {
@@ -7412,6 +7941,8 @@
         paintData = !isolated && this.zoomFallbackForView();
         if (!paintData) {
           if (!isolated) this.viewportPaintDeferred = true;
+          // The overview already has all its samples even if the main plot does not.
+          if (!isolated && this.overviewPositionPending) this.drawOverview();
           return;
         }
       }
@@ -7422,7 +7953,8 @@
       const plotOnly = isolated || (!resumeViewport && (overlayOnly || !!settings.plotOnly));
       if (!plotOnly) this.drawAxis();
       if (panPreview) {
-        this.plotOverlayBands = null;
+        if (this.plotOverlayLayer) this.plotOverlayLayer.hidden = true;
+        this.plotBaseCacheKey = '';
         if (!plotOnly) this.drawOverview();
         return;
       }
@@ -7441,6 +7973,10 @@
       const height = resized.height;
       const scrollTop = this.plotViewport.scrollTop;
       const visible = this.visibleRows();
+      const cachePlot = !isolated && (overlayOnly || performance.now() >= this.backgroundWindowPausedUntil);
+      // A settled zoom may reuse its data before background work resumes.
+      // Its final frame must already be ready for cursor-only updates.
+      const bands = !isolated && firefox && !this.zoomPreview && this.overlayBands(width, resized.dpr);
       const plotBaseKey = [
         this.plotBaseRevision,
         this.windowSessionRevision,
@@ -7450,30 +7986,28 @@
         Math.round(this.viewEnd * 10000000) / 10000000,
         width,
         height,
+        resized.dpr,
+        !!bands,
         Math.round(scrollTop * 100) / 100,
         visible.start,
         visible.end
       ].join('|');
-      const canReusePlotBase = !isolated && overlayOnly
-        && this.plotBaseCanvas
-        && this.plotBaseCacheKey === plotBaseKey
-        && this.plotBaseCanvas.width === this.plotCanvas.width
-        && this.plotBaseCanvas.height === this.plotCanvas.height;
-      if (canReusePlotBase) {
-        this.restoreCanvasBase(context, this.plotBaseCanvas, this.plotOverlayBands);
-        this.drawPlotOverlays(context, width, height);
-        if (firefox) this.plotOverlayBands = this.overlayBands(width, resized.dpr);
+      if (overlayOnly && this.plotBaseCacheKey === plotBaseKey) {
+        if (bands) this.drawOverlayBands(bands, resized);
+        else {
+          this.restoreCanvasBase(context, this.plotBaseCanvas);
+          this.drawPlotOverlays(context, width, height);
+        }
         return;
       }
-      if (!isolated) this.plotOverlayBands = null;
-      this.drawGrid(context, width, height);
       const visibleWindowRows = paintData
         ? paintData.rows.slice(
           Math.max(0, visible.start - paintData.rowStart),
           Math.max(0, visible.end - paintData.rowStart)
         )
         : [];
-      if (visibleWindowRows.length) {
+      if (!settings.continuePan) {
+        this.drawGrid(context, width, height);
         visibleWindowRows.forEach((rowResult) => {
           const rowIndex = rowResult.index;
           const rowHeight = this.rowHeight(rowIndex);
@@ -7483,11 +8017,12 @@
           if (this.isRowCollapsed(rowIndex)) return;
           this.drawRowBackground(context, rowIndex, rowTop, rowHeight, width);
         });
+        this.drawGridLines(context, width, height);
       }
-      this.drawGridLines(context, width, height);
       if (visibleWindowRows.length) {
         visibleWindowRows.forEach((rowResult) => {
           const rowIndex = rowResult.index;
+          if (settings.panRows && (rowIndex < settings.panRows.from || rowIndex >= settings.panRows.to)) return;
           const rowHeight = this.rowHeight(rowIndex);
           if (rowHeight <= 0) return;
           const rowTop = this.rowTop(rowIndex) - scrollTop;
@@ -7589,7 +8124,10 @@
       }
       // A full canvas copy can force a synchronous rasterization. Moving
       // frames have unique keys; cache the settled plot or first overlay.
-      if (!isolated && (overlayOnly || performance.now() >= this.backgroundWindowPausedUntil)) {
+      if (bands) {
+        this.plotBaseCanvas = null;
+        this.drawOverlayBands(bands, resized);
+      } else if (cachePlot) {
         if (!this.plotBaseCanvas) this.plotBaseCanvas = document.createElement('canvas');
         if (this.plotBaseCanvas.width !== this.plotCanvas.width) {
           this.plotBaseCanvas.width = this.plotCanvas.width;
@@ -7601,10 +8139,13 @@
         plotBaseContext.setTransform(1, 0, 0, 1, 0, 0);
         plotBaseContext.clearRect(0, 0, this.plotBaseCanvas.width, this.plotBaseCanvas.height);
         plotBaseContext.drawImage(this.plotCanvas, 0, 0);
-        this.plotBaseCacheKey = plotBaseKey;
       }
       if (!isolated) {
-        this.drawPlotOverlays(context, width, height);
+        this.plotBaseCacheKey = bands || cachePlot ? plotBaseKey : '';
+        if (!bands) {
+          if (this.plotOverlayLayer) this.plotOverlayLayer.hidden = true;
+          this.drawPlotOverlays(context, width, height);
+        }
         this.schedulePlotPanBuffer();
       }
       if (!plotOnly) this.drawOverview();
@@ -7640,7 +8181,8 @@
               yTop,
               yBottom,
               width,
-              this.rowWaveColor(rowIndex)
+              this.rowWaveColor(rowIndex),
+              yBottom - yTop < 16
             );
           });
         } finally {
@@ -7774,49 +8316,22 @@
             previousY = y;
           });
         } else if (row.mode === 'analog') {
-          const range = this.analogDisplayRange(rowIndex, null, row.values);
-          context.beginPath();
-          let started = false;
-          let previousY = null;
-          row.values.forEach((value, pointIndex) => {
-            const column = this.simplified.model.columns[pointIndex];
-            const nextColumn = pointIndex + 1 < this.simplified.model.columns.length
-              ? this.simplified.model.columns[pointIndex + 1]
-              : this.meta.totalColumns;
-            const x1 = column / Math.max(1, this.meta.totalColumns) * width;
-            const x2 = nextColumn / Math.max(1, this.meta.totalColumns) * width;
-            const number = finiteScopeNumber(value);
-            if (number == null) {
-              if (started && previousY != null) {
-                context.lineTo(x1, previousY);
-                context.stroke();
-              }
-              this.drawUnknownDigitalSegment(context, x1, x2, yTop, yBottom, 1, true, width);
-              context.beginPath();
-              started = false;
-              previousY = null;
-              return;
-            }
-            const y = yBottom - clamp(this.analogRangeFraction(number, range), 0, 1) * (yBottom - yTop);
-            if (!started) {
-              context.moveTo(x1, y);
-              started = true;
-            } else {
-              context.lineTo(x1, y);
-            }
-            previousY = y;
-          });
-          if (started) context.stroke();
+          this.drawSimplifiedAnalog(context, row, yTop, yBottom, width, color, 0, row.values.length - 1, true);
         } else {
           simplifiedBusSegments(
             row,
             this.simplified.model.columns,
             this.simplified.model.rangeEnd,
-            this.busFormats[rowIndex]
+            this.busFormats[rowIndex],
+            this.meta.totalColumns / (width * (context.getTransform().a || 1))
           ).forEach((segment) => {
             const x1 = segment.start / Math.max(1, this.meta.totalColumns) * width;
             const x2 = segment.end / Math.max(1, this.meta.totalColumns) * width;
             if (segment.unknown) {
+              if (segment.mixed) {
+                context.fillStyle = color;
+                context.fillRect(x1, yTop, Math.max(1, x2 - x1), Math.max(1, yBottom - yTop));
+              }
               this.drawUnknownDigitalSegment(
                 context,
                 x1,
@@ -7829,7 +8344,7 @@
               );
               return;
             }
-            context.fillStyle = 'rgba(0, 151, 167, 0.12)';
+            context.fillStyle = segment.dense ? color : 'rgba(0, 151, 167, 0.12)';
             context.fillRect(x1, yTop, Math.max(1, x2 - x1), Math.max(1, yBottom - yTop));
             context.strokeStyle = color;
             context.strokeRect(x1, yTop, Math.max(1, x2 - x1), Math.max(1, yBottom - yTop));
@@ -7838,8 +8353,18 @@
       });
     }
 
+    overviewWindowBounds(width) {
+      const total = Math.max(1, this.meta.totalColumns);
+      const span = Math.min(this.viewEnd - this.viewStart, total);
+      const center = (this.viewStart + span / 2) / total * width;
+      const extent = span / total * width;
+      const size = Math.min(width, Math.max(20, extent));
+      return { left: clamp(center - size / 2, 0, width - size), size, center, extent };
+    }
+
     drawOverview() {
       if (!this.meta || !this.overviewCanvas.clientWidth) return;
+      this.overviewPositionPending = false;
       const resized = this.resizeCanvas(this.overviewCanvas, this.plotViewport.clientWidth, OVERVIEW_HEIGHT);
       const { context, width, height } = resized;
       const collapsed = Array.from(this.collapsedRows).join(',');
@@ -7859,22 +8384,54 @@
       } else {
         this.restoreCanvasBase(context, cache.canvas);
       }
-      const x1 = this.viewStart / this.meta.totalColumns * width;
-      const x2 = this.viewEnd / this.meta.totalColumns * width;
+      const { left, size, center, extent } = this.overviewWindowBounds(width);
       context.fillStyle = 'rgba(31, 104, 213, 0.1)';
-      context.fillRect(x1, 0, Math.max(2, x2 - x1), height);
+      context.fillRect(left, 0, size, height);
       context.strokeStyle = '#1f68d5';
       context.lineWidth = 1.5;
-      context.strokeRect(x1 + 0.5, 0.5, Math.max(1, x2 - x1 - 1), height - 1);
+      context.strokeRect(left + 0.5, 0.5, size - 1, height - 1);
+      if (extent < size) {
+        // Keep the actual interval visible inside the enlarged grab target.
+        const mark = Math.min(width, Math.max(1.5, extent));
+        context.fillStyle = 'rgba(31, 104, 213, 0.52)';
+        context.fillRect(clamp(center - mark / 2, 0, width - mark), 0, mark, height);
+      }
       this.drawOverviewCursors(context, width, height);
     }
 
-    fit() {
+    fitRange(start, end) {
+      this.finishOverviewDrag();
+      if (!this.zoomPreview && start === this.viewStart && end === this.viewEnd
+          && (this.pendingFit || this.windowData?.sequence === this.windowRequestSequence)) return;
       this.pauseBackgroundWindowWork(160);
-      this.viewStart = 0;
-      this.viewEnd = this.meta.totalColumns;
-      this.scheduleWindowRequest();
-      this.draw();
+      this.viewStart = start;
+      this.viewEnd = end;
+      this.scheduleWindowRequest.cancel();
+      // A discrete jump needs the new samples, not a stretched overview.
+      // Keep the previous plot and axis together until the visible rows arrive.
+      const target = { start, end };
+      this.pendingFit = target;
+      this.viewportPaintDeferred = true;
+      queueMicrotask(async () => {
+        if (this.destroyed || this.pendingFit !== target) return;
+        try {
+          if (this.viewStart === start && this.viewEnd === end) await this.requestWindow();
+        } catch (error) {
+          if (this.pendingFit === target && !this.destroyed) this.setStatus(error.message, true);
+        } finally {
+          if (this.pendingFit === target) {
+            this.pendingFit = null;
+            // A cancelled initial batch leaves the previous data in place.
+            // The replacement request will repaint when its rows are ready.
+            if (this.viewStart === start && this.viewEnd === end
+                && this.windowData?.sequence === this.windowRequestSequence) this.draw();
+          }
+        }
+      });
+    }
+
+    fit() {
+      this.fitRange(0, this.meta.totalColumns);
     }
 
     fitToCursors() {
@@ -7893,11 +8450,7 @@
         start = clamp(center - minimumSpan / 2, 0, Math.max(0, total - minimumSpan));
         end = start + minimumSpan;
       }
-      this.pauseBackgroundWindowWork(160);
-      this.viewStart = start;
-      this.viewEnd = end;
-      this.scheduleWindowRequest();
-      this.draw();
+      this.fitRange(start, end);
       this.setStatus(
         '已适应游标区域：A ' + this.formatTime(this.cursorA)
         + '，B ' + this.formatTime(this.cursorB)
@@ -7920,11 +8473,7 @@
         this.showTransientStatus('请选中一段波形', true, 1000);
         return false;
       }
-      this.pauseBackgroundWindowWork(160);
-      this.viewStart = nextStart;
-      this.viewEnd = nextEnd;
-      this.scheduleWindowRequest();
-      this.draw();
+      this.fitRange(nextStart, nextEnd);
       this.setStatus(
         '已适应选区：第 ' + (Math.floor(nextStart) + 1)
         + '-' + Math.ceil(nextEnd) + ' 列'
@@ -7986,6 +8535,7 @@
     }
 
     zoom(factor, anchorColumn) {
+      this.finishOverviewDrag();
       const span = this.viewEnd - this.viewStart;
       const minimum = Math.min(1, this.meta.totalColumns);
       const nextSpan = clamp(span * factor, minimum, this.meta.totalColumns);
@@ -8054,6 +8604,12 @@
       this.zoomPreview = zoomPreview;
       if (zoomPreview !== 'out') this.slowZoomOut = false;
       if (this.needsMovingWindow(zoomPreview === 'out')) this.scheduleInteractiveWindow();
+      // A held overview thumb can pause for many frames. Refill at the
+      // prefetch boundary above, but defer the full refresh until release.
+      if (this.overviewDrag) {
+        this.scheduleWindowRequest.cancel();
+        return;
+      }
       // Slow frame delivery can separate ticks of one gesture by more than
       // 68 ms. Hold off the full refresh, not the interactive previews.
       const now = performance.now();
@@ -8066,6 +8622,7 @@
     }
 
     pan(deltaColumns) {
+      this.finishOverviewDrag();
       const span = this.viewEnd - this.viewStart;
       const start = clamp(
         this.viewStart + deltaColumns,
@@ -8181,7 +8738,16 @@
           previewBuffer: this.buildPlotPanBuffer()
         };
         this.plotCanvas.classList.add('dragging-pan');
-        this.plotCanvas.setPointerCapture(event.pointerId);
+        if (event.pointerId != null) {
+          this.plotCanvas.setPointerCapture(event.pointerId);
+        } else {
+          this.drag.mouseEvents = new AbortController();
+          const options = { capture: true, signal: this.drag.mouseEvents.signal };
+          global.addEventListener('mousemove', move => this.onPlotPointerMove(move), options);
+          global.addEventListener('mouseup', up => {
+            if (up.button === 1) this.onPlotPointerUp(up);
+          }, options);
+        }
         return;
       }
       if (this.connectionMode) {
@@ -8269,7 +8835,7 @@
       const rowLocalY = absoluteY - this.rowTop(rowIndex);
       const selectPoint = this.simplified && !this.isMultiWaveRow(rowIndex)
         && (!this.showOriginal || rowLocalY >= rowHeight / 2)
-        ? { rowIndex, column }
+        ? { rowIndex, column: this.columnSelection?.cursorColumn ?? column }
         : null;
       this.drag = {
         kind: 'columns',
@@ -8367,13 +8933,21 @@
       }
     }
 
+    releasePlotDrag() {
+      const drag = this.drag;
+      this.drag = null;
+      if (drag.mouseEvents) drag.mouseEvents.abort();
+      else {
+        try { this.plotCanvas.releasePointerCapture(drag.pointerId); } catch (_error) {}
+      }
+      this.plotCanvas.classList.remove('dragging-pan', 'dragging-cursor', 'cursor-hover');
+      return drag;
+    }
+
     onPlotPointerUp(event) {
       if (this.pointLabels.end(event)) return;
       if (!this.drag || this.drag.pointerId !== event.pointerId) return;
-      const drag = this.drag;
-      this.drag = null;
-      try { this.plotCanvas.releasePointerCapture(event.pointerId); } catch (_error) {}
-      this.plotCanvas.classList.remove('dragging-pan', 'dragging-cursor', 'cursor-hover');
+      const drag = this.releasePlotDrag();
       if (drag.kind === 'pan') {
         this.pauseBackgroundWindowWork(100);
         this.scheduleWindowRequest();
@@ -8433,10 +9007,7 @@
     cancelPlotDrag(event) {
       if (this.pointLabels.cancel(event)) return;
       if (!this.drag || this.drag.pointerId !== event.pointerId) return;
-      const drag = this.drag;
-      this.drag = null;
-      try { this.plotCanvas.releasePointerCapture(event.pointerId); } catch (_error) {}
-      this.plotCanvas.classList.remove('dragging-pan', 'dragging-cursor', 'cursor-hover');
+      const drag = this.releasePlotDrag();
       // A vertical touch scroll cancels the tentative plot selection.
       const prev = drag.beforeTouch;
       if (prev) {
@@ -8492,22 +9063,16 @@
     }
 
     updateOverviewDrag(clientX) {
-      if (!this.overviewDrag) return false;
-      const rect = this.overviewCanvas.getBoundingClientRect();
-      const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-      const totalColumns = this.meta.totalColumns;
-      const span = Math.min(this.overviewDrag.span, totalColumns);
-      const pointerColumn = ratio * totalColumns;
-      const start = clamp(
-        pointerColumn - this.overviewDrag.offsetColumns,
-        0,
-        Math.max(0, totalColumns - span)
-      );
+      const drag = this.overviewDrag;
+      if (!drag) return false;
+      const start = clamp(drag.start + (clientX - drag.startX) * drag.scale, 0, drag.max);
       if (Math.abs(start - this.viewStart) < 1e-9) return false;
       this.pauseBackgroundWindowWork(160);
+      drag.moved = true;
       this.viewStart = start;
-      this.viewEnd = start + span;
-      this.scheduleInteractiveWindow();
+      this.viewEnd = start + drag.span;
+      this.overviewPositionPending = true;
+      this.scheduleMovingWindow();
       this.draw();
       return true;
     }
@@ -8518,17 +9083,20 @@
       const rect = this.overviewCanvas.getBoundingClientRect();
       const totalColumns = Math.max(1, this.meta.totalColumns);
       const span = Math.min(this.viewEnd - this.viewStart, totalColumns);
-      const pointerColumn = clamp(
-        (event.clientX - rect.left) / Math.max(1, rect.width),
-        0,
-        1
-      ) * totalColumns;
-      const insideWindow = pointerColumn >= this.viewStart && pointerColumn <= this.viewEnd;
+      const width = Math.max(1, rect.width);
+      const { left, size } = this.overviewWindowBounds(width);
+      const x = event.clientX - rect.left;
+      const insideWindow = x >= left && x <= left + size;
       this.overviewDrag = {
         pointerId: event.pointerId,
         startX: event.clientX,
         span,
-        offsetColumns: insideWindow ? pointerColumn - this.viewStart : span / 2,
+        start: insideWindow ? this.viewStart : x / width * totalColumns - span / 2,
+        scale: totalColumns / width,
+        max: totalColumns - span,
+        // Uploading the CPU-backed wide preview stalls Windows Chromium.
+        previewBuffer: !preferWidePaths && this.plotPanBuffer && this.plotPanBuffer.key === this.plotPanBufferKey()
+          ? this.plotPanBuffer : null,
         moved: false
       };
       this.overviewCanvas.classList.add('dragging-window');
@@ -8540,9 +9108,6 @@
     onOverviewPointerMove(event) {
       if (!this.overviewDrag || this.overviewDrag.pointerId !== event.pointerId) return;
       event.preventDefault();
-      if (Math.abs(event.clientX - this.overviewDrag.startX) > 2) {
-        this.overviewDrag.moved = true;
-      }
       this.updateOverviewDrag(event.clientX);
     }
 
@@ -8557,21 +9122,22 @@
       );
     }
 
-    finishOverviewDrag(event, canceled) {
+    finishOverviewDrag(event = this.overviewDrag, canceled = true) {
       if (!this.overviewDrag || this.overviewDrag.pointerId !== event.pointerId) return;
       if (!canceled) this.updateOverviewDrag(event.clientX);
-      const moved = this.overviewDrag.moved;
+      const { moved, previewBuffer } = this.overviewDrag;
       this.overviewDrag = null;
       try { this.overviewCanvas.releasePointerCapture(event.pointerId); } catch (_error) {}
       this.overviewCanvas.classList.remove('dragging-window');
-      this.scheduleInteractiveWindow();
-      this.draw();
-      if (moved) {
+      if (moved) this.scheduleWindowRequest();
+      if (moved && previewBuffer) this.draw();
+      if (moved && !canceled) {
+        if (!previewBuffer && this.windowDataCoversRange(this.viewStart, this.viewEnd)) this.schedulePlotPanBuffer();
         this.setStatus(
           '当前窗口：第 ' + (Math.floor(this.viewStart) + 1)
           + '-' + Math.ceil(this.viewEnd) + ' 列'
         );
-      }
+      } else this.setStatus('');
     }
 
     toggleConnectionMode() {
@@ -8695,6 +9261,12 @@
       return null;
     }
 
+    lastDisplayColumn() {
+      const last = global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns);
+      const points = this.simplifiedDisplayActive && this.simplified?.model.columns;
+      return points?.length ? Math.max(last, points[points.length - 1]) : last;
+    }
+
     selectionCursorColumn() {
       const selection = this.columnSelection;
       if (!selection || selection.end - selection.start !== 1) return null;
@@ -8710,7 +9282,7 @@
       }
       if (!Number.isFinite(column)) column = Number(selection.start) + 0.5;
       if (!Number.isFinite(column)) return null;
-      return clamp(column, 0, global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns));
+      return clamp(column, 0, this.lastDisplayColumn());
     }
 
     setSelectionCursorPosition(column, rowIndex, realtimeReadout) {
@@ -8863,7 +9435,7 @@
       const value = clamp(
         Number(column) || 0,
         0,
-        global.VisualWaveDromScopeWorkerCore.lastCursorColumn(this.meta.totalColumns)
+        this.lastDisplayColumn()
       );
       if (realtimeReadout && this.drag?.kind === 'cursor' && this.activeCursorColumn() === value) return;
       if (this.activeCursor === 'B') this.cursorB = value;
@@ -8918,17 +9490,18 @@
         Math.max(0, this.meta.rows.length - 1)
       );
       this.cursorNavigationSequence += 1;
+      const previousRow = this.signalRowTargets.get(this.activeCursorRow);
+      const nextRow = this.signalRowTargets.get(next);
       this.activeCursorRow = next;
       if (this.columnSelection && this.columnSelection.rowIndex !== next) this.columnSelection = null;
       if (this.selectedPoint && this.selectedPoint.rowIndex !== next) {
         this.selectedPoint = null;
         this.updatePointEditor();
       }
-      this.signalList.querySelectorAll('[data-scope-signal-row]').forEach((row) => {
-        const start = Number(row.dataset.scopeRowStart || row.dataset.scopeSignalRow);
-        const end = Number(row.dataset.scopeRowEnd || row.dataset.scopeSignalRow);
-        row.classList.toggle('active', next >= start && next <= end);
-      });
+      if (previousRow !== nextRow) {
+        previousRow?.classList.remove('active');
+        nextRow?.classList.add('active');
+      }
       this.updateCursorControls();
       this.scheduleMeasurementUpdate();
       void this.updateCursorReadout();
@@ -9068,6 +9641,57 @@
       }
     }
 
+    invalidateSimplifiedQueries() {
+      this.worker.releaseRetainedNavigation();
+      this.pointLabels.invalidate();
+      this.cancelCursorLookup();
+      this.cursorInspectSequence++;
+      this.cursorReadoutSignature = '';
+      this.scheduleCursorReadout();
+    }
+
+    displayedSimplifiedRow(index) {
+      const source = this.meta?.rows[index];
+      if (!this.simplifiedDisplayActive || !source || source.multiWave || source.arrayGroup?.index < 0) return null;
+      return this.simplified?.model.rows[index];
+    }
+
+    simplifiedValueAt(row, column, index) {
+      const {columns, rangeEnd} = this.simplified.model;
+      if (index == null) index = global.VisualWaveDromScopeWorkerCore.retainedPointIndex(columns, column);
+      if (index < 0 || column >= rangeEnd) return null;
+      if (row.mode === 'bus') return simplifiedBusValue(row, index, this.busFormats[row.index]);
+      if (row.mode !== 'analog') return row.values[index];
+      const left = finiteScopeNumber(row.values[index]);
+      if (left == null || row.stepInterpolation || column === columns[index]) return left;
+      if (index + 1 >= columns.length) return null;
+      const right = finiteScopeNumber(row.values[index + 1]);
+      if (right == null) return left;
+      const fraction = (column - columns[index]) / (columns[index + 1] - columns[index]);
+      return left * (1 - fraction) + right * fraction;
+    }
+
+    async inspectDisplayedRows(column, formats, multiWaveHidden) {
+      const targets = this.cursorValueTargets;
+      let rowIndices = targets.size === formats.rowCount ? undefined : Array.from(targets.keys());
+      const model = this.simplifiedDisplayActive && this.simplified?.model;
+      const rows = [];
+      if (model) {
+        const point = global.VisualWaveDromScopeWorkerCore.retainedPointIndex(model.columns, column);
+        rowIndices = [];
+        for (const index of targets.keys()) {
+          const row = this.displayedSimplifiedRow(index);
+          if (row) rows.push({index, value: this.simplifiedValueAt(row, column, point)});
+          else rowIndices.push(index);
+        }
+        if (!rowIndices.length) return {column, rows};
+      }
+      const raw = await this.worker.call('inspect', {
+        column, rowIndices, multiWaveHidden, ...this.windowRowFormats(formats, rowIndices || targets.keys())
+      });
+      return rows.length ? {column, rows: rows.concat(raw.rows)} : raw;
+    }
+
     async updateCursorReadout() {
       if (!this.meta || !this.signalList) return;
       const sequence = ++this.cursorInspectSequence;
@@ -9088,12 +9712,7 @@
         return;
       }
       try {
-        const targets = this.cursorValueTargets;
-        const rowIndices = targets.size === formats.rowCount ? undefined : Array.from(targets.keys());
-        const result = await this.worker.call('inspect', {
-          column: reference.column, rowIndices, multiWaveHidden,
-          ...this.windowRowFormats(formats, rowIndices || targets.keys())
-        });
+        const result = await this.inspectDisplayedRows(reference.column, formats, multiWaveHidden);
         if (sequence !== this.cursorInspectSequence) return;
         result.rows.forEach((row) => {
           const target = this.cursorValueTargets.get(Number(row.index));
@@ -9118,6 +9737,7 @@
     centerViewOnColumn(column) {
       const numericColumn = Number(column);
       if (!this.meta || !Number.isFinite(numericColumn)) return false;
+      this.finishOverviewDrag();
       const totalColumns = Math.max(1, this.meta.totalColumns);
       const span = Math.min(
         Math.max(1e-9, this.viewEnd - this.viewStart),
@@ -9168,7 +9788,9 @@
       const phases = new Map();
       const recentDirect = new Map();
       const dispatch = (direction, type, eventTarget, fields = {}) => {
-        const input = this.isCursorShortcutInput(eventTarget);
+        // Side buttons and history shortcuts run in capture, before dialog handlers.
+        const input = this.isCursorShortcutInput(eventTarget) || target.querySelector('dialog[open]')
+          || target.getElementById('wave-collection-import-modal')?.hidden === false;
         this.log('scope-side-button', { type, direction, window: scopeWindow, input: !!input, ...fields });
         if (!input) navigate(direction);
       };
@@ -9303,7 +9925,12 @@
         this.showingCursorLookup = true;
       }, 120);
       try {
+        const displayed = this.displayedSimplifiedRow(this.activeCursorRow);
         const result = await this.worker.call('navigate', {
+          retained: displayed && {
+            columns: this.simplified.model.columns, mode: displayed.mode,
+            values: displayed.mode === 'bus' && displayed.labels?.length ? displayed.labels : displayed.values
+          },
           rowIndex: this.activeCursorRow,
           column: navigationColumn,
           includeStart: cursorColumn == null,
@@ -9443,10 +10070,11 @@
     }
 
     getSimplifyOptions() {
+      const step = this.simplifyStep();
       const target = clamp(
         Math.floor(Number(this.targetInput.value) || 100),
         2,
-        Math.max(2, this.meta.totalColumns)
+        Math.max(2, this.meta.totalColumns / step)
       );
       const start = clamp(
         Math.floor(Number(this.rangeStartInput.value) || 1) - 1,
@@ -9462,7 +10090,7 @@
       this.rangeStartInput.value = String(start + 1);
       this.rangeEndInput.value = String(end);
       return {
-        targetPoints: Math.min(target, Math.max(2, end - start)),
+        targetPoints: Math.min(target, Math.max(2, (end - start) / step)),
         rangeStart: start,
         rangeEnd: end,
         method: this.methodSelect.value,
@@ -9486,6 +10114,7 @@
       this.simplifySequence++;
       this.buildSequence++;
       this.simplified = null;
+      if (this.simplifiedDisplayActive) this.invalidateSimplifiedQueries();
       this.simplifiedDisplayActive = false;
       this.outputContent = '';
       this.selectedPoint = null;
@@ -9498,24 +10127,28 @@
       const background = !!(runOptions && runOptions.background);
       if (!background) this.scheduleFormulaSimplify.cancel();
       const sequence = ++this.simplifySequence;
-      if (recordHistory && this.simplified) this.pushHistory();
       if (!background) this.setStatus('正在生成简化实例');
       try {
         const options = this.getSimplifyOptions();
-        if (background && this.dataDraftDirty && this.simplified) {
+        if (this.dataDraftDirty && this.simplified && (background || this.lockedColumns.size)) {
           const { columns, rows, rangeStart, rangeEnd } = this.simplified.model;
           const edits = {};
           rows.forEach(row => {
-            if (row.edits) edits[row.rowId] = row.edits;
+            if (!row.edits) return;
+            edits[row.rowId] = background ? row.edits : Object.fromEntries(
+              Object.entries(row.edits).filter(([column]) => this.lockedColumns.has(Number(column)))
+            );
           });
-          Object.assign(options, { rangeStart, rangeEnd, retainedPoints: { columns, edits } });
+          if (background) Object.assign(options, { rangeStart, rangeEnd, retainedPoints: { columns, edits } });
+          else options.retainedPoints = { edits };
         }
         const result = await this.worker.call('simplify', options);
         if (this.destroyed || sequence !== this.simplifySequence) return;
+        if (recordHistory && this.simplified) this.pushHistory();
         this.buildSequence++;
         this.simplified = result;
         if (recordHistory) this.simplifiedDisplayActive = true;
-        else if (this.simplifiedDisplayActive) this.pointLabels.invalidate();
+        else if (this.simplifiedDisplayActive) this.invalidateSimplifiedQueries();
         this.outputContent = result.content;
         this.outputTitleInput.value = result.model.title;
         this.selectedPoint = null;
@@ -9586,23 +10219,13 @@
       if (this.isMultiWaveRow(rowIndex)) return;
       const columns = this.simplified.model.columns;
       if (!columns.length) return;
-      let low = 0;
-      let high = columns.length - 1;
-      while (low < high) {
-        const middle = Math.floor((low + high) / 2);
-        if (columns[middle] < column) low = middle + 1;
-        else high = middle;
-      }
-      let pointIndex = low;
-      const onePixelInColumns = Math.max(
-        1e-7,
-        (this.viewEnd - this.viewStart) / Math.max(1, this.plotCanvas.clientWidth)
-      );
-      if (pointIndex > 0
-          && Math.abs(columns[pointIndex - 1] - column)
-            <= Math.abs(columns[pointIndex] - column) + onePixelInColumns) {
-        pointIndex -= 1;
-      }
+      // A single pixel may cover many cycles. Never let a screen-space
+      // tolerance move an exact hit, or edit the next value in a held run.
+      const left = global.VisualWaveDromScopeWorkerCore.retainedPointIndex(columns, column);
+      const row = this.displayedSimplifiedRow(rowIndex);
+      const held = row && (row.mode !== 'analog' || row.stepInterpolation);
+      const pointIndex = !held && left >= 0 && left + 1 < columns.length
+        && column - columns[left] > columns[left + 1] - column ? left + 1 : Math.max(0, left);
       this.selectedPoint = { rowIndex, pointIndex };
       const selection = this.columnSelection;
       const selectedColumn = selection && selection.rowIndex === rowIndex && selection.end - selection.start === 1
@@ -9755,9 +10378,9 @@
       );
       this.connectionDraftStart = null;
       this.connectionHover = null;
-      this.columnSelection = snapshot.rowState && snapshot.rowState.columnSelection
-        ? clone(snapshot.rowState.columnSelection)
-        : null;
+      if (snapshot.rowState) {
+        this.columnSelection = snapshot.rowState.columnSelection ? clone(snapshot.rowState.columnSelection) : null;
+      }
       const timeline = snapshot.rowState?.timeline;
       if (timeline && previousTotal !== this.meta.totalColumns) this.syncTimeline(timeline);
       this.outputTitleInput.value = snapshot.outputTitle
@@ -9767,6 +10390,7 @@
         || snapshot.documentRevision !== this.document?.revision;
       this.dataDraftDirty = !!snapshot.dataDraftDirty;
       this.simplifiedDisplayActive = !!snapshot.simplifiedDisplayActive;
+      this.invalidateSimplifiedQueries();
       const scrollTop = snapshot.rowState
         ? Math.max(0, Number(snapshot.rowState.plotScrollTop) || 0)
         : this.plotViewport.scrollTop;
@@ -9900,12 +10524,15 @@
         const valueChanged = value !== String(row.values[selected.pointIndex] ?? '');
         if (valueChanged || labelChanged) {
           const next = labelChanged && label ? label : value;
+          simplifiedBusRuns.delete(row);
           row.labels[selected.pointIndex] = next;
           row.values[selected.pointIndex] = next;
         }
         this.updatePointEditor();
       } else {
         row.values[selected.pointIndex] = value;
+        this.simplifiedRanges.delete(row.values);
+        this.simplifiedAnalogSeries.delete(row);
       }
       this.simplifySequence++;
       const column = this.simplified.model.columns[selected.pointIndex];
@@ -9938,6 +10565,8 @@
           value: row.values[pointIndex], label: row.labels?.[pointIndex]
         };
         row.values.splice(pointIndex + 1, 0, row.values[pointIndex]);
+        simplifiedBusRuns.delete(row);
+        this.simplifiedAnalogSeries.delete(row);
         if (row.labels) row.labels.splice(pointIndex + 1, 0, row.labels[pointIndex] || '');
         if (row.symbols) row.symbols.splice(pointIndex + 1, 0, row.symbols[pointIndex] || '');
         if (row.gaps) row.gaps.splice(pointIndex + 1, 0, false);
@@ -9966,6 +10595,9 @@
       this.simplified.model.rows.forEach((row) => {
         if (row.edits) delete row.edits[removedColumn];
         row.values.splice(pointIndex, 1);
+        simplifiedBusRuns.delete(row);
+        this.simplifiedAnalogSeries.delete(row);
+        this.simplifiedRanges.delete(row.values);
         if (row.labels) row.labels.splice(pointIndex, 1);
         if (row.symbols) row.symbols.splice(pointIndex, 1);
         if (row.gaps) row.gaps.splice(pointIndex, 1);
@@ -9981,6 +10613,7 @@
 
     toggleSelectedPointLock() {
       if (!this.selectedPoint || !this.simplified) return;
+      this.simplifySequence++;
       const column = this.simplified.model.columns[this.selectedPoint.pointIndex];
       if (this.lockedColumns.has(column)) this.lockedColumns.delete(column);
       else this.lockedColumns.add(column);
@@ -10102,9 +10735,10 @@
     createComparisonRenderer(meta, display, transientState) {
       const renderer = Object.assign(Object.create(ScopeView.prototype), {
         meta, modes: {}, busFormats: {}, analogFormats: {}, rowStyles: {}, rowHeights: [],
-        busTiles: linuxChromium ? this.comparison?.busTiles : this.busTiles,
+        // Both panes share the comparison cache, released when its window closes.
+        busTiles: preferComparisonTiles ? this.comparison?.busTiles : null,
         analogStrip: this.analogStrip,
-        tileComparisonRuns: preferBusTiles || linuxChromium,
+        tileComparisonRuns: preferComparisonTiles,
         collapsedRows: new Set(),
         expandedArrayGroups: new Set(meta.rows.flatMap((row) => row.arrayGroup ? [row.arrayGroup.name] : [])),
         transientFormulaState: normalizeTransientFormulaState(transientState)
@@ -10259,7 +10893,7 @@
         // Overwriting with sampled data replaces the time axis, not just the row values.
         const total = this.meta.totalColumns;
         this.syncTimeline({ start: 0, end: total, cursorA: 0, cursorB: total - 1,
-          rangeStart: 1, rangeEnd: total, target: initialTargetPointCount(total) });
+          rangeStart: 1, rangeEnd: total, target: initialTargetPointCount(total, this.simplifyStep()) });
         this.connections = [];
         this.selectedConnectionId = '';
         this.pointLabels.restore(null);
@@ -10283,17 +10917,25 @@
       return { preservedRows: remappedRows.size, presentationDirty: !!(previousView && previousView.presentationDirty) };
     }
 
-    async receiveImportedSource(saved, transientState) {
+    async receiveImportedSource(saved, transientState, comparisonPreview) {
       if (this.destroyed || saved?.name !== this.document?.name
           || saved.revision < this.document.revision) return;
-      if (this.dataDraftDirty || this.saveInFlight) {
-        this.setStatus('来源图已重新导入，已保留当前编辑。请另存为展示实例后重新打开示波器。');
+      // A delayed undo/redo acknowledgement may describe the exact snapshot
+      // used to open this view. Advance its revision without discarding edits.
+      if (this.meta && saved.content === this.document.content
+          && JSON.stringify(normalizeTransientFormulaState(transientState))
+            === JSON.stringify(normalizeTransientFormulaState(this.transientFormulaState))) {
+        this.document = saved;
         return;
       }
-      return this.applyImportedSource(saved, transientState);
+      if (this.dataDraftDirty || this.saveInFlight || this.formulaDrafts.size || this.signalNameEditor) {
+        this.setStatus('来源图已更新，已保留当前编辑。请先保留草稿，再重新打开示波器。');
+        return;
+      }
+      return this.applyImportedSource(saved, transientState, comparisonPreview);
     }
 
-    async applyImportedSource(saved, transientState) {
+    async applyImportedSource(saved, transientState, comparisonPreview) {
       if (!saved || typeof saved.content !== 'string') {
         throw new Error('导入结果缺少波形内容');
       }
@@ -10301,11 +10943,14 @@
       this.closeStylePopover();
       const retained = await this.reloadSavedDocument(saved, { preserveView: true, transientState });
       if (this.destroyed || !retained) return;
-      this.persistTransientFormulaState();
+      this.overviewBaseCache = null;
+      this.persistTransientFormulaState({ comparison: false });
       this.clearDraftDirty();
       if (retained && retained.presentationDirty) this.markDraftDirty('presentation');
+      // The opener already published this restore to external comparisons.
+      else if (comparisonPreview) this.comparison?.sourceChanged(saved.name, null, comparisonPreview);
       else this.notifyComparisonChanged();
-      this.setStatus('预设波形已同步；同名临时波形已由导入内容覆盖');
+      this.setStatus('已同步来源波形图');
       this.log('scope-sync', {
         phase: 'import-applied',
         waveId: saved.name || '',

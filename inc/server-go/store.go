@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -198,7 +201,11 @@ func (s *sqliteStore) open(filePath string, create bool) (*libraryDB, error) {
 		db.Close()
 		return nil, err
 	}
-	return &libraryDB{DB: db, prefix: prefix}, nil
+	result := &libraryDB{DB: db, prefix: prefix}
+	if prefix != "" {
+		result.draftDir = filepath.Dir(absolute)
+	}
+	return result, nil
 }
 
 func (s *sqliteStore) ensureSchema(filePath string) error {
@@ -288,41 +295,51 @@ func (s *sqliteStore) openLibraryFile(filePath string) (*libraryDB, string) {
 	return db, id
 }
 
-func utf16Length(text string) int {
-	length := 0
-	for _, r := range text {
-		length++
-		if r > 0xffff {
-			length++
+// Stored boundaries are in JavaScript UTF-16 units, not UTF-8 bytes.
+// Wave strings are mostly ASCII; count eight such bytes at a time, falling
+// back to complete code points for names, labels and other Unicode text.
+func documentPrefix(text string, limit int) (bytesRead, units int) {
+	for bytesRead < len(text) && units < limit {
+		if len(text)-bytesRead >= 8 && limit-units >= 8 &&
+			binary.LittleEndian.Uint64([]byte(text[bytesRead:bytesRead+8]))&0x8080808080808080 == 0 {
+			bytesRead += 8
+			units += 8
+			continue
 		}
+		r, size := utf8.DecodeRuneInString(text[bytesRead:])
+		if r > 0xffff {
+			if units+2 > limit {
+				break
+			}
+			units++
+		}
+		bytesRead += size
+		units++
 	}
+	return bytesRead, units
+}
+
+func utf16Length(text string) int {
+	_, length := documentPrefix(text, len(text))
 	return length
 }
 
-func splitDocumentContent(content string) []string {
-	length := utf16Length(content)
+func splitDocumentContent(content string) ([]string, int) {
+	if len(content) < documentChunkThreshold {
+		return nil, utf16Length(content)
+	}
+	chunks := make([]string, 0, len(content)/documentChunkSize+1)
+	length := 0
+	for len(content) > 0 {
+		n, units := documentPrefix(content, documentChunkSize)
+		chunks = append(chunks, content[:n])
+		content = content[n:]
+		length += units
+	}
 	if length < documentChunkThreshold {
-		return nil
+		return nil, length
 	}
-	chunks := make([]string, 0, length/documentChunkSize+1)
-	startByte := 0
-	units := 0
-	for byteIndex, character := range content {
-		characterUnits := 1
-		if character > 0xffff {
-			characterUnits = 2
-		}
-		if units > 0 && units+characterUnits > documentChunkSize {
-			chunks = append(chunks, content[startByte:byteIndex])
-			startByte = byteIndex
-			units = 0
-		}
-		units += characterUnits
-	}
-	if startByte < len(content) {
-		chunks = append(chunks, content[startByte:])
-	}
-	return chunks
+	return chunks, length
 }
 
 var knownDocumentFields = map[string]struct{}{
@@ -467,7 +484,7 @@ func prepareDocument(document map[string]any, sortOrder int) (preparedDocument, 
 	if err != nil {
 		return preparedDocument{}, err
 	}
-	chunks := splitDocumentContent(content)
+	chunks, contentLength := splitDocumentContent(content)
 	inlineContent := content
 	if len(chunks) > 0 {
 		inlineContent = ""
@@ -504,7 +521,7 @@ func prepareDocument(document map[string]any, sortOrder int) (preparedDocument, 
 		SavedAt:          stringValue(document["savedAt"]),
 		TitleCache:       titleCache,
 		DescriptionCache: descriptionCache,
-		ContentLength:    utf16Length(content),
+		ContentLength:    contentLength,
 		ExtraJSON:        string(extraBytes),
 	}, nil
 }
@@ -536,6 +553,13 @@ ON CONFLICT(singleton) DO UPDATE SET
 }
 
 func writePreparedDocument(tx *libraryTx, document preparedDocument, insertOnly bool) error {
+	if tx.draftDir != "" && len(document.ContentChunks) != 0 {
+		if free, err := cacheFreeBytes(tx.draftDir); err == nil {
+			if err = checkDraftChunkBudget(tx, document, free-cacheReserve); err != nil {
+				return err
+			}
+		}
+	}
 	query := `
 INSERT INTO vwd_documents (
  name, sort_order, content, hscale, wave_edit_mode, revision, saved_at,
@@ -559,13 +583,24 @@ ON CONFLICT(name) DO UPDATE SET
 		document.ExtraJSON); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM vwd_document_chunks WHERE document_name=?", document.Name); err != nil {
+	// Keep unmodified chunks out of the SQLite rollback journal. A shorter
+	// document (including a return to inline storage) must drop its old tail.
+	keep := len(document.ContentChunks)
+	if insertOnly {
+		keep = 0
+	}
+	if _, err := tx.Exec("DELETE FROM vwd_document_chunks WHERE document_name=? AND chunk_index>=?", document.Name, keep); err != nil {
 		return err
 	}
+	chunkSQL := `INSERT INTO vwd_document_chunks
+		(document_name, chunk_index, content_chunk) VALUES (?, ?, ?)`
+	if !insertOnly {
+		chunkSQL += `
+ON CONFLICT(document_name, chunk_index) DO UPDATE SET content_chunk=excluded.content_chunk
+WHERE vwd_document_chunks.content_chunk IS NOT excluded.content_chunk`
+	}
 	for index, chunk := range document.ContentChunks {
-		if _, err := tx.Exec(`INSERT INTO vwd_document_chunks
-			(document_name, chunk_index, content_chunk) VALUES (?, ?, ?)`,
-			document.Name, index, chunk); err != nil {
+		if _, err := tx.Exec(chunkSQL, document.Name, index, chunk); err != nil {
 			return err
 		}
 	}
@@ -787,7 +822,7 @@ func (s *sqliteStore) readLibrary(filePath string, summaryOnly bool) (waveLibrar
 		return waveLibrary{}, err
 	}
 	defer db.Close()
-	tx, err := db.beginRead(!summaryOnly)
+	tx, err := db.beginRead(context.Background(), !summaryOnly)
 	if err != nil {
 		return waveLibrary{}, err
 	}
@@ -836,11 +871,11 @@ func (s *sqliteStore) readDocument(filePath, waveID string) (map[string]any, err
 		return nil, err
 	}
 	defer db.Close()
-	return readStoredDocument(db, waveID, false)
+	return readStoredDocument(context.Background(), db, waveID, false)
 }
 
-func readStoredDocument(db *libraryDB, waveID string, summaryOnly bool) (map[string]any, error) {
-	tx, err := db.beginRead(!summaryOnly)
+func readStoredDocument(ctx context.Context, db *libraryDB, waveID string, summaryOnly bool) (map[string]any, error) {
+	tx, err := db.beginRead(ctx, !summaryOnly)
 	if err != nil {
 		return nil, err
 	}

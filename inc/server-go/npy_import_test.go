@@ -4,6 +4,8 @@ import (
 	"context"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +31,9 @@ n.save(os.path.join(p,'array.npy'),n.asfortranarray([[1.,2.],[3.,4.]]))
 n.save(os.path.join(p,'complex.npy'),n.array([1+2j,3-4j]))
 n.save(os.path.join(p,'indexed.npy'),n.array([[100000,2],[100002,4]]))
 n.save(os.path.join(p,'grouped.npy'),n.array([[1,2],[1,3],[3,4],[3,5]],dtype='>i4'))
+n.save(os.path.join(p,'ragged.npy'),n.array([[0,7],[3,8],[3,9]]))
+n.save(os.path.join(p,'tensor.npy'),n.asfortranarray(n.array(
+    [[0,1,2,3],[0,4,5,6],[2,11,12,13],[2,14,15,16]],dtype='>i4').reshape(4,2,2)))
 n.save(os.path.join(p,'partial.npy'),n.array([complex(n.nan,3),complex(7,n.inf)]))
 n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 `
@@ -42,7 +47,7 @@ n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 		signals  int
 	}{
 		{"real", false, 1}, {"array", false, 2}, {"complex", false, 2}, {"indexed", true, 1},
-		{"grouped", true, 2}, {"partial", false, 2},
+		{"grouped", true, 2}, {"partial", false, 2}, {"ragged", true, 1}, {"tensor", true, 6},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			preset, err := normalizeCollectionPreset(map[string]any{"paths": []any{map[string]any{"usrGen": map[string]any{
@@ -65,12 +70,25 @@ n.save(os.path.join(p,'unsafe.npy'),n.array([object()],dtype=object))
 				t.Fatalf("preview: %v %#v", err, preview)
 			}
 			parsed := instance.parseCollectionEntry(context.Background(), manager.listSchemes(), result, entry, result.Preset.Paths[0])
+			if test.name == "ragged" {
+				if len(parsed.updates) != 0 || parsed.err == nil || !strings.Contains(parsed.err.Error(),
+					"line 2: sequence 3 has 2 array elements; expected 1 (from sequence 0)") {
+					t.Fatalf("inconsistent sequence accepted or misreported: %v %#v", parsed.err, parsed.updates)
+				}
+				return
+			}
 			if parsed.err != nil || len(parsed.updates) != test.signals {
 				t.Fatalf("import: %v %#v", parsed.err, parsed.updates)
 			}
 			for index, update := range parsed.updates {
 				if stringValue(update["signal"]) != entry.OutputNames[index] {
 					t.Fatalf("name mismatch: %#v %#v", update, entry.OutputNames)
+				}
+				if test.name == "tensor" {
+					first := float64(index + 1)
+					if !reflect.DeepEqual(update["samples"], []any{first, first, first + 10}) {
+						t.Fatalf("wrong member order or gap at %d: %#v", index, update)
+					}
 				}
 			}
 			if test.name == "real" && stringValue(parsed.updates[0]["wave"]) != "===.=" {

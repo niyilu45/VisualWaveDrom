@@ -137,7 +137,8 @@
       if (start === left && end === right) return;
       const target = copies[index];
       if (end <= start) { target.remove(); return; }
-      const area = geometry.labelArea(start, end, gaps.filter(x => x > start && x < end));
+      // A node centered on the crop edge still covers part of the label.
+      const area = geometry.labelArea(start, end, gaps.filter(x => x >= start && x <= end));
       const center = Number(text.getAttribute('x'));
       const box = text.getBBox();
       const transform = text.getAttribute('transform') || '';

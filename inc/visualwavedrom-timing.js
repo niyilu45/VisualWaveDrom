@@ -12,6 +12,7 @@
   // Match the data fills in inc/skins/default.js; '=' uses type 2.
   const dataColors = { '=': '#ffffff', '2': '#ffffff', '3': '#ffffb4', '4': '#ffe0b9', '5': '#b9e0ff',
     '6': '#ccfdfe', '7': '#cdfdc5', '8': '#f0c1fb', '9': '#f5c2c0' };
+  const dataRgb = Object.fromEntries(Object.entries(dataColors).map(([key, hex]) => [key, parseInt(hex.slice(1), 16)]));
   const rowStatusName = (row) => {
     if (row.status !== 'ok' || !row.alignments.length) return statusNames[row.status];
     const directions = new Set(row.alignments.map((entry) => entry.direction));
@@ -28,13 +29,107 @@
   // visible rows than for the small library of repeated skin glyphs.
   const tilePixelLimit = 512 * 1024;
   const tracePixelLimit = 3 * 1024 * 1024 - tilePixelLimit;
+  // Dense buses keep their source labels, not a second and third array of
+  // per-cycle objects. Both panes can address any cell directly, even at zoom.
+  function indexBus(source) {
+    const wave = source.replace(/[. ]+/g, '');
+    const grid = { length: wave.length, wave, columns: source.length, widest: 1 };
+    if (source.length === wave.length) return grid;
+    const starts = new Uint32Array(wave.length + 1);
+    for (let col = 1, i = 1; col <= source.length; col++) {
+      if (source[col] === '.' || source[col] === ' ') continue;
+      starts[i] = col;
+      grid.widest = Math.max(grid.widest, col - starts[i - 1]);
+      i++;
+    }
+    grid.starts = starts;
+    return grid;
+  }
+  function busGrid(runs, period, grid, data) {
+    return runs.length ? { ...grid, start: runs[0].start, period, data } : runs;
+  }
+  function busCell(grid, column) {
+    if (!grid.starts) return Math.min(column, grid.length);
+    let lo = 0, hi = grid.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (grid.starts[mid + 1] <= column) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  }
+  function runAt(runs, index) {
+    if (runs.cells) {
+      if (index < 0 || index >= runs.length) return undefined;
+      const pos = index * 5, cells = runs.cells, slot = cells[pos];
+      if (slot < 0) return runs.exceptions.get(index);
+      const col = cells[pos + 1];
+      return { col, end: cells[pos + 2], start: cells[pos + 3], finish: cells[pos + 4],
+        state: 'bus', symbol: runs.sourceWave[col], value: String(runs.data[slot] ?? '') };
+    }
+    if (!runs.wave) return runs[index];
+    if (index < 0 || index >= runs.length) return undefined;
+    const col = runs.starts ? runs.starts[index] : index;
+    const end = runs.starts ? runs.starts[index + 1] : index + 1;
+    return { col, end, start: runs.start + col * runs.period, finish: runs.start + end * runs.period,
+      state: 'bus', symbol: runs.wave[index], value: String(runs.data[index] ?? '') };
+  }
+  function firstRun(row, time, reference) {
+    const runs = reference ? row.referenceRuns : row.drawRuns;
+    if (runs.wave) return busCell(runs, Math.max(0, Math.ceil((time - runs.start) / runs.period) - 1));
+    const ends = reference ? row.referenceEnds : row.drawEnds;
+    let lo = 0, hi = ends.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ends[mid] < time) lo = mid + 1; else hi = mid; }
+    return lo;
+  }
+  // Below a pixel per cell, stroking individual transition glyphs washes
+  // out the bus. Sample the same cell at each pixel center in both panes.
+  function paintBusOverview(strip, context, runs, x, from, to, mid, height, ratio, original) {
+    const left = Math.round(x(Math.max(from, runs.start)) * ratio);
+    const right = Math.round(x(Math.min(to, runs.start + runs.columns * runs.period)) * ratio);
+    if (right <= left) return;
+    const origin = x(runs.start) * ratio;
+    const step = (x(to) - x(from)) * ratio * runs.period / (to - from);
+    const top = mid - height / 2;
+    // One reusable scanline per session, even for many different 4K rows.
+    const width = right - left;
+    if (!strip.image || width > strip.image.width) {
+      strip.canvas.width = context.canvas.width;
+      strip.canvas.height = 1;
+      strip.paint = strip.canvas.getContext('2d', canvasOptions);
+      strip.image = strip.paint.createImageData(strip.canvas.width, 1);
+    }
+    const bytes = strip.image.data;
+    for (let px = left, pos = 0; px < right; px++) {
+      const col = Math.max(0, Math.min(runs.columns - 1, Math.ceil((px + 0.5 - origin) / step) - 1));
+      const color = dataRgb[runs.wave[busCell(runs, col)]];
+      bytes[pos++] = color >> 16;
+      bytes[pos++] = (color >> 8) & 255;
+      bytes[pos++] = color & 255;
+      bytes[pos++] = 255;
+    }
+    strip.paint.putImageData(strip.image, 0, 0, 0, 0, width, 1);
+    context.save();
+    context.imageSmoothingEnabled = false;
+    context.drawImage(strip.canvas, 0, 0, width, 1, left / ratio, top, width / ratio, height);
+    const line = original ? 1 : 1.5;
+    context.fillStyle = original ? '#000000' : '#235681';
+    context.fillRect(left / ratio, top - line / 2, width / ratio, line);
+    context.fillRect(left / ratio, top + height - line / 2, width / ratio, line);
+    context.restore();
+  }
   // Identical wave strings can have different labels or expand to different
   // times. Compare the two panes independently, once per analysis result.
   function shareTraceIfEqual(rows, index, other, field) {
     const row = rows[index], prior = rows[other];
     if (!row || !prior || row.period !== prior.period || row.phase !== prior.phase) return;
     const a = row[field], b = prior[field];
-    if (a.length !== b.length) return;
+    if (a.length !== b.length || a.cells || b.cells) return;
+    if (a.wave || b.wave) {
+      // Shared bands are only used below the width at which a single
+      // data cell can show text. Wider cells always paint their own labels.
+      if (a.wave === b.wave && a.start === b.start) row.traceId = other;
+      return;
+    }
     for (let i = 0; i < a.length; i++) {
       const r = a[i], s = b[i];
       if (r.series || s.series || r.col !== s.col || r.end !== s.end || r.start !== s.start || r.finish !== s.finish
@@ -102,7 +197,7 @@
     }
     return { original: pane(), expanded: pane() };
   }
-  function createOriginalPainter(bands) {
+  function createOriginalPainter(bands, busStrip) {
     if (!global.WaveDrom || !global.WaveSkin?.default || !global.Path2D) return null;
     const skin = global.WaveSkin.default, definitions = new Map(), styles = new Map(), glyphs = new Map(), recipes = new Map();
     const sheet = document.createElement('style'); sheet.media = 'not all';
@@ -251,18 +346,34 @@
     let seedId = 0, signals = [], groups = [];
     const supported = /^[01xzpPnNhHlLud2-9=]$/;
     function recipeKey(runs, index, continuation) {
-      const previous = continuation ? '' : runs[index - 1]?.symbol;
-      const symbol = runs[index].symbol;
+      if (runs.wave) return runs.wave.slice(index ? index - 1 : 0, index + 1);
+      const previous = continuation ? '' : runAt(runs, index - 1)?.symbol;
+      const symbol = runAt(runs, index).symbol;
       return (previous ? supported.test(previous) ? previous : 'x' : '') + (supported.test(symbol) ? symbol : 'x');
     }
     function prepareRecipes(rows) {
       // Parse the distinct transitions together. Rendering a seed SVG for each
       // new transition during the first scroll blocks the entire frame.
-      const needed = new Set();
+      const needed = new Set(), seenGrids = new Set(), transitions = new Set();
       for (const row of rows) {
-        const wave = signals[row.index]?.wave || '', runs = row.referenceRuns;
+        const runs = row.referenceRuns, wave = runs.wave || signals[row.index]?.wave || '';
+        if (runs.wave) {
+          if (seenGrids.has(wave)) continue;
+          seenGrids.add(wave);
+          // Grid symbols are ASCII. Only allocate a key string for a new pair.
+          let previous = 0;
+          for (let i = 0; i < wave.length; i++) {
+            const symbol = wave.charCodeAt(i), pair = previous * 256 + symbol;
+            previous = symbol;
+            if (transitions.has(pair)) continue;
+            transitions.add(pair);
+            const key = recipeKey(runs, i);
+            if (!recipes.has(key)) needed.add(key);
+          }
+          continue;
+        }
         for (let i = 0; i < runs.length; i++) {
-          const key = recipeKey(runs, i, /[.| ]/.test(wave[runs[i].col] || ''));
+          const key = recipeKey(runs, i, /[.| ]/.test(wave[runAt(runs, i).col] || ''));
           if (!recipes.has(key)) needed.add(key);
         }
       }
@@ -315,30 +426,40 @@
     }
     function paint(row, context, x, from, to, mid, first, height) {
       const runs = row.referenceRuns;
-      if (first >= runs.length || runs[first].start > to) return;
+      if (first >= runs.length || runAt(runs, first).start > to) return;
       // Clocks and hatched unknowns can span thousands of cells in one run.
-      const dense = height === 20 && (x(from + 1) - x(from)) * row.period < 8
-        && (runs.length >= 128 || runs.some(run => run.end - run.col >= 128 && /[pnxud]/i.test(run.state)));
+      const dense = height === 20 && (x(from + 1) - x(from)) * row.period * (runs.widest || 1) < 8
+        && (runs.wave || runs.length >= 128 || runs.some(run => run.end - run.col >= 128 && /[pnxud]/i.test(run.state)));
       const render = (trace, y) => paintTrace(row, trace, x, from, to, y, first, height);
       if (!dense || !bands.paint(context, row, mid, render)) render(context, mid);
     }
     function paintTrace(row, context, x, from, to, mid, first, height) {
       const runs = row.referenceRuns, wave = signals[row.index]?.wave || '', scale = x(from + 1) - x(from);
       const cycleWidth = row.period * scale, top = mid - height / 2, labels = [];
+      const grid = runs.wave ? runs : runs.overview;
+      if (grid && cycleWidth * grid.widest < 1) {
+        paintBusOverview(busStrip, context, grid, x, from, to, mid, height, pixelRatio, true);
+        if (runs.overview) {
+          const begin = Math.max(0, Math.floor((from + row.phase) / row.period));
+          const finish = Math.min(wave.length, Math.ceil((to + row.phase) / row.period));
+          for (let col = wave.indexOf('|', begin); col >= 0 && col < finish; col = wave.indexOf('|', col + 1))
+            strokeGlyph(context, 'gap', x((col + 0.5) * row.period - row.phase), top, cycleWidth, height);
+        }
+        return;
+      }
       // Alternating long holds and short native transitions can flush a
       // strip per cell. Bound uploads per row; use paths for the remaining runs.
       stripBudget = height === 20 && cycleWidth < 16 ? 2 : 0;
       let previousPixel = -Infinity;
       context.save(); context.font = '14.6667px Helvetica, Arial, sans-serif';
       for (let index = first; index < runs.length; index++) {
-        const run = runs[index]; if (run.start > to) break;
+        const run = runAt(runs, index); if (run.start > to) break;
         if (run.finish < from) continue;
         const x1 = x(Math.max(from, run.start)), x2 = x(Math.min(to, run.finish));
         if (x2 - x1 < 1 && x2 < previousPixel + 1) {
           const time = from + (previousPixel + 1 - x(from)) / scale;
-          let lo = index + 1, hi = runs.length;
-          while (lo < hi) { const middle = (lo + hi) >> 1; if (row.referenceEnds[middle] < time) lo = middle + 1; else hi = middle; }
-          if (lo > index) { index = lo - 1; continue; }
+          index = Math.max(index, firstRun(row, time, true) - 1);
+          continue;
         }
         previousPixel = x2;
         const continuation = /[.| ]/.test(wave[run.col] || '');
@@ -350,8 +471,7 @@
           const width = Math.min(20, cycleWidth / 2);
           const flat = native.repeat[1].id, entry = native.initial[0];
           const entering = !continuation && entry.id !== flat;
-          const next = runs[index + 1];
-          const leaving = next && run.finish <= to && !/[.| ]/.test(wave[next.col] || '')
+          const leaving = index + 1 < runs.length && run.finish <= to && (runs.wave || !/[.| ]/.test(wave[runAt(runs, index + 1).col] || ''))
             ? recipes.get(recipeKey(runs, index + 1, false))?.initial[0] : null;
           const start = entering ? Math.max(x1, x(run.start) + (1 + entry.x / 20) * width) : x1;
           const end = leaving?.x < 0 ? x2 + leaving.x / 20 * width : x2;
@@ -387,14 +507,17 @@
         }
         if (run.state === 'bus' && (!continuation || index === 0 || index === first)) {
           let finish = run.finish;
-          for (let next = index + 1; next < runs.length && runs[next].state === 'bus'
-            && /[.| ]/.test(wave[runs[next].col] || ''); next++) finish = runs[next].finish;
+          for (let next = index + 1; !runs.wave && next < runs.length; next++) {
+            const following = runAt(runs, next);
+            if (following.state !== 'bus' || !/[.| ]/.test(wave[following.col] || '')) break;
+            finish = following.finish;
+          }
           if (!continuation || index === 0) {
             if (x(finish) - x(run.start) >= 20) labels.push({ start: run.start, finish, value: run.value });
           } else if (index === first) {
             let begin = index;
-            while (begin > 0 && /[.| ]/.test(wave[runs[begin].col] || '')) begin--;
-            labels.push({ start: runs[begin].start, finish, value: run.value });
+            while (begin > 0 && /[.| ]/.test(wave[runAt(runs, begin).col] || '')) begin--;
+            labels.push({ start: runAt(runs, begin).start, finish, value: run.value });
           }
         }
       }
@@ -418,6 +541,20 @@
     }
     return { configure, beginFrame, paint, hide() { bands.clear(); clearStrip(); }, groups: () => groups, dispose };
   }
+  // The main view has already resolved the data labels. Only sparse imports
+  // rely on scope data to reconstruct their runs in the timing worker.
+  function timingRows(rows, signals, edges) {
+    if (!Array.isArray(rows)) return rows;
+    return rows.map(row => {
+      if (Array.isArray(row)) return timingRows(row, signals, edges);
+      if (row && typeof row === 'object') signals.push(row);
+      if (global.VisualWaveDromTimingCore.isDenseBus?.(row, edges)) return { ...row, scope: undefined, data: undefined };
+      if (!row?.scope) return row;
+      const { sparseImport, changePoints } = row.scope;
+      return { ...row, scope: sparseImport ? { sparseImport, changePoints } : undefined };
+    });
+  }
+
   function open(host) {
     const old = sessions.get(host.id);
     if (old && !old.closed) { old.focus(); return old; }
@@ -429,7 +566,7 @@
     doc.write('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>时延检查</title></head><body class="timing-view"></body></html>');
     doc.close();
     const stylesheet = doc.createElement('link'); stylesheet.rel = 'stylesheet';
-    stylesheet.href = new URL('inc/visualwavedrom-timing.css?v=timing-lines-v3', document.baseURI).href;
+    stylesheet.href = new URL('inc/visualwavedrom-timing.css?v=timing-pan-v5', document.baseURI).href;
     doc.head.appendChild(stylesheet);
     doc.documentElement.style.fontSize = getComputedStyle(document.documentElement).fontSize;
     doc.body.innerHTML = `
@@ -493,6 +630,7 @@
     let start = 0, end = 10, active = 'a', a = 0, b = 0, selected = -1, highlighted = new Set(), highlightedEdges = new Set();
     let frame = 0, drag = null, panDrag = null, configKey = '', requestTime = 0, selectedColumn = -1, rowOffsets = [0];
     let focusedProblem = null;
+    let detailRow = null, detailFrame = 0;
     let displayMinimum = 0, displayMaximum = 1, originalMinimum = 0, originalMaximum = 1;
     let originalStart = 0, originalEnd = 10, originalVisible = true, splitRatio = 0.5, preferredSplit = 0.5, splitDrag = null;
     const expectedScroll = new Map();
@@ -501,7 +639,8 @@
     const canvas = $('canvas'), scroll = $('scroll'), context = canvas.getContext('2d', canvasOptions);
     const originalCanvas = $('original-canvas'), originalScroll = $('original-scroll'), originalContext = originalCanvas.getContext('2d', canvasOptions);
     let scrollDriver = scroll, paintedTop = -1;
-    const bands = createTraceBands(), originalPainter = createOriginalPainter(bands.original);
+    const busStrip = { canvas: document.createElement('canvas') };
+    const bands = createTraceBands(), originalPainter = createOriginalPainter(bands.original, busStrip);
     const dimensions = (surface = scroll) => ({ width: surface.clientWidth, height: surface.clientHeight, left: Math.min(190, Math.max(105, surface.clientWidth * 0.25)) });
     const rowSize = index => rowOffsets[index + 1] - rowOffsets[index] || rowHeight;
     const rowExtra = index => model.rows[index]?.labelExtra || 0;
@@ -518,8 +657,11 @@
       minimumLane = rowHeight;
       model.rows.forEach(row => {
         let lines = 1;
-        for (const run of model.originalRows?.[row.index]?.referenceRuns || []) {
-          if (run.state === 'bus' && /[\r\n]/.test(run.value)) lines = Math.max(lines, String(run.value).split(/\r\n|\r|\n/).length);
+        const runs = model.originalRows?.[row.index]?.referenceRuns || [];
+        for (let i = 0; i < runs.length; i++) {
+          const run = runs.wave ? null : runAt(runs, i);
+          const value = runs.wave ? runs.data[i] : run.state === 'bus' ? run.value : '';
+          if (/[\r\n]/.test(value)) lines = Math.max(lines, String(value).split(/\r\n|\r|\n/).length);
         }
         row.labelExtra = (lines - 1) * 16;
         const height = row.status !== 'ok' ? rowHeight
@@ -542,6 +684,13 @@
     }
     function message(value, error) { $('status').textContent = value; $('status').classList.toggle('error', !!error); }
     function fullSpan() { return Math.max(1, displayMaximum - displayMinimum); }
+    function positionThumb(thumb, offset, visible, total) {
+      // Subtract the rendered thumb width, including its minimum, without a layout read.
+      const progress = total > visible ? Math.max(0, Math.min(1, offset / (total - visible))) * 100 : 0;
+      thumb.style.width = visible / total * 100 + '%';
+      thumb.style.left = progress + '%';
+      thumb.style.transform = 'translateX(' + -progress + '%)';
+    }
     function refreshControls() {
       $('start').value = fmt(start); $('end').value = fmt(end);
       const fullyVisible = end - start >= fullSpan() * (1 - 1e-10);
@@ -549,8 +698,7 @@
       $('zoom-out').title = model && fullyVisible ? '已显示全部波形，不能继续缩小' : '缩小';
       const total = model ? fullSpan() : 1, visible = model ? Math.min(total, end - start) : total;
       const room = fullyVisible || !model ? 0 : Math.max(0, total - visible), thumb = $('pan-thumb');
-      thumb.style.width = (visible / total * 100) + '%';
-      thumb.style.left = (model ? (start - displayMinimum) / total * 100 : 0) + '%';
+      positionThumb(thumb, model ? start - displayMinimum : 0, visible, total);
       thumb.setAttribute('aria-valuemin', String(model ? displayMinimum : 0));
       thumb.setAttribute('aria-valuemax', String(model ? displayMinimum + room : 0));
       thumb.setAttribute('aria-valuenow', String(model ? start : 0));
@@ -562,9 +710,10 @@
       const delta = b - a, value = (delta > 0 ? '+' : '') + fmt(delta);
       $('delta').textContent = 'B-A = ' + value + ' cycle' + (model && Number(model.config.cycleTimeNs) > 0 ? ' / ' + fmt(delta * Number(model.config.cycleTimeNs)) + ' ns' : '');
     }
-    function range(nextStart, nextEnd) {
+    function range(nextStart, nextEnd, fromPan = false) {
       const width = nextEnd - nextStart;
       if (!Number.isFinite(nextStart) || !Number.isFinite(nextEnd) || !Number.isFinite(width) || width < 1e-8) return;
+      if (!fromPan && panDrag?.original === false) endPan();
       if (model) {
         const maximumWidth = fullSpan();
         if (width >= maximumWidth) { nextStart = displayMinimum; nextEnd = displayMinimum + maximumWidth; }
@@ -582,17 +731,17 @@
       const total = originalSpan(), visible = Math.min(total, originalEnd - originalStart), room = Math.max(0, total - visible);
       $('original-zoom-out').disabled = !model || !room;
       const thumb = $('original-pan-thumb');
-      thumb.style.width = visible / total * 100 + '%';
-      thumb.style.left = (originalStart - originalMinimum) / total * 100 + '%';
+      positionThumb(thumb, originalStart - originalMinimum, visible, total);
       thumb.setAttribute('aria-valuemin', String(originalMinimum));
       thumb.setAttribute('aria-valuemax', String(originalMinimum + room));
       thumb.setAttribute('aria-valuenow', String(originalStart));
       thumb.setAttribute('aria-valuetext', fmt(originalStart) + ' 至 ' + fmt(originalEnd) + ' cycle');
       thumb.setAttribute('aria-disabled', String(!model || !room)); thumb.tabIndex = model && room ? 0 : -1;
     }
-    function originalRange(nextStart, nextEnd) {
+    function originalRange(nextStart, nextEnd, fromPan = false) {
       const span = nextEnd - nextStart;
       if (!Number.isFinite(nextStart) || !Number.isFinite(nextEnd) || !Number.isFinite(span) || span < 1e-8) return;
+      if (!fromPan && panDrag?.original) endPan();
       const width = Math.min(span, originalSpan());
       originalStart = Math.max(originalMinimum, Math.min(originalMaximum - width, nextStart)); originalEnd = originalStart + width;
       refreshOriginalControls(); drawSoon('original');
@@ -661,6 +810,7 @@
       drawSoon();
     }
     function showOriginal(visible) {
+      if (!visible && panDrag?.original) endPan();
       const restoreTop = visible ? scroll.scrollTop : undefined;
       originalVisible = visible; $('original-pane').hidden = !visible; $('splitter').hidden = !visible;
       $('show-original').hidden = visible; updateSplit(undefined, restoreTop);
@@ -678,17 +828,23 @@
     }
     function problemRange(row, target) {
       if (!target) return null;
-      const marked = row.conflictRanges.concat(row.dataUnknownRanges, row.unknownRanges || [], row.unpositionedRanges || [])
-        .find((item) => item.col === target.col && item.end === target.end);
-      if (marked) return marked;
-      const gap = row.gaps.map((id) => model.gaps[id]).find((item) => item.col === target.gapCol);
+      for (const ranges of [row.conflictRanges, row.dataUnknownRanges, row.unknownRanges, row.unpositionedRanges]) {
+        const marked = ranges?.find((item) => item.col === target.col && item.end === target.end);
+        if (marked) return marked;
+      }
+      const gap = model.gaps[row.gaps.find((id) => model.gaps[id].col === target.gapCol)];
       if (!gap) return null;
       return { col: gap.col, end: gap.endCol ?? gap.col + 1, start: gap.start, finish: gap.end };
     }
+    function clearProblemFocus() {
+      if (!focusedProblem) return;
+      for (const button of focusedProblem.buttons) button.setAttribute('aria-current', 'false');
+      focusedProblem = null;
+    }
     function locateProblem(index, target) {
       const row = model?.rows[index]; if (!row) return;
+      clearProblemFocus();
       const interval = problemRange(row, target);
-      focusedProblem = target ? { row: index, target: { col: target.col, end: target.end, gapCol: target.gapCol } } : null;
       const reference = !!interval && (!Number.isFinite(interval.start) || !Number.isFinite(interval.finish));
       const from = interval?.start, to = interval?.finish;
       if (Number.isFinite(from) && Number.isFinite(to)) {
@@ -715,8 +871,11 @@
       $('position').textContent = '第' + (index + 1) + '行 ' + row.name + (interval ? ' · '
         + (interval.number ? '[' + interval.number + '] ' : '') + '原列' + interval.col + (interval.end > interval.col ? '至' + interval.end : '')
         + (reference ? ' · 展开时刻未定，已定位原始列' : '') : ' · 该项涉及整行');
-      for (const button of $('detail').querySelectorAll('.timing-problem-link'))
-        button.setAttribute('aria-current', String(button.dataset.col === String(target?.col) && button.dataset.end === String(target?.end)));
+      if (target) {
+        const buttons = $('detail').querySelectorAll('.timing-problem-link[data-col="' + target.col + '"][data-end="' + target.end + '"]');
+        for (const button of buttons) button.setAttribute('aria-current', 'true');
+        focusedProblem = { row: index, interval, original, buttons };
+      }
       drawSoon();
       host.log && host.log({ phase: 'locate-problem', row: index, col: selectedColumn,
         original: original ? [original.start, original.finish] : null, expanded: interval ? [from, to] : null });
@@ -789,7 +948,7 @@
       if (!row || !Number.isFinite(cycle)) return { text: '位置未定', data: false };
       let found = null;
       for (let index = firstRun(row, cycle); index < row.drawRuns.length; index++) {
-        const run = row.drawRuns[index];
+        const run = runAt(row.drawRuns, index);
         if (run.start > cycle) break;
         if (cycle >= run.finish) continue;
         const state = run.state.toLowerCase();
@@ -812,29 +971,66 @@
       }
       return found || { text: '无波形', data: false };
     }
+    const skipOffscreenDetails = view.CSS?.supports('content-visibility', 'auto')
+      && view.CSS.supports('contain-intrinsic-block-size', 'auto 1px');
+    function detailBatch(tag, count) {
+      const group = doc.createElement(tag);
+      group.className = 'timing-detail-batch';
+      group.style.setProperty('--entries', count);
+      return group;
+    }
+    function detailParagraph(parent, text, type) {
+      const p = doc.createElement('p');
+      p.textContent = text;
+      if (type) p.className = type;
+      parent.appendChild(p);
+      return p;
+    }
+    function stopDetailFrame() {
+      if (detailFrame) view.cancelAnimationFrame(detailFrame);
+      detailFrame = 0;
+    }
     function selectRow(index, locate = false) {
       if (!model || !model.rows[index]) return;
-      const keepDetailsOpen = selected === index && !!$('diagnostic-details')?.open;
-      if (selected !== index || locate) { selectedColumn = -1; focusedProblem = null; }
-      selected = index; highlighted = new Set([index]); highlightedEdges = new Set();
-      const row = model.rows[index], relevant = model.issues.filter((item) => item.rows.includes(index));
+      const row = model.rows[index], changed = selected !== index;
+      if (changed || locate) { selectedColumn = -1; clearProblemFocus(); }
+      // Moving a cursor within a row must not replace a live report. A new
+      // analysis produces new row objects even when the index stays the same.
+      if (detailRow !== row) {
+        stopDetailFrame();
+        detailRow = row;
+        selected = index;
+        renderRowReport(index, row, !changed && !!$('diagnostic-details')?.open);
+        if (changed) $('detail').parentElement.scrollTop = 0;
+        $('locate').disabled = false;
+        for (const button of $('row-list').children) button.setAttribute('aria-pressed', String(Number(button.dataset.row) === index));
+      }
+      if (locate) {
+        locateRow(index);
+        $('position').textContent = '第' + (index + 1) + '行 ' + row.name + ' · ' + rowStatusName(row);
+      }
+      drawSoon();
+    }
+    function renderRowReport(index, row, keepDetailsOpen) {
+      highlighted = new Set([index]); highlightedEdges = new Set();
+      const relevant = model.issues.filter((item) => item.rows.includes(index));
       relevant.forEach((item) => { (item.relatedRows || item.rows).forEach((id) => highlighted.add(id)); item.edges.forEach((id) => highlightedEdges.add(id)); });
       $('detail-title').textContent = '第' + (index + 1) + '行 · ' + row.name;
       const detail = $('detail'); detail.replaceChildren();
-      let detailTarget = detail;
-      const paragraph = (text, type) => { const p = doc.createElement('p'); p.textContent = text; if (type) p.className = type; detailTarget.appendChild(p); };
-      paragraph(rowStatusName(row), row.status);
+      detailParagraph(detail, rowStatusName(row), row.status);
       if (row.status !== 'ok') {
         const shortNames = { 'previous-row': '上行', 'next-row': '下行', current: '已定时延', series: '等差' };
         const summaries = (row.unknownProblems || []).slice(), describedConflicts = new Set();
-        if (summaries.length) paragraph('共 ' + summaries.length + ' 处未定，具体位置和原因如下：', 'unknown');
+        const conflictsByNumber = new Map();
+        for (const item of row.conflictRanges) if (!conflictsByNumber.has(item.number)) conflictsByNumber.set(item.number, item);
+        if (summaries.length) detailParagraph(detail, '共 ' + summaries.length + ' 处未定，具体位置和原因如下：', 'unknown');
         row.comparisons.forEach((comparison) => {
           if (row.status === 'unknown') return;
           const upper = comparison.estimates.find((item) => item.kind === 'previous-row');
           const difference = comparison.differences.find((item) => item.a === upper?.label) || comparison.differences[0];
           const prefix = comparison.problemNumbers.map((number) => '[' + number + ']').join('');
           const location = (prefix ? prefix + ' ' : '') + '列' + comparison.col + (comparison.endCol === undefined ? '' : '至' + comparison.endCol);
-          const target = row.conflictRanges.find((item) => comparison.problemNumbers.includes(item.number))
+          const target = conflictsByNumber.get(comparison.problemNumbers.find((number) => conflictsByNumber.has(number)))
             || row.dataUnknownRanges.find((item) => item.col <= comparison.col && item.end > comparison.col)
             || { col: comparison.col, end: comparison.endCol ?? comparison.col + 1, gapCol: comparison.col };
           const estimateText = (item, precise = false) => (item.kind === 'series' && item.side ? item.side === 'left' ? '左侧等差' : '右侧等差' : shortNames[item.kind])
@@ -897,32 +1093,91 @@
           if (causes.length) causes.forEach((entry) => summaries.push({ col: 0, target: null, text: entry.reason }));
           else summaries.push({ col: 0, target: null, text: '缺少可靠的时延或数据依据。' });
         }
+        // Buttons need their real geometry for pointer and keyboard focus,
+        // especially after the results pane moves below the plots on resize.
         summaries.sort((a, b) => a.col - b.col).forEach((item) => {
+          if (item.unknown && !item.target) {
+            detailParagraph(detail, item.text, 'timing-problem-note'); return;
+          }
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'timing-problem-link'; button.textContent = item.text;
           button.title = '定位此处波形'; button.setAttribute('aria-label', '定位：' + item.text);
-          if (item.unknown && !item.target) {
-            const note = doc.createElement('p'); note.className = 'timing-problem-note'; note.textContent = item.text;
-            detail.appendChild(note); return;
-          }
           button.dataset.col = item.target?.col; button.dataset.end = item.target?.end;
-          button.setAttribute('aria-current', String(focusedProblem?.row === index && focusedProblem.target.col === item.target?.col && focusedProblem.target.end === item.target?.end));
+          button.setAttribute('aria-current', 'false');
           button.onclick = () => locateProblem(index, item.target); detail.appendChild(button);
         });
-        const disclosure = doc.createElement('details'), toggle = doc.createElement('summary');
+      }
+      // A long row can have tens of thousands of supporting paragraphs. Keep
+      // the individual problem links usable without building the hidden report.
+      const longReport = row.gaps.length + row.alignments.length + row.comparisons.length + row.reasons.length
+        + (model.parameterConversions?.length || 0) + (row.parameterConversions?.length || 0) > 400;
+      let detailTarget = detail, disclosure = null;
+      if (row.status !== 'ok' || longReport) {
+        disclosure = doc.createElement('details');
+        const toggle = doc.createElement('summary');
         disclosure.id = 'timing-diagnostic-details'; disclosure.open = keepDetailsOpen;
         toggle.textContent = keepDetailsOpen ? '收起详情' : '展开详情';
-        disclosure.addEventListener('toggle', () => { toggle.textContent = disclosure.open ? '收起详情' : '展开详情'; });
+        disclosure.addEventListener('toggle', () => {
+          toggle.textContent = disclosure.open ? '收起详情' : '展开详情';
+          if (disposed || !disclosure.isConnected || detailRow !== row) return;
+          if (!disclosure.open) stopDetailFrame();
+          else if (!detailFrame && !finished) renderChunk();
+        });
         detailTarget = doc.createElement('div');
         disclosure.append(toggle, detailTarget); detail.appendChild(disclosure);
       }
+      const fragment = doc.createDocumentFragment();
+      const lines = writeRowDetails(index, row, relevant, fragment);
+      let finished = false;
+      function renderChunk() {
+        detailFrame = 0;
+        if (disposed || detailRow !== row || longReport && !disclosure.open) return;
+        // Yield between groups of related paragraphs, retaining the iterator
+        // while collapsed so reopening continues at exactly the next entry.
+        const deadline = view.performance.now() + 4;
+        // Without content-visibility the layout cost also grows with each
+        // paragraph; use a smaller hard limit in those browsers.
+        const grouped = longReport && skipOffscreenDetails;
+        let rendered = 0;
+        do {
+          do {
+            finished = lines.next().done;
+          } while (!finished && (!longReport || fragment.childElementCount < 48));
+          const count = fragment.childElementCount;
+          if (!count) break;
+          const target = grouped ? detailBatch('div', count) : detailTarget;
+          target.appendChild(fragment);
+          if (grouped) detailTarget.appendChild(target);
+          rendered += count;
+        } while (!finished && rendered < (grouped ? 1024 : 192) && view.performance.now() < deadline);
+        if (finished) detailTarget.removeAttribute('aria-busy');
+        else {
+          detailTarget.setAttribute('aria-busy', 'true');
+          detailFrame = view.requestAnimationFrame(renderChunk);
+        }
+      }
+      if (!longReport || keepDetailsOpen) renderChunk();
+    }
+    function* writeRowDetails(index, row, relevant, detailTarget) {
+      const paragraph = (text, type) => detailParagraph(detailTarget, text, type);
       if (row.status === 'conflict') {
         const references = Array.from(new Set(relevant.filter((item) => item.kind === 'conflict')
           .flatMap((item) => item.relatedRows || item.rows))).filter((id) => id !== index).sort((a, b) => a - b);
         paragraph('本次冲突标记在第' + (index + 1) + '行'
           + (references.length ? '；相关参考：' + references.map((id) => '第' + (id + 1) + '行').join('、') : '') + '。');
-        paragraph(row.conflictRanges.length ? '冲突位置：' + row.conflictRanges.map((range) => '[' + range.number + '] ' + (range.end > range.col
-          ? '原列 ' + range.col + ' 至 ' + range.end + ' 的边界区间' : '原列 ' + range.col + ' 的边沿')).join('；') + '。'
-          : '冲突位置暂无法确定，请查看下方约束详情。');
+        const ranges = row.conflictRanges;
+        const location = (range) => '[' + range.number + '] ' + (range.end > range.col
+          ? '原列 ' + range.col + ' 至 ' + range.end + ' 的边界区间' : '原列 ' + range.col + ' 的边沿');
+        if (!ranges.length) paragraph('冲突位置暂无法确定，请查看下方约束详情。');
+        else if (ranges.length <= 100) paragraph('冲突位置：' + ranges.map(location).join('；') + '。');
+        else {
+          const positions = paragraph('冲突位置：');
+          for (let i = 0; i < ranges.length; i += 48) {
+            const part = ranges.slice(i, i + 48);
+            const batch = detailBatch('span', part.length);
+            batch.textContent = part.map(location).join('；') + (i + part.length < ranges.length ? '；' : '。');
+            positions.appendChild(batch);
+          }
+        }
       }
       if (!row.reasons.length) paragraph(row.empty ? '空行，未发现连接时延冲突。'
         : row.terminalDisplay ? '有效区间的时延约束一致；图尾仅按预览范围展示，不反推唯一时延。'
@@ -949,16 +1204,17 @@
       if (conversions.length) {
         const heading = doc.createElement('p'), title = doc.createElement('strong');
         title.textContent = '公式转换结果'; heading.appendChild(title); detailTarget.appendChild(heading);
-        conversions.forEach((conversion) => {
+        for (const conversion of conversions) {
           const path = conversion.path || [], dataField = path.indexOf('data');
           const label = path[0] === 'edge' ? '连接 ' + (model.edges[path[1]]?.number ?? Number(path[1]) + 1)
             : dataField >= 0 ? '数据标签' + (path[dataField + 1] === undefined ? '' : ' ' + (Number(path[dataField + 1]) + 1))
             : path[0] === 'signal' ? Number.isInteger(conversion.row) ? '本行 ' + path[path.length - 1] : '分组标签' : path.join('.');
           const errors = conversion.expressions.filter((entry) => entry.error).map((entry) => entry.error);
           paragraph(label + '：' + conversion.raw + ' → ' + (errors.length ? '转换失败：' + errors.join('；') : conversion.value), errors.length ? 'unknown' : '');
-        });
+          yield;
+        }
       }
-      row.comparisons.forEach((comparison) => {
+      for (const comparison of row.comparisons) {
         const heading = doc.createElement('p'), title = doc.createElement('strong');
         const prefix = comparison.problemNumbers.map((number) => '[' + number + '] ').join('');
         title.textContent = prefix + '原列 ' + comparison.col + (comparison.endCol === undefined
@@ -976,22 +1232,25 @@
         });
         comparison.differences.forEach((difference) => paragraph(difference.a + ' 与 ' + difference.b + ' 相差 '
           + fmt(difference.columns) + ' 列（' + fmt(difference.duration) + ' cycle）。', row.status === 'conflict' ? 'conflict' : 'unknown'));
-      });
-      row.reasons.forEach((reason) => paragraph(reason));
-      row.alignments.forEach((alignment) => {
+        yield;
+      }
+      for (const reason of row.reasons) { paragraph(reason); yield; }
+      for (const alignment of row.alignments) {
         if (alignment.direction === 'data-series') {
           paragraph('第' + (alignment.row + 1) + '行第' + model.gaps[alignment.gap].col + '列按数据等差规律补全'
-            + (alignment.row === row.index ? '，仅为预览推断，不修改原始数据。' : '，并经连接关系传递至本行。')); return;
+            + (alignment.row === row.index ? '，仅为预览推断，不修改原始数据。' : '，并经连接关系传递至本行。'));
+          yield; continue;
         }
         paragraph('第' + (alignment.row + 1) + '行原列' + alignment.col
         + (alignment.finalDataCell ? '（数据段末列）' : '')
         + ' 按' + (alignment.direction === 'next-row' ? '下一行' : '上一行') + '（第' + (alignment.referenceRow + 1) + '行）展开后的同原列时刻对齐至 ' + fmt(alignment.time) + ' cycle'
         + (alignment.referenceExpanded ? '（同值展开区域）' : '')
         + (alignment.row === row.index ? '；连接时延优先。' : '，并经连接约束传递至本行。'));
-      });
-      row.gaps.forEach((id) => {
+        yield;
+      }
+      for (const id of row.gaps) {
         const gap = model.gaps[id];
-        if (gap.ignored) { paragraph('第' + gap.col + '列 |：行尾省略，不影响后续波形或连接端点，无需推算时长。'); return; }
+        if (gap.ignored) { paragraph('第' + gap.col + '列 |：行尾省略，不影响后续波形或连接端点，无需推算时长。'); yield; continue; }
         paragraph('第' + gap.col + '列' + (gap.kind === 'stretch' ? '至' + gap.endCol + '列' + (gap.omissions.length
           ? (gap.holdStart !== undefined ? '保持与省略区域' : '延续与省略区域') + '（固定部分 ' + fmt(gap.minimum) + ' cycle，含 ' + gap.omissions.length + ' 个 |）'
           : '同值区域（原时长 ' + fmt(gap.minimum) + ' cycle）') : ' |')
@@ -1009,19 +1268,15 @@
             + (series.count + series.filledCount) + ' 项、' + fmt(gap.duration + gap.seriesContext.blankColumns * row.period) + ' cycle。');
           if (gap.seriesConfirmation) paragraph(gap.seriesConfirmation + '。');
         }
-      });
-      model.edges.filter((edge) => edge.fromNode && edge.fromNode.row === index || edge.toNode && edge.toNode.row === index).forEach((edge) => {
+        yield;
+      }
+      for (const edge of model.edges) {
+        if (edge.fromNode?.row !== index && edge.toNode?.row !== index) continue;
         paragraph('连接 ' + edge.number + ' ' + edge.from + '→' + edge.to + '：' + (edge.label || '(无标签)')
           + (edge.actual === null ? '；位置未定' : '；计算差值 ' + fmt(edge.actual) + ' cycle')
           + (edge.timing.kind === 'ignored' ? '；不参与时延约束' : ''), edge.status);
-      });
-      $('locate').disabled = false;
-      for (const button of $('row-list').children) button.setAttribute('aria-pressed', String(Number(button.dataset.row) === index));
-      if (locate) {
-        locateRow(index);
-        $('position').textContent = '第' + (index + 1) + '行 ' + row.name + ' · ' + rowStatusName(row);
+        yield;
       }
-      drawSoon();
     }
     function listRows() {
       $('row-list').replaceChildren();
@@ -1066,16 +1321,12 @@
         paintedTop = frameTop;
       });
     }
-    function firstRun(row, time, reference) {
-      const ends = reference ? row.referenceEnds : row.drawEnds;
-      let lo = 0, hi = ends.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (ends[mid] < time) lo = mid + 1; else hi = mid; }
-      return lo;
-    }
     function paintRuns(row, x, from, to, left, right, mid, reference, context) {
       const runs = reference ? row.referenceRuns : row.drawRuns, scale = (right - left) / (to - from);
       const halfHeight = 12 + rowExtra(row.index) / 2;
       const ratio = Math.min(view.devicePixelRatio || 1, 2);
+      if (runs.wave && scale * runs.period * runs.widest < (reference ? 1 : 3))
+        return paintBusOverview(busStrip, context, runs, x, from, to, mid, 2 * halfHeight, ratio, reference);
       let previousPixel = -Infinity;
       context.save();
       function paintBus(x1, x2, state, text, symbol) {
@@ -1098,7 +1349,7 @@
       let dashed = null;
       context.lineWidth = 1.5;
       for (let j = firstRun(row, from, reference); j < runs.length; j++) {
-        const run = runs[j]; if (run.start > to) break;
+        const run = runAt(runs, j); if (run.start > to) break;
         const x1 = Math.max(left, x(run.start)), x2 = Math.min(right, x(run.finish));
         if (x2 <= x1) continue;
         // Two sloping 1.5px outlines obscure the entire fill in a narrow
@@ -1161,7 +1412,7 @@
         } else if (state === '0' || state === '1' || state === 'l' || state === 'h' || state === 'z') {
           const level = state === '1' || state === 'h' ? mid - 12 : state === 'z' ? mid : mid + 12;
           context.beginPath(); context.moveTo(x1, level); context.lineTo(x2, level);
-          const prior = j > 0 ? runs[j - 1] : null;
+          const prior = j > 0 ? runAt(runs, j - 1) : null;
           if (prior && !(reference && prior.gap && (!prior.stretch || prior.omission)) && Math.abs(prior.finish - run.start) < 1e-7 && prior.state !== run.state) {
             const old = prior.state.toLowerCase();
             if (['0', '1', 'l', 'h'].includes(old)) { context.moveTo(x1, ['1', 'h'].includes(old) ? mid - 12 : mid + 12); context.lineTo(x1, level); }
@@ -1303,7 +1554,7 @@
       }
       context.setLineDash([]);
       if (focusedProblem) {
-        const interval = originalInterval(focusedProblem.row, focusedProblem.target);
+        const interval = focusedProblem.original;
         if (interval) {
           const x1 = Math.max(left + 1, x(interval.start) - 3), x2 = Math.min(width - 2, x(interval.finish) + 4);
           if (x2 >= x1) { context.strokeStyle = '#135bc5'; context.lineWidth = 2.5; context.strokeRect(x1, y(focusedProblem.row) + 2, Math.max(2, x2 - x1), rowSize(focusedProblem.row) - 4); }
@@ -1345,11 +1596,11 @@
         const clipTop = Math.max(ruler, top), clipHeight = Math.max(0, Math.min(top + laneHeight, height) - clipTop);
         context.save(); context.beginPath(); context.rect(left, clipTop, width - left, clipHeight); context.clip();
         const runs = row.drawRuns;
-        if (runs.length && runs[0].start < end && row.drawEnds[runs.length - 1] > start) {
+        if (runs.length && runAt(runs, 0).start < end && row.drawEnds[row.drawEnds.length - 1] > start) {
           // A single clock run can draw hundreds of edges. Below four
           // pixels per cycle it is already represented by one filled box.
           const cycleWidth = row.period * scale;
-          const dense = !rowExtra(i) && cycleWidth < 16 && (runs.length >= 128 || cycleWidth >= 4
+          const dense = !rowExtra(i) && cycleWidth * (runs.widest || 1) < 16 && (runs.wave || runs.length >= 128 || cycleWidth >= 4
             && runs.some(run => /^[pn]$/i.test(run.state) && run.finish - run.start >= 128 * row.period));
           const render = (trace, y) => paintRuns(row, x, start, end, left, x(end), y, false, trace);
           if (!dense || !bands.expanded.paint(context, row, mid, render)) render(context, mid);
@@ -1452,7 +1703,7 @@
         context.strokeRect(2, y(i) + 2, width - 4, rowOffsets[i + 1] - rowOffsets[i] - 4);
       }
       if (focusedProblem && focusedProblem.row >= first && focusedProblem.row < last) {
-        const row = model.rows[focusedProblem.row], interval = problemRange(row, focusedProblem.target);
+        const row = model.rows[focusedProblem.row], interval = focusedProblem.interval;
         if (interval) {
           const a = interval.start, b = interval.finish;
           if (Number.isFinite(a) && Number.isFinite(b) && Math.max(a, b) >= start && Math.min(a, b) <= end) {
@@ -1464,13 +1715,38 @@
       }
       context.restore();
     }
-    function receive(result) {
+    function receive(result, signals) {
       const firstResult = !model;
       const fitExpanded = firstResult || end - start >= fullSpan() * (1 - 1e-10);
       const fitSource = firstResult || originalEnd - originalStart >= originalSpan() * (1 - 1e-10);
       model = result;
+      stopDetailFrame();
+      detailRow = null;
       focusedProblem = null;
       bands.expanded.clear();
+      const grids = new Map();
+      function gridFor(wave) {
+        if (!grids.has(wave)) grids.set(wave, indexBus(wave.replace(/\|/g, '.')));
+        return grids.get(wave);
+      }
+      for (const row of model.rows) {
+        const signal = signals[row.index], original = model.originalRows[row.index];
+        if (!row.denseBus) {
+          for (const runs of [row.drawRuns, original.referenceRuns]) {
+            if (runs.cells) { runs.sourceWave = signal.wave; runs.data = signal.data; }
+          }
+          // The upper pane always uses the original column clock. Sample
+          // the held colors there without simplifying any solved intervals.
+          if (original.referenceRuns.cells && /^[2-9=][2-9=. |]*$/.test(signal.wave)) {
+            original.referenceRuns.overview = { ...gridFor(signal.wave), start: -original.phase, period: original.period };
+          }
+          continue;
+        }
+        const data = Array.isArray(signal.data) ? signal.data : String(signal.data || '').trim().split(/\s+/).filter(Boolean);
+        const grid = gridFor(signal.wave);
+        original.referenceRuns = busGrid(original.referenceRuns, original.period, grid, data);
+        row.drawRuns = busGrid(row.drawRuns, row.period, grid, data);
+      }
       originalPainter?.configure(source, model.originalRows || [], model.rows);
       const unknownByRow = model.rows.map(() => []);
       model.issues.forEach((entry, issueId) => {
@@ -1478,8 +1754,6 @@
       });
       model.rows.forEach((row) => {
         row.unknownProblems = unknownProblems(row, unknownByRow[row.index]);
-        // The independent original pane replaces the old per-row mapped strips.
-        delete row.referenceRuns; delete row.referenceEnds;
       });
       layoutRows();
       if (!model.rows[selected] || selectedColumn >= model.rows[selected].sourceLength) selectedColumn = -1;
@@ -1536,21 +1810,32 @@
         stopCheck();
         const current = ++version; requestTime = performance.now();
         message(model ? '正在重新检查，当前为上次结果...' : '正在计算连接时延...');
-        const script = 'const engine=(' + global.createVisualWaveDromTimingEngine.toString() + ')();onmessage=(e)=>{try{postMessage({result:engine.analyze(e.data.source,e.data.edgeTimings,e.data.parameterConversions,{original:true})})}catch(error){postMessage({error:error.message})}};';
+        const signals = [];
+        const script = 'const engine=(' + global.createVisualWaveDromTimingEngine.toString() + `)();
+          onmessage = ({ data }) => {
+            try {
+              const buffers = [];
+              const result = engine.analyze(data.source, data.edgeTimings, data.parameterConversions,
+                { original: true, compact: true, buffers });
+              postMessage({ result }, buffers);
+            } catch (error) { postMessage({ error: error.message }); }
+          };`;
         workerUrl = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
         worker = new Worker(workerUrl);
         worker.onmessage = (event) => {
           if (disposed || current !== version) return;
           stopCheck();
           if (event.data.error) { message('检查失败：' + event.data.error + (model ? '（画面保留上次结果）' : ''), true); host.log && host.log({ phase: 'error', message: event.data.error }); }
-          else receive(event.data.result);
+          else receive(event.data.result, signals);
         };
         worker.onerror = (event) => {
           if (disposed || current !== version) return;
           stopCheck();
           message('后台检查失败：' + (event.message || '无法加载或运行检查脚本，请重新打开时延检查'), true);
         };
-        worker.postMessage({ source, edgeTimings: snapshot.edgeTimings, parameterConversions: snapshot.parameterConversions });
+        const { signal, timingCheck, edge, edgeOptions } = source;
+        worker.postMessage({ source: { signal: timingRows(signal, signals, edge), timingCheck, edge, edgeOptions },
+          edgeTimings: snapshot.edgeTimings, parameterConversions: snapshot.parameterConversions });
       } catch (error) {
         if (disposed || view.closed) return;
         version++; stopCheck(); source = null;
@@ -1560,14 +1845,21 @@
     function dispose() {
       if (disposed) return;
       disposed = true; clearInterval(timer); stopCheck(); if (frame) view.cancelAnimationFrame(frame);
+      stopDetailFrame();
+      detailRow = null;
       timer = frame = 0; version++;
       observer.disconnect();
       if (resizeFrame) view.cancelAnimationFrame(resizeFrame);
       if (sessions.get(host.id) === view) sessions.delete(host.id);
-      source = model = null; panDrag = drag = splitDrag = focusedProblem = null;
+      endPan();
+      view.removeEventListener('blur', endPan);
+      view.removeEventListener('resize', endPan);
+      source = model = null; drag = splitDrag = focusedProblem = null;
       expectedScroll.clear(); highlighted.clear(); highlightedEdges.clear();
       canvas.width = canvas.height = 0;
       originalCanvas.width = originalCanvas.height = 0;
+      busStrip.canvas.width = 0;
+      busStrip.paint = busStrip.image = null;
       bands.expanded.clear();
       originalPainter?.dispose();
       if (typeof host.dispose === 'function') host.dispose();
@@ -1636,27 +1928,33 @@
     });
     function movePan(event) {
       if (!panDrag || panDrag.pointerId !== event.pointerId || !model) return;
-      const original = panDrag.original, bounds = $(original ? 'original-pan' : 'pan').getBoundingClientRect();
-      const visible = original ? originalEnd - originalStart : end - start;
-      if (!bounds.width) return;
-      const next = (original ? originalMinimum : displayMinimum) + (event.clientX - bounds.left) / bounds.width * (original ? originalSpan() : fullSpan()) - panDrag.grab * visible;
-      (original ? originalRange : range)(next, next + visible);
+      const next = panDrag.start + (event.clientX - panDrag.x) * panDrag.scale;
+      (panDrag.original ? originalRange : range)(next, next + panDrag.visible, true);
     }
     function endPan(event) {
-      if (!panDrag || event.pointerId !== panDrag.pointerId) return;
-      $(panDrag.original ? 'original-pan' : 'pan').classList.remove('dragging'); panDrag = null;
+      if (!panDrag || (event?.pointerId != null && event.pointerId !== panDrag.pointerId)) return;
+      const { pan, pointerId } = panDrag;
+      panDrag = null;
+      pan.classList.remove('dragging');
+      if (pan.hasPointerCapture(pointerId)) pan.releasePointerCapture(pointerId);
     }
+    view.addEventListener('blur', endPan);
+    view.addEventListener('resize', endPan);
     for (const original of [false, true]) {
       const pan = $(original ? 'original-pan' : 'pan'), thumb = $(original ? 'original-pan-thumb' : 'pan-thumb');
       pan.addEventListener('pointerdown', (event) => {
-        if (event.button !== 0 || !model || thumb.getAttribute('aria-disabled') === 'true') return;
+        if (event.button !== 0 || event.isPrimary === false || panDrag || !model || thumb.getAttribute('aria-disabled') === 'true') return;
+        const rect = pan.getBoundingClientRect(), width = thumb.getBoundingClientRect().width;
+        if (rect.width <= width) return;
         event.preventDefault();
-        const bounds = thumb.getBoundingClientRect();
-        panDrag = { pointerId: event.pointerId, original, grab: event.target === thumb && bounds.width
-          ? Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) : 0.5 };
+        const from = original ? originalStart : start, visible = (original ? originalEnd : end) - from;
+        const scale = ((original ? originalSpan() : fullSpan()) - visible) / (rect.width - width);
+        const anchor = event.target === thumb ? from
+          : (original ? originalMinimum : displayMinimum) + (event.clientX - rect.left - width / 2) * scale;
         thumb.focus({ preventScroll: true });
         pan.setPointerCapture(event.pointerId); pan.classList.add('dragging');
-        movePan(event);
+        panDrag = { pan, pointerId: event.pointerId, original, start: anchor, x: event.clientX, visible, scale };
+        if (event.target !== thumb) movePan(event);
       });
       pan.addEventListener('pointermove', movePan);
       ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((type) => pan.addEventListener(type, endPan));
@@ -1685,8 +1983,10 @@
       const radius = 8 / Math.max(1, width - left - 16) * (end - start);
       let nearest = value, distance = radius;
       if (row) {
-        for (let i = firstRun(row, value - radius); i < row.drawRuns.length && row.drawRuns[i].start <= value + radius; i++) {
-          const run = row.drawRuns[i], candidates = [run.start, run.finish];
+        for (let i = firstRun(row, value - radius); i < row.drawRuns.length; i++) {
+          const run = runAt(row.drawRuns, i);
+          if (run.start > value + radius) break;
+          const candidates = [run.start, run.finish];
           if (/[pn]/i.test(run.state)) candidates.push(run.clockOrigin + Math.round((value - run.clockOrigin) / (row.period / 2)) * row.period / 2);
           if (run.series) candidates.push(Math.max(run.start, Math.min(run.finish, run.start + Math.round((value - run.start) / run.series.cellDuration) * run.series.cellDuration)));
           for (const candidate of candidates) if (Math.abs(candidate - value) < distance) { nearest = candidate; distance = Math.abs(candidate - value); }
@@ -1719,7 +2019,7 @@
       const bounds = originalScroll.getBoundingClientRect(), { width, left } = dimensions(originalScroll);
       const index = rowAt(event.clientY - bounds.top - ruler + originalScroll.scrollTop), row = model.originalRows?.[index];
       if (!row || event.clientY - bounds.top < ruler) return;
-      selectRow(index); focusedProblem = null;
+      selectRow(index); clearProblemFocus();
       const px = event.clientX - bounds.left;
       if (px >= left && px <= width - 16) {
         const cycle = originalStart + (px - left) / Math.max(1, width - left - 16) * (originalEnd - originalStart);

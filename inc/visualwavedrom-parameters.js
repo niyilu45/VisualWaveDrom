@@ -28,7 +28,7 @@
   let catalog = empty(), libraryId = '', bridge = null, generation = 0;
   let cache = new WeakMap(), calculationCache = new WeakMap(), selectedFolder = '', selectedTable = '', activePage = 'wave';
   const parameterContexts = new Map();
-  let dataLabelCache = new WeakMap(), parameterNameIndexes = new WeakMap();
+  let parameterNameIndexes = new WeakMap();
   const textDecorations = new WeakMap();
   const referenceDocuments = new Map();
   let referenceRefresh = null, referenceScan = 0, referenceHighlight = null;
@@ -157,8 +157,7 @@
       : unsupported.length ? '不支持的表达式配置：' + unsupported.map((option) => option || '(空配置)').join(', ') : '';
     return { expression, options, noTrans: options.includes('noTrans'), noCalc: options.includes('noCalc'), error };
   }
-  function referenceNames(raw) {
-    const names = new Set();
+  function referenceNames(raw, names = new Set()) {
     if (typeof raw !== 'string' || !raw.includes('$')) return names;
     for (const match of raw.matchAll(tokenPattern)) {
       for (const variable of parseExpression(match[1]).expression.matchAll(variablePattern)) names.add(variable[0].slice(1));
@@ -186,17 +185,21 @@
     return remember(context.references, key, [...new Set(keys)], 2048);
   }
   function matchesReference(raw, source, tableId, name) {
+    if (Array.isArray(raw)) raw = global.VisualWaveDromWaveGeometry.dataLabelContent(raw);
+    if (typeof raw !== 'string' || !raw.includes('$') || !raw.includes(name)) return false;
     return referenceKeys(referenceNames(raw), source).includes(referenceKey(tableId, name));
   }
-  async function collectReferenceNames(source) {
+  async function collectReferenceNames(source, current) {
     const names = new Set();
     let work = 0;
+    let deadline = performance.now() + 6;
     function add(value) {
-      if (typeof value === 'string') referenceNames(value).forEach((name) => names.add(name));
+      if (typeof value === 'string') referenceNames(value, names);
       else if (Array.isArray(value)) value.forEach(add);
     }
     async function rows(items) {
       for (const row of items || []) {
+        if (!current()) return;
         if (Array.isArray(row)) {
           if (typeof row[0] === 'string') add(row[0]);
           await rows(row);
@@ -205,8 +208,14 @@
           add(row.name);
           const values = Array.isArray(row.data) ? row.data : [row.data];
           for (const value of values) {
-            add(value);
-            if (++work % 4096 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+            if (typeof value === 'string' || Array.isArray(value)) add(value);
+            // Yield by elapsed work, not by sample count. A timer for every
+            // 4096 numeric samples can add seconds to a large library scan.
+            if (++work % 4096 === 0 && performance.now() >= deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              if (!current()) return;
+              deadline = performance.now() + 6;
+            }
           }
         }
       }
@@ -371,6 +380,9 @@
     const current = () => sequence === referenceScan && identity === libraryId && workspace.isConnected;
     try {
       const documents = await bridge.referenceDocuments();
+      if (!current()) return;
+      const live = new Set(documents.map((document) => identity + ':' + document.name));
+      for (const key of referenceDocuments.keys()) if (!live.has(key)) referenceDocuments.delete(key);
       for (const document of documents) {
         if (!current()) return;
         if (!document.content && Array.isArray(document.parameterTables)
@@ -382,7 +394,8 @@
         if (!cached || cached.stamp !== stamp) {
           try {
             const source = document.content ? JSON.parse(document.content) : await document.read();
-            cached = { stamp, names: await collectReferenceNames(source), parameterTables: linked(source).slice(), title: source.title || source.head && source.head.text || document.title };
+            if (!current()) return;
+            cached = { stamp, names: await collectReferenceNames(source, current), parameterTables: linked(source).slice(), title: source.title || source.head && source.head.text || document.title };
             if (!current()) return;
             referenceDocuments.set(key, cached);
           } catch (_) { skipped++; continue; /* An invalid diagram must not block other references. */ }
@@ -470,9 +483,13 @@
     const tokens = [];
     if (!raw.includes('$')) return tokens;
     const source = { parameterTables: [tableId] };
-    const self = effectiveTable(tableId)?.rows.find((item) => item.id === row.id
-      && (item.referenceSource?.tableId || tableId) === origin) || row;
-    const context = { stack: [{ row: self, name: String(row.name || '') }], values: new Map() };
+    // Reuse the catalog's name index, but keep draft values and cycle detection local.
+    const table = effectiveTable(tableId);
+    const name = String(row.name || '');
+    const sameRow = (item) => item.id === row.id && (item.referenceSource?.tableId || tableId) === origin;
+    const named = table && firstNamedRow(parameterNameIndexes, table, name);
+    const self = named && sameRow(named) ? named : table?.rows.find(sameRow) || row;
+    const context = { stack: [{ row: self, name }], values: new Map(), nameIndexes: parameterNameIndexes };
     const resolved = new Map();
     for (const match of raw.matchAll(parameterValuePattern)) {
       const parsed = parseExpression(match[1]);
@@ -766,6 +783,8 @@
     function visit(value, path, row) {
       if (typeof value === 'string') return resolveText(value, path, row);
       if (!value || typeof value !== 'object') return value;
+      // The compact importer checked this exact row while writing the JSON.
+      if (options?.literalRows?.has(value)) return value;
       if (indices.has(value)) row = indices.get(value);
       let next = value;
       if (Array.isArray(value)) {
@@ -806,6 +825,7 @@
   }
   function decorateText(node, raw, source, options) {
     if (!node) return;
+    if (Array.isArray(raw)) raw = global.VisualWaveDromWaveGeometry.dataLabelContent(raw);
     const previous = textDecorations.get(node);
     const parameterized = mayHaveExpression(raw);
     if (!parameterized && !previous && !node.hasAttribute('data-parameter-hint') && !node.hasAttribute('data-parameter-references')) return;
@@ -880,14 +900,6 @@
       if (!node) return;
       boundNodes.add(node); decorateText(node, raw, source, options); add(raw);
     }
-    function dataLabels(row) {
-      if (Array.isArray(row.data)) return row.data;
-      if (typeof row.data !== 'string') return [];
-      const old = dataLabelCache.get(row);
-      if (old && old.raw === row.data) return old.labels;
-      const labels = row.data.match(dataTokenPattern) || [];
-      dataLabelCache.set(row, { raw: row.data, labels }); return labels;
-    }
     function add(raw) {
       if (!mayHaveExpression(raw)) return;
       const rendered = text(raw, source);
@@ -916,17 +928,26 @@
       if (!row) return;
       const name = lane.querySelector('text.info');
       bind(name, row.name);
+      // Dense buses can keep their labels in a translated group. Bind by
+      // lane and slot before the fallback that matches other text by value.
+      const draw = lane.querySelector('[id^="wavelane_draw_"]');
+      if (!draw) return;
+      const labels = draw.querySelectorAll('text');
       if (row.scope?.arrayGroup) {
-        lane.querySelectorAll('[id^="wavelane_draw_"] > text').forEach((node) => boundNodes.add(node));
+        labels.forEach((node) => boundNodes.add(node));
         return;
       }
-      const data = dataLabels(row);
-      lane.querySelectorAll('[id^="wavelane_draw_"] > text').forEach((node, index) => {
-        const context = renderWindow && renderWindow.rows && renderWindow.rows[Number(match[1])];
-        const localIndex = index + (node.parentNode.__vwdDataOffset || 0);
+      const context = renderWindow?.rows?.[Number(match[1])];
+      // A numeric strip groups several independent cells under each <text>.
+      // Never attach a hint to the concatenated value or its literal siblings.
+      const cells = draw.firstElementChild?.nextElementSibling?.__vwdSampleCells;
+      if (cells) labels.forEach((node) => boundNodes.add(node));
+      const slots = cells || labels;
+      for (let index = 0; index < slots.length; index++) {
+        const localIndex = index + (draw.__vwdDataOffset || 0);
         const fullIndex = context && context.dataIndices ? context.dataIndices[localIndex] : localIndex;
-        bind(node, data[fullIndex]);
-      });
+        bind(slots[index], global.VisualWaveDromBigData.dataLabelAt(row, fullIndex));
+      }
     });
     host.querySelectorAll('[id^="gmarks_"] > text').forEach((node) => {
       const field = Number(node.getAttribute('y')) < 0 ? 'head' : 'foot';
@@ -1133,7 +1154,9 @@
     let line = document.activeElement?.closest('tbody tr');
     const pos = line?.getBoundingClientRect();
     if (!line || !scroll.contains(line) || pos.bottom <= rect.top || pos.top >= rect.bottom) {
-      line = document.elementFromPoint(rect.left + scroll.clientWidth / 2, rect.top + scroll.clientHeight / 2)?.closest('tbody tr');
+      // The comparison dialog may cover the entire grid at save time.
+      line = document.elementsFromPoint(rect.left + scroll.clientWidth / 2, rect.top + scroll.clientHeight / 2)
+        .find((node) => scroll.contains(node))?.closest('tbody tr');
     }
     if (!line || !scroll.contains(line)) return;
     const field = captureParameterFocus(line.querySelector('[data-parameter-field]'));
@@ -1149,9 +1172,9 @@
     align();
     // The new grid measures wrapped descriptions on its first frame.
     // Do not fight a newer scroll gesture while those heights are settling.
-    const top = scroll.scrollTop;
+    const top = scroll.scrollTop, covering = modal;
     requestAnimationFrame(() => {
-      if (scroll.scrollTop === top && line.isConnected && line.getClientRects().length) align();
+      if ((scroll.scrollTop === top || (covering && modal === covering)) && line.isConnected && line.getClientRects().length) align();
     });
   }
   function revealPastedRow(handle, scroller) {
@@ -2028,7 +2051,7 @@
   }
   function invalidate() {
     generation++; cache = new WeakMap(); calculationCache = new WeakMap();
-    parameterContexts.clear(); dataLabelCache = new WeakMap(); parameterNameIndexes = new WeakMap();
+    parameterContexts.clear(); parameterNameIndexes = new WeakMap();
     if (bridge) bridge.changed();
   }
   function changed(render, applyingHistory) {
@@ -2051,11 +2074,16 @@
   function parameterRowEdits(base, next) {
     if (!base || base.revision !== next.revision || base.tables.length !== next.tables.length
         || !sameParameterValue({ ...base, tables: null }, { ...next, tables: null })) return null;
-    const edits = [];
+    // Check all table shapes before walking the rows: an override may have
+    // been appended in a small table after a very large, unchanged source.
     for (let table = 0; table < next.tables.length; table++) {
       const prev = base.tables[table], current = next.tables[table];
       if (prev.rows.length !== current.rows.length
           || !sameParameterValue({ ...prev, rows: null }, { ...current, rows: null })) return null;
+    }
+    const edits = [];
+    for (let table = 0; table < next.tables.length; table++) {
+      const prev = base.tables[table], current = next.tables[table];
       for (let row = 0; row < current.rows.length; row++) {
         const before = prev.rows[row], after = current.rows[row];
         if (sameParameterValue(before, after)) continue;
@@ -2069,6 +2097,11 @@
       }
     }
     return edits.length ? edits : null;
+  }
+  function saveParameterSnapshot(value) {
+    validate(value);
+    const edits = bridge.supportsRowEdits && parameterRowEdits(syncedCatalog, value);
+    return bridge.save(value, value.revision, edits);
   }
   function mergeParameterFields(base, local, remote, tableName) {
     const merged = { ...remote };
@@ -2231,9 +2264,7 @@
     const at = dirty, identity = libraryId;
     const value = catalogSnapshot(catalog);
     saving = (async () => {
-      validate(value);
-      const edits = bridge.supportsRowEdits && parameterRowEdits(syncedCatalog, value);
-      const saved = await bridge.save(value, value.revision, edits);
+      const saved = await saveParameterSnapshot(value);
       if (identity !== libraryId) throw new Error('保存期间波形库已切换');
       acceptParameterSave(saved, at);
       status('已保存到工作库');
@@ -2248,9 +2279,11 @@
     if (dirty !== savedGeneration) return flush(false);
     applyPendingCatalog();
   }
-  function setCatalog(value, identity) {
+  function setCatalog(value, identity, options) {
     if (comparisonCommit && identity === libraryId) return;
     if (identity === libraryId && (pendingParameterChanges() || Number(value && value.revision) < catalog.revision)) return;
+    if (options?.skipUnchanged && identity === libraryId && !pendingCatalog && !catalogLoadError
+        && sameParameterValue(catalog, value)) return;
     if (identity !== libraryId) { referenceDocuments.clear(); clearReferenceHighlight(); }
     let next; catalogLoadError = ''; rejectedCatalog = null; catalogWarnings = [];
     try { next = normalize(value, catalogWarnings); matrix.validate(next.tables); }
@@ -2560,7 +2593,7 @@
     const dragLibraryId = libraryId;
     let dropTarget = null, rowDrag = null, rowDragFrame = 0;
     function clearDropTarget() {
-      if (dropTarget) dropTarget.view.line.classList.remove('parameter-drop-before', 'parameter-drop-after');
+      if (dropTarget) dropTarget.line.classList.remove('parameter-drop-before', 'parameter-drop-after');
       dropTarget = null;
     }
     function clearRowDrag() {
@@ -2616,9 +2649,13 @@
     }
     function updateRowDrop(event) {
       const next = findRowDrop(event);
-      if (dropTarget && next && dropTarget.view === next.view && dropTarget.after === next.after) return;
-      clearDropTarget(); dropTarget = next;
-      if (dropTarget) dropTarget.view.line.classList.add(dropTarget.after ? 'parameter-drop-after' : 'parameter-drop-before');
+      // Scrolling can unmount the previous target and later remount the same
+      // variable with a new element. Clear the marker on the original element.
+      if (dropTarget && next && dropTarget.line === next.view.line && dropTarget.after === next.after) return;
+      clearDropTarget();
+      if (!next) return;
+      dropTarget = { line: next.view.line, after: next.after };
+      dropTarget.line.classList.add(next.after ? 'parameter-drop-after' : 'parameter-drop-before');
     }
     // Pointer capture keeps wheel scrolling available while a row is held.
     scroller.addEventListener('scroll', () => {
@@ -2666,12 +2703,18 @@
       handle.addEventListener('pointercancel', rowPointerReleased);
     }
     const valueSource = { parameterTables: [table.id] };
+    let resolveCellValue;
     function refreshValues() {
-      const context = { stack: [], values: new Map() };
+      const context = { stack: [], values: new Map(), nameIndexes: parameterNameIndexes };
       const names = parameterNameCounts(table.rows);
-      rowViews.forEach((view) => {
+      resolveCellValue = (view) => {
+        if (view.valueResult) return view.valueResult;
         view.valueResult = resolveParameterRow(table, view.row, valueSource, context);
         view.nameError = parameterRowNameError(view.row, names);
+        return view.valueResult;
+      };
+      rowViews.forEach((view) => {
+        view.valueResult = null;
         if (view.renderValue) view.renderValue();
       });
       if (matrixView) matrixView.refresh();
@@ -2785,14 +2828,14 @@
           const error = element('span', 'parameter-value-error'); error.hidden = true;
           view.valueError = error;
           view.renderValue = () => {
-            const { valueResult: result, nameError } = view;
-            const rowError = [nameError, result.error].filter(Boolean).join('\n');
+            const result = resolveCellValue(view);
+            const rowError = [view.nameError, result.error].filter(Boolean).join('\n');
             view.rowError.hidden = !rowError;
             view.rowHandle.title = row === appendRow ? '空白录入行'
               : '选中第 ' + (view.index + 1) + ' 行；Ctrl/⌘ 多选，Shift 连选，拖动排序' + (rowError ? '\n' + rowError : '');
             if (rowError) view.rowHandle.setAttribute('aria-description', rowError);
             else view.rowHandle.removeAttribute('aria-description');
-            view.nameInput.setAttribute('aria-invalid', String(!!nameError)); view.nameInput.title = nameError;
+            view.nameInput.setAttribute('aria-invalid', String(!!view.nameError)); view.nameInput.title = view.nameError;
             const valueChanged = document.activeElement !== input && input.value !== result.val;
             if (valueChanged) input.value = result.val;
             const isFormula = result.formula && !result.error;
@@ -2823,7 +2866,7 @@
           const committed = activeCellEdit && activeCellEdit.input === input && commitParameterCell();
           // Rebuilding the grid after a remote change also blurs the focused control.
           if (committed) void flush(false).catch(() => {});
-          else if (input.isConnected) refreshValues();
+          else global.VWDParameterMatrixView.restoreCellDisplay(input, view.valueResult);
         });
         input.addEventListener('keydown', (event) => {
           if (event.isComposing || field === 'description') return;
@@ -2841,7 +2884,7 @@
       });
       updateRowPosition(view, index);
       view.rowHandle.setAttribute('aria-pressed', String(selected));
-      if (view.valueResult) view.renderValue();
+      if (resolveCellValue) view.renderValue();
     }
     const emptyRow = element('tr'), emptyCell = element('td', 'parameter-empty'); emptyCell.colSpan = 3;
     emptyCell.id = 'parameter-filter-message';
@@ -2854,7 +2897,12 @@
       const nextRows = rows.concat(appendRow), wanted = new Set(nextRows);
       const previous = new Map(rowViews.map((view) => [view.row, view]));
       rowViews.forEach((view) => {
-        if (!wanted.has(view.row)) { rowWindow?.remove(view); rowDropViews.delete(view.line); view.line.remove(); }
+        // Comparison can append rows without promoting the blank input row.
+        // Mount that input last, including in the virtualized block order.
+        if (!wanted.has(view.row) || (view.row === appendRow && nextRows.length > rowViews.length)) {
+          previous.delete(view.row);
+          rowWindow?.remove(view); rowDropViews.delete(view.line); view.line.remove();
+        }
       });
       rowViews.length = 0;
       nextRows.forEach((row, index) => {
@@ -2903,7 +2951,7 @@
       rowViews.forEach((view) => {
         if (view.row === appendRow) return;
         const visible = String(view.row.name ?? '').toLowerCase().includes(name)
-          && (matrixView ? matrixView.visible(view, matches) : matches(view.valueResult));
+          && (!val || matches(resolveCellValue(view)));
         const wasHidden = view.line.hidden; view.line.hidden = !visible;
         if (visible) {
           count++;
@@ -2921,7 +2969,8 @@
       updateRowSelection();
     }
     matrixView = global.VWDParameterMatrixView.attach({ table, toolbar, grid, headRow: tr, rows: rowViews, workspace, emptyCell, scroller,
-      filters: rowFilters, element, button, id, status, commit: commitParameterCell,
+      filters: rowFilters, element, button, id, status,
+      commit: (input) => { if (!input || activeCellEdit?.input === input) commitParameterCell(); },
       patch: (patches, render) => patchMatrix(table, patches, render),
       bindRowDrag,
       jumpButton: parameterReferenceJump,
@@ -2972,7 +3021,7 @@
       },
       history: applyParameterHistory,
       tables: effectiveTables, resolve: (column, row, context) => resolveParameterRow(column, row, { parameterTables: [column.id] }, context),
-      refresh: refreshCommittedCell, filter: applyFilters,
+      filter: applyFilters,
       references: (event) => openTableReferences(table, event.currentTarget),
       orderReferences: (event) => openTableReferences(table, event.currentTarget, true),
       rawTables: () => catalog.tables,
@@ -3019,6 +3068,7 @@
       pendingParameterView = null;
     }
     activePage = page;
+    if (page !== 'parameters') referenceScan++;
     $('parameter-workspace').hidden = page !== 'parameters';
     $('parameter-directory-page').hidden = page !== 'parameters';
     $('wave-directory-page').hidden = page !== 'wave';
@@ -3031,27 +3081,51 @@
     if (page === 'parameters' && referenceRefresh) referenceRefresh();
     notifyParameterHistory();
   }
-  function compareTables(left, right) {
+  // A single edited output cannot affect another row if its name occurs in
+  // no expression. A prefix match is deliberately conservative. For structural
+  // changes, errors or multiple changed values, run the full resolver.
+  function reusableComparisonRows(before, rows) {
+    if (!before || before.length !== rows.length) return null;
+    let changed = '';
+    for (let i = 0; i < rows.length; i++) {
+      const prior = before[i], row = rows[i];
+      if (!prior || prior.error || prior.name !== row.name) return null;
+      if (prior.raw !== String(row.val ?? '')) {
+        if (changed) return null;
+        changed = '$' + prior.name;
+      }
+    }
+    if (changed && rows.some((row) => String(row.val ?? '').includes(changed))) return null;
+    return before;
+  }
+  function compareTables(left, right, previousRows) {
     function indexRows(table) {
-      const groups = new Map(), names = parameterNameCounts(table.rows);
+      const prior = reusableComparisonRows(previousRows.get(table.id), table.rows);
+      const groups = new Map(), names = prior ? null : parameterNameCounts(table.rows);
+      const entries = new Array(table.rows.length);
       const context = { stack: [], values: new Map(), tables: new Map([[table.id, table]]) }, source = { parameterTables: [table.id] };
       table.rows.forEach((row, index) => {
         if (['name', 'val', 'description'].every((field) => !String(row[field] ?? '').trim())) return;
         const name = String(row.name || ''), key = name || Symbol();
-        const value = resolveParameterRow(table, row, source, context);
-        const entry = { index, row, table, raw: value.rawVal, value: value.val, formula: value.formula,
-          description: String(row.description ?? ''),
-          error: [name ? parameterRowNameError(row, names) : '变量名不能为空', value.error].filter(Boolean).join('\n') };
+        const raw = String(row.val ?? ''), old = prior && prior[index];
+        const value = old && old.raw === raw ? null : resolveParameterRow(table, row, source, context);
+        const nameError = prior ? '' : name ? parameterRowNameError(row, names) : '变量名不能为空';
+        const entry = { index, name, raw, value: value ? value.val : old.value,
+          formula: value ? value.formula : old.formula, description: String(row.description ?? ''),
+          error: [nameError, value?.error].filter(Boolean).join('\n') };
+        entries[index] = entry;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(entry);
       });
+      previousRows.set(table.id, entries);
       return groups;
     }
     const a = indexRows(left), b = indexRows(right);
+    const tableIds = { left: left.id, right: right.id };
     return Array.from(new Set([...a.keys(), ...b.keys()]), (key) => {
       const l = a.get(key) || [], r = b.get(key) || [];
       const entry = { name: typeof key === 'string' ? key : '第 ' + ((l[0] || r[0]).index + 1) + ' 行（无变量名）',
-        left: l, right: r, kind: 'same', reasons: [], flags: {} };
+        tableIds, left: l, right: r, kind: 'same', reasons: [], flags: {} };
       if (l.concat(r).some((item) => item.error)) entry.kind = 'error';
       else if (!l.length) entry.kind = 'right';
       else if (!r.length) entry.kind = 'left';
@@ -3070,15 +3144,25 @@
   function openComparison(tableId, anchor) {
     if (modal) return;
     const identity = libraryId, drafts = new Map(), editedRows = new Map();
+    const previousRows = new Map();
     const fields = ['name', 'val', 'description'], draftUndo = [], draftRedo = [];
-    const previewReferences = new WeakSet();
-    let editor = null, busy = false;
+    const previewReferences = new WeakMap();
+    let editor = null, busy = false, lastComparison = null;
+    // Only name, val and description can be assigned in the editor. Keep each
+    // snapshot's rows separate without serializing the reference metadata again.
+    function copyRows(table) {
+      return { ...table, rows: table.rows.map((row) => ({ ...row })) };
+    }
+    function comparisonBase(table) {
+      const { rows, ...metadata } = table;
+      return copyRows({ ...clone(metadata), rows });
+    }
     function draftTable(id) {
       if (!drafts.has(id)) {
         const table = effectiveTable(id);
         if (table) {
-          const draft = clone(table);
-          drafts.set(id, { base: clone(table), draft, missingRows: new Map(), compared: { table: clone(table), rows: draft.rows.slice() } });
+          const base = comparisonBase(table), draft = copyRows(base);
+          drafts.set(id, { base, draft, missingRows: new Map(), compared: { table: copyRows(base), rows: draft.rows.slice() } });
         }
       }
       return drafts.has(id) ? drafts.get(id).draft : null;
@@ -3145,12 +3229,15 @@
     headers.append(element('th', '', '变量名 / 比较结果'), leftHeading, rightHeading);
     Array.from(headers.children).forEach((th) => { th.scope = 'col'; }); head.append(headers);
     const body = element('tbody'); grid.append(head, body); scroll.append(grid); content.append(scroll);
+    function comparisonViewport() {
+      return getComputedStyle(scroll).overflowY === 'visible' ? content : scroll;
+    }
     scroll.addEventListener('focusin', (event) => {
       const field = event.target;
       if (!field.matches('[data-compare-field]')) return;
       // On short screens the filters and grid share one scroll area. Keep
       // the first line of the focused field below the sticky column titles.
-      const viewport = getComputedStyle(scroll).overflowY === 'visible' ? content : scroll;
+      const viewport = comparisonViewport();
       const area = viewport.getBoundingClientRect();
       const bounds = field.getBoundingClientRect();
       const top = area.top + head.offsetHeight + 4;
@@ -3161,20 +3248,34 @@
     });
     const footer = element('div', 'modal-footer parameter-compare-footer');
     const pageInfo = element('span');
-    const previous = button('上一页', () => { page--; render(); }, 'left');
-    const next = button('下一页', () => { page++; render(); }, 'right');
+    function changePage(step) {
+      page += step; render();
+      // On short screens bring the header and first result into view together.
+      if (comparisonViewport() === content) {
+        content.scrollTop += scroll.getBoundingClientRect().top - content.getBoundingClientRect().top;
+      }
+    }
+    const previous = button('上一页', () => changePage(-1), 'left');
+    const next = button('下一页', () => changePage(1), 'right');
     const undoDraft = button('撤销比较修改', () => draftHistory(false), 'undo');
     const redoDraft = button('重做比较修改', () => draftHistory(true), 'redo');
     const save = button('保存修改', () => { void saveChanges(); });
+    function comparisonKey() {
+      return JSON.stringify([generation, left.select.value, right.select.value]);
+    }
     const refreshCompare = button('更新比较', () => {
       applyEditor();
       try {
         if (identity !== libraryId) throw new Error('波形库已切换，请重新打开比较。');
         if (pendingCatalog && saving) throw new Error('参数表正在同步，请稍后重试。');
         if (pendingCatalog) rebasePendingCatalog();
-        refreshComparisonDrafts();
+        const key = comparisonKey();
+        if (key !== lastComparison) {
+          refreshComparisonDrafts();
+          rebuild(true);
+          lastComparison = key;
+        }
         message.textContent = editedRows.size ? '比较结果已更新，修改尚未保存。' : '比较结果已更新。';
-        rebuild(true);
       } catch (error) {
         message.textContent = '更新比较失败：' + error.message;
       }
@@ -3185,15 +3286,20 @@
     footer.append(pageInfo, previous, next, undoDraft, redoDraft, discard, refreshCompare, save); dialog.append(footer);
     const labels = { same: '相同', different: '不同', left: '仅左侧', right: '仅右侧', error: '异常' };
     let records = [], page = 0, pageCount = 0, problem = ''; const pageSize = 100;
+    let locked = false;
     function updateActions() {
       save.disabled = busy || !hasChanges(); discard.disabled = closeButton.disabled = busy;
       save.classList.toggle('modal-btn-primary', !save.disabled);
-      save.textContent = busy ? '正在保存...' : '保存修改';
-      undoDraft.disabled = busy || (!draftUndo.length && !formChanged());
-      redoDraft.disabled = busy || !!formChanged() || !draftRedo.length;
+      const changed = formChanged();
+      undoDraft.disabled = busy || (!draftUndo.length && !changed);
+      redoDraft.disabled = busy || changed || !draftRedo.length;
       refreshCompare.disabled = busy || !!problem;
-      [left.select, right.select, swap, search, onlyDifferent].forEach((input) => { input.disabled = busy; });
-      dialog.querySelectorAll('.parameter-compare-edit').forEach((input) => { input.disabled = busy; });
+      if (locked !== busy) {
+        locked = busy;
+        save.textContent = busy ? '正在保存...' : '保存修改';
+        [left.select, right.select, swap, search, onlyDifferent].forEach((input) => { input.disabled = busy; });
+        dialog.querySelectorAll('.parameter-compare-edit').forEach((input) => { input.disabled = busy; });
+      }
       previous.disabled = busy || page === 0; next.disabled = busy || page + 1 >= pageCount;
     }
     function trackRow(item) {
@@ -3206,6 +3312,7 @@
       applyEditor();
       const from = redo ? draftRedo : draftUndo, to = redo ? draftUndo : draftRedo;
       const entry = from.pop(); if (!entry) return;
+      lastComparison = null;
       (redo ? entry : entry.slice().reverse()).forEach((change) => {
         const value = redo ? change.after : change.before;
         if (change.added) {
@@ -3242,6 +3349,7 @@
         }
       });
       if (changes.length) {
+        lastComparison = null;
         draftUndo.push(changes);
         if (draftUndo.length > 50) draftUndo.shift();
         draftRedo.length = 0;
@@ -3253,8 +3361,12 @@
       if (!overlay.contains(document.activeElement)) scroll.focus({ preventScroll: true });
     }
     function entryItems(entry, side) {
-      if (entry[side].length) return entry[side];
       const table = draftTable(entry.tableIds[side]), state = drafts.get(table.id);
+      // Results stay frozen until "更新比较". Bind only displayed items to the
+      // current drafts, including rows remapped after a save or a rename.
+      if (entry[side].length) return entry[side].map((item) => ({
+        ...item, table, row: state.compared.rows[item.index]
+      }));
       const other = entry[side === 'left' ? 'right' : 'left'][0];
       const name = other ? other.name : '';
       if (!state.missingRows.has(name)) state.missingRows.set(name, { ...emptyParameterRow(), name });
@@ -3287,10 +3399,26 @@
       const focused = forms.find((form) => form.side === side && form.item.row === selectedItem.row) || forms[0];
       focused.inputs.val.focus({ preventScroll: true });
     }
+    // Row IDs are unique only within a source table. Names can be exchanged
+    // while the comparison still shows the previous pair of rows.
+    function indexInheritedRows(rows) {
+      const sources = new Map();
+      rows.forEach((row, index) => {
+        if (!row.referenceSource) return;
+        const source = row.referenceSource.tableId;
+        if (!sources.has(source)) sources.set(source, new Map());
+        sources.get(source).set(row.id, index);
+      });
+      return (row) => sources.get(row.referenceSource.tableId)?.get(row.id);
+    }
     function refreshComparisonDrafts() {
       const selected = new Set([left.select.value, right.select.value]);
       const live = new Map(effectiveTables().map((table) => [table.id, table]));
       const updates = [];
+      function queueMerge(base, local, row, name) {
+        if (sameParameterValue(base, row)) return;
+        updates.push({ base, local, row, merged: mergeParameterFields(base, local, row, name) });
+      }
       for (const [key, state] of drafts) {
         const current = live.get(key);
         if (!current) throw new Error('参数表“' + state.base.name + '”已被删除，请重新打开比较。');
@@ -3302,11 +3430,16 @@
           continue;
         }
         current.rows.forEach((row, index) => {
-          const base = state.base.rows[index], local = state.draft.rows[index];
-          if (sameParameterValue(base, row)) return;
-          const merged = mergeParameterFields(base, local, row, current.name);
-          updates.push({ base, local, row, merged });
+          queueMerge(state.base.rows[index], state.draft.rows[index], row, current.name);
         });
+      }
+      // Edited previews are appended as local overrides. Rebase their fields
+      // and undo snapshots separately from the inherited row they shadow.
+      for (const item of editedRows.values()) {
+        const origin = previewReferences.get(item.row);
+        if (!origin) continue;
+        const current = live.get(item.table.id);
+        queueMerge(origin.base, item.row, current.rows[origin.index], current.name);
       }
       // Check every conflict before changing any draft. Undo must never
       // restore a peer's old value when a different field was edited here.
@@ -3354,18 +3487,19 @@
       for (const table of matrix.all(tables)) {
         if (!selected.has(table.id)) continue;
         const state = drafts.get(table.id);
-        const inherited = new Map(state.draft.rows.filter(row => row.referenceSource).map(row => [row.name, row]));
+        const inheritedIndex = indexInheritedRows(state.draft.rows);
         const rows = table.rows.map(row => {
           if (!row.referenceSource) return bindings.get(row) || row;
-          const previous = inherited.get(row.name);
-          if (sameParameterValue(previous, row)) return previous;
-          // This value only exists through the unsaved source draft. Editing
-          // it creates a local override, never an edit to the source table.
+          const index = inheritedIndex(row);
+          const previous = index === undefined ? null : state.draft.rows[index];
+          if (previous && sameParameterValue(previous, row)) return previous;
+          // A draft can rename an inherited parameter. IDs are only unique
+          // within their source table. Brand-new rows have no prior fields.
           const preview = { id: id(), name: row.name, val: row.val, description: row.description };
-          previewReferences.add(preview);
+          previewReferences.set(preview, previous ? { index, base: { ...state.base.rows[index] } } : null);
           return preview;
         });
-        state.compared = { table: clone(table), rows };
+        state.compared = { table: copyRows(table), rows };
         state.missingRows.clear();
       }
     }
@@ -3374,22 +3508,80 @@
       drafts.forEach((state, key) => {
         const live = liveTables.get(key);
         if (!live) { drafts.delete(key); return; }
-        const draft = clone(live), byId = new Map(draft.rows.filter((row) => !row.referenceSource).map((row) => [row.id, row]));
-        const byName = new Map(draft.rows.map((row) => [row.name, row]));
+        const base = comparisonBase(live), draft = copyRows(base);
+        let byId, byName, inheritedIndex;
         // Keep the last comparison results until the user explicitly refreshes them.
-        const remap = (row) => {
-          const match = row.referenceSource ? byName.get(row.name) : byId.get(row.id);
-          return match || byName.get(row.name) || { ...emptyParameterRow(), name: row.name };
+        const remap = (row, index) => {
+          // Previews have temporary IDs; their source is in the comparison snapshot.
+          // An edited inherited row was saved as a new local override instead.
+          const source = previewReferences.has(row) ? state.compared.table.rows[index] : row;
+          const sameSlot = draft.rows[index];
+          if (!source.referenceSource) {
+            if (sameSlot && sameSlot.id === row.id && !sameSlot.referenceSource) return sameSlot;
+            if (!byId) byId = new Map(draft.rows.filter((item) => !item.referenceSource).map((item) => [item.id, item]));
+            if (byId.has(row.id)) return byId.get(row.id);
+          } else if (!editedRows.has(row)) {
+            if (sameSlot && sameSlot.id === source.id && sameSlot.referenceSource?.tableId === source.referenceSource.tableId) return sameSlot;
+            if (!inheritedIndex) inheritedIndex = indexInheritedRows(draft.rows);
+            const match = inheritedIndex(source);
+            if (match !== undefined) return draft.rows[match];
+          }
+          if (!byName) byName = new Map(draft.rows.map((item) => [item.name, item]));
+          return byName.get(row.name) || { ...emptyParameterRow(), name: row.name };
         };
         state.compared.rows = state.compared.rows.map(remap);
         state.missingRows.forEach((row, name) => state.missingRows.set(name, remap(row)));
-        state.base = clone(live); state.draft = draft;
+        state.base = base; state.draft = draft;
       });
       editedRows.clear(); draftUndo.length = 0; draftRedo.length = 0;
       busy = false;
       message.textContent = '修改已保存到参数表。';
-      rebuild(true);
+      rebuild(true, { keepResults: true });
       scroll.focus({ preventScroll: true });
+    }
+    function refreshAfterComparison(changes, additions = []) {
+      invalidate();
+      const added = new Set(additions.map((item) => item.tableId));
+      const affected = new Set(added), fields = new Map();
+      for (const change of changes) {
+        const owner = change.sourceTableId || change.tableId;
+        affected.add(owner);
+        if (change.field === 'rows') { added.add(owner); continue; }
+        const row = change.target || change.row;
+        if (!fields.has(row)) fields.set(row, []);
+        fields.get(row).push(change.field);
+      }
+      if (added.size || changes.some((change) => change.field === 'name')) renderTree();
+      notifyParameterHistory();
+
+      // A comparison can edit either side, even after switching table pairs.
+      // Only recalculate the visible grid when it or a transitive source changed.
+      const tables = new Map(catalog.tables.map((table) => [table.id, table]));
+      const sources = new Set([selectedTable]);
+      for (const key of sources) {
+        for (const ref of tables.get(key)?.references || []) sources.add(ref.tableId);
+      }
+      if (![...affected].some((key) => sources.has(key))) {
+        referenceRefresh?.();
+        return;
+      }
+      const workspace = $('parameter-workspace');
+      const scroll = workspace?.querySelector('.parameter-grid-scroll');
+      const top = scroll?.scrollTop || 0, left = scroll?.scrollLeft || 0;
+      const bottom = top > 0 && scroll.scrollHeight - scroll.clientHeight - top <= 1;
+      const anchor = !bottom && parameterScrollAnchor(scroll);
+      if (activeMatrixView) activeMatrixView.refreshCell(fields);
+      else renderTable();
+      const next = workspace?.querySelector('.parameter-grid-scroll');
+      if (!next) return;
+      if (next !== scroll) { next.scrollLeft = left; next.scrollTop = top; }
+      if (bottom) {
+        next.scrollTop = next.scrollHeight;
+        // Firefox can clamp scrollTop while textareas briefly have auto height.
+        requestAnimationFrame(() => {
+          if (modal === overlay && next.isConnected) next.scrollTop = next.scrollHeight;
+        });
+      } else restoreParameterAnchor(next, anchor);
     }
     async function saveChanges() {
       if (busy) return;
@@ -3401,7 +3593,7 @@
         if (saving) { try { await saving; } catch (_) { /* Validate the repaired draft below before retrying. */ } }
         if (identity !== libraryId) throw new Error('波形库已切换，请重新打开比较。');
         if (pendingCatalog) rebasePendingCatalog();
-        const current = catalog, at = dirty, candidate = clone(current), changes = [], additions = [];
+        const current = catalog, at = dirty, candidate = catalogSnapshot(current), changes = [], additions = [];
         const checked = new Map();
         function comparisonEdit(item) {
           const key = item.table.id, base = drafts.get(key).base;
@@ -3412,8 +3604,9 @@
             }
             checked.set(key, live);
           }
-          const index = item.table.rows.indexOf(item.row), before = checked.get(key).rows[index];
-          const after = before ? mergeParameterFields(base.rows[index], item.row, before, item.table.name) : clone(item.row);
+          const origin = previewReferences.get(item.row);
+          const index = origin?.index ?? item.table.rows.indexOf(item.row), before = checked.get(key).rows[index];
+          const after = before ? mergeParameterFields(origin?.base || base.rows[index], item.row, before, item.table.name) : clone(item.row);
           return { index, before, after };
         }
         if ([...editedRows.values()].some((item) => {
@@ -3426,15 +3619,14 @@
             grouped.get(item.table.id).push(comparisonEdit(item));
           });
           grouped.forEach((edits, key) => matrix.editEffective(candidate.tables, key, edits, id));
-          validate(candidate);
           let saved;
-          try { saving = bridge.save(candidate, current.revision); saved = await saving; }
+          try { saving = saveParameterSnapshot(candidate); saved = await saving; }
           finally { saving = null; }
           if (identity !== libraryId || current !== catalog || at !== dirty) throw new Error('保存期间参数发生变化，请重新打开比较');
           const patches = [];
           candidate.tables.forEach((next) => {
+            if (!grouped.has(next.id)) return;
             const original = current.tables.find((item) => item.id === next.id);
-            if (JSON.stringify(original) === JSON.stringify(next)) return;
             const existingRows = new Map(original.rows.map((row) => [row.id, row]));
             const rows = next.rows.map((row) => {
               const existing = existingRows.get(row.id);
@@ -3450,7 +3642,7 @@
           if (operations.length) recordParameterHistory({ kind: 'matrix-patch', tableId: matrix.owner(current.tables, grouped.keys().next().value).id, changes: operations });
           operations.forEach((patch) => { if (patch.present) patch.target[patch.field] = patch.value; else delete patch.target[patch.field]; });
           acceptParameterSave(saved, ++dirty);
-          invalidate(); renderTree(); renderTable(); notifyParameterHistory();
+          refreshAfterComparison(operations);
           status('比较修改已保存到工作库'); acceptSavedDrafts(); return;
         }
         editedRows.forEach((item) => {
@@ -3471,10 +3663,9 @@
           const table = candidate.tables.find((entry) => entry.id === item.tableId);
           table.rows.splice(Math.min(item.index, table.rows.length), 0, item.row);
         });
-        validate(candidate);
         // Persist the candidate before touching live rows, so a failed save can still be discarded.
         saving = (async () => {
-          const saved = await bridge.save(candidate, current.revision);
+          const saved = await saveParameterSnapshot(candidate);
           if (identity !== libraryId || current !== catalog || at !== dirty) throw new Error('保存期间原参数表发生变化，请重新打开比较。');
           additions.forEach((item) => {
             const table = catalog.tables.find((entry) => entry.id === item.tableId);
@@ -3483,7 +3674,7 @@
           changes.forEach((change) => { change.row[change.field] = change.after; });
           if (changes.length || additions.length) recordParameterHistory({ kind: 'cell-batch', changes, additions });
           acceptParameterSave(saved, ++dirty);
-          invalidate(); renderTree(); renderTable(); notifyParameterHistory();
+          refreshAfterComparison(changes, additions);
           status('比较修改已保存到工作库');
         })().finally(() => { saving = null; });
         await saving;
@@ -3496,83 +3687,117 @@
         if (dirty !== savedGeneration) timer = setTimeout(() => { void flush(false).catch(() => {}); }, 220);
       }
     }
-    function cell(entry, side, tr) {
+    // Keep the hundred page slots mounted. Only replace text elements when
+    // the row changes shape (e.g. a formula becomes a missing variable).
+    function writeLabels(parent, offset, parts) {
+      for (const [tag, className, text] of parts) {
+        let node = parent.children[offset++];
+        if (node?.localName !== tag) {
+          const next = element(tag, className, text);
+          if (node) node.replaceWith(next); else parent.append(next);
+        } else {
+          if (node.className !== className) node.className = className;
+          if (!node.firstChild) node.textContent = text;
+          else if (node.firstChild.data !== text) node.firstChild.data = text;
+        }
+      }
+      while (parent.childElementCount > offset) parent.lastElementChild.remove();
+    }
+    const editTargets = new WeakMap();
+    function editComparedItem(event) {
+      const { entry, tr, side, item } = editTargets.get(event.currentTarget);
+      openEditor(entry, tr, side, item);
+    }
+    function cell(td, entry, side, tr) {
       const items = entryItems(entry, side), flags = entry.flags;
-      const td = element('td');
-      items.forEach((item) => {
-        const content = element('div', 'parameter-compare-entry');
+      items.forEach((item, index) => {
+        let content = td.children[index];
+        if (!content) { content = element('div', 'parameter-compare-entry'); td.append(content); }
         const missing = !previewReferences.has(item.row) && !item.table.rows.includes(item.row);
-        const edit = button((missing ? '添加 ' : '编辑 ') + item.table.name + ' 的 ' + (item.row.name || '参数'), () => openEditor(entry, tr, side, item), missing ? 'plus' : 'edit');
-        edit.classList.add('parameter-compare-edit'); content.append(edit);
-        if (missing) { content.append(element('span', 'parameter-compare-missing', '无此变量')); td.append(content); return; }
+        const label = (missing ? '添加 ' : '编辑 ') + item.table.name + ' 的 ' + (item.row.name || '参数');
+        let edit = content.firstElementChild;
+        if (!edit || editTargets.get(edit)?.missing !== missing) {
+          edit = button(label, editComparedItem, missing ? 'plus' : 'edit');
+          edit.disabled = busy; edit.classList.add('parameter-compare-edit'); content.replaceChildren(edit);
+        } else if (edit.title !== label) {
+          edit.title = label; edit.setAttribute('aria-label', label);
+        }
+        editTargets.set(edit, { entry, tr, side, item, missing });
+        if (missing) { writeLabels(content, 1, [['span', 'parameter-compare-missing', '无此变量']]); return; }
+        const parts = [];
         const raw = String(item.row.val ?? ''), description = String(item.row.description ?? '');
         const stale = item.raw !== raw || item.name !== item.row.name || item.description !== description;
-        if (editedRows.has(item.row)) content.append(element('small', 'parameter-compare-unsaved', '未保存'));
-        if (stale) content.append(element('small', 'parameter-compare-pending', '待更新比较'));
-        if (items.length > 1) content.append(element('small', '', '第 ' + (item.index + 1) + ' 行'));
-        if (item.row.name !== item.name) content.append(element('strong', '', item.row.name || '（无变量名）'));
-        content.append(element('div', 'parameter-compare-value' + (flags.value ? ' difference' : ''), stale ? raw || '（空）' : item.error ? '存在异常' : item.value || '（空）'));
+        if (editedRows.has(item.row)) parts.push(['small', 'parameter-compare-unsaved', '未保存']);
+        if (stale) parts.push(['small', 'parameter-compare-pending', '待更新比较']);
+        if (items.length > 1) parts.push(['small', '', '第 ' + (item.index + 1) + ' 行']);
+        if (item.row.name !== item.name) parts.push(['strong', '', item.row.name || '（无变量名）']);
+        parts.push(['div', 'parameter-compare-value' + (flags.value ? ' difference' : ''), stale ? raw || '（空）' : item.error ? '存在异常' : item.value || '（空）']);
         if (!stale && (item.formula || item.error)) {
-          content.append(element('small', '', item.formula ? '公式' : '原值'));
-          content.append(element('code', 'parameter-compare-raw' + (flags.raw ? ' difference' : ''), item.raw || '（空）'));
+          parts.push(['small', '', item.formula ? '公式' : '原值']);
+          parts.push(['code', 'parameter-compare-raw' + (flags.raw ? ' difference' : ''), item.raw || '（空）']);
         }
         if (description || flags.description) {
-          content.append(element('small', '', '说明'));
-          content.append(element('div', 'parameter-compare-description' + (flags.description ? ' difference' : ''), description || '（空）'));
+          parts.push(['small', '', '说明']);
+          parts.push(['div', 'parameter-compare-description' + (flags.description ? ' difference' : ''), description || '（空）']);
         }
-        if (!stale && item.error) content.append(element('div', 'parameter-compare-error', item.error));
-        td.append(content);
+        if (!stale && item.error) parts.push(['div', 'parameter-compare-error', item.error]);
+        writeLabels(content, 1, parts);
       });
-      return td;
+      while (td.childElementCount > items.length) td.lastElementChild.remove();
     }
     function renderEntry(tr, entry) {
-      tr.classList.remove('editing'); tr.dataset.kind = entry.kind; tr.dataset.name = entry.name;
-      const name = element('th'); name.scope = 'row'; name.append(element('strong', '', entry.name));
-      name.append(element('span', 'parameter-compare-state ' + entry.kind, labels[entry.kind]));
-      if (entry.reasons.length) name.append(element('small', '', entry.reasons.join('、')));
-      tr.replaceChildren(name, cell(entry, 'left', tr), cell(entry, 'right', tr));
+      if (!tr.cells.length || tr.classList.contains('editing')) {
+        const name = element('th'); name.scope = 'row';
+        tr.classList.remove('editing'); tr.replaceChildren(name, element('td'), element('td'));
+      }
+      tr.dataset.kind = entry.kind; tr.dataset.name = entry.name;
+      const parts = [['strong', '', entry.name], ['span', 'parameter-compare-state ' + entry.kind, labels[entry.kind]]];
+      if (entry.reasons.length) parts.push(['small', '', entry.reasons.join('、')]);
+      writeLabels(tr.cells[0], 0, parts);
+      cell(tr.cells[1], entry, 'left', tr); cell(tr.cells[2], entry, 'right', tr);
     }
+    let renderedPage = [];
     function render(preserveScroll) {
       applyEditor();
-      const scrollTop = scroll.scrollTop;
+      const scrollTop = preserveScroll ? scroll.scrollTop : 0;
       const query = search.value.trim().toLowerCase();
-      const filtered = records.filter((entry) => (!onlyDifferent.checked || entry.kind !== 'same') && entry.name.toLowerCase().includes(query));
+      const differences = onlyDifferent.checked;
+      const filtered = !query && !differences ? records
+        : records.filter((entry) => (!differences || entry.kind !== 'same') && (!query || entry.name.toLowerCase().includes(query)));
       pageCount = Math.ceil(filtered.length / pageSize);
       page = Math.max(0, Math.min(page, pageCount - 1));
       const start = page * pageSize, shown = filtered.slice(start, start + pageSize);
-      body.replaceChildren();
-      shown.forEach((entry) => {
-        const tr = element('tr'); renderEntry(tr, entry); body.append(tr);
-      });
+      // Filtering often leaves all 100 visible entries unchanged. History and
+      // explicit refreshes render with preserveScroll and always repaint edits.
       if (!shown.length) {
         const tr = element('tr'), td = element('td', 'parameter-empty'); td.colSpan = 3;
         td.textContent = problem || (query ? '没有匹配的变量' : !records.length ? '两张参数表均无变量' : '没有差异，两张参数表内容相同');
-        tr.append(td); body.append(tr);
+        tr.append(td); body.replaceChildren(tr);
+      } else if (preserveScroll || shown.length !== renderedPage.length || shown.some((entry, i) => entry !== renderedPage[i])) {
+        if (!renderedPage.length) body.replaceChildren();
+        while (body.rows.length > shown.length) body.lastElementChild.remove();
+        shown.forEach((entry, index) => renderEntry(body.rows[index] || body.insertRow(), entry));
       }
+      renderedPage = shown;
       pageInfo.textContent = filtered.length ? (start + 1) + '-' + (start + shown.length) + ' / ' + filtered.length : '0 / 0';
       scroll.scrollTop = preserveScroll ? scrollTop : 0;
       updateActions();
     }
-    function rebuild(preserveScroll) {
+    function rebuild(preserveScroll, { keepResults = false } = {}) {
       applyEditor();
       const l = draftTable(left.select.value), r = draftTable(right.select.value);
       leftHeading.textContent = leftHeading.title = l ? l.name : '左侧参数表';
       rightHeading.textContent = rightHeading.title = r ? r.name : '右侧参数表';
       problem = !l || !r ? (effectiveTables().length < 2 ? '当前波形库不足两张参数表' : '请选择两张参数表') : l.id === r.id ? '请选择两张不同的参数表' : '';
-      records = [];
+      if (problem) records = [];
+      for (const key of previousRows.keys()) {
+        if (problem || (key !== l.id && key !== r.id)) previousRows.delete(key);
+      }
       if (!problem) {
         const a = drafts.get(l.id).compared, b = drafts.get(r.id).compared;
         // Pair selection uses the last explicit comparison snapshots, not unapplied draft results.
-        records = compareTables(a.table, b.table);
-        records.forEach((entry) => {
-          entry.tableIds = { left: l.id, right: r.id };
-          ['left', 'right'].forEach((side) => {
-            const snapshot = side === 'left' ? a : b, table = side === 'left' ? l : r;
-            entry[side].forEach((item) => {
-              item.name = String(item.row.name || ''); item.row = snapshot.rows[item.index]; item.table = table;
-            });
-          });
-        });
+        // Saving changes the editable rows but not the last explicit comparison.
+        if (!keepResults) records = compareTables(a.table, b.table, previousRows);
       }
       if (preserveScroll !== true) page = 0;
       const counts = { same: 0, different: 0, left: 0, right: 0, error: 0 }; records.forEach((entry) => counts[entry.kind]++);
@@ -3614,7 +3839,7 @@
     modal = overlay; overlay.append(dialog); document.body.append(overlay);
     function onUnload(event) { if (busy || hasChanges()) { event.preventDefault(); event.returnValue = ''; } }
     global.addEventListener('beforeunload', onUnload);
-    global.addEventListener('keydown', onKey, true); rebuild(); right.select.focus();
+    global.addEventListener('keydown', onKey, true); rebuild(); lastComparison = comparisonKey(); right.select.focus();
   }
   async function openLinks(documentName, anchor) {
     if (modal || pendingParameterView?.documentName === documentName) return;
@@ -3894,10 +4119,43 @@
     document.querySelector('.app > main.main').id = 'wave-workspace';
     const tooltip = element('div', 'parameter-tooltip'); tooltip.hidden = true; tooltip.setAttribute('role', 'tooltip'); document.body.append(tooltip);
     let tooltipTimer = null;
+    function showHint(target, hint, x, y) {
+      tooltip.hidden = false; tooltip.textContent = hint;
+      tooltip.style.left = '8px'; tooltip.style.top = '8px';
+      const bounds = tooltip.getBoundingClientRect();
+      // An editor closing under the pointer can expose the previous hint
+      // over the next cell. Keep long hints scrollable outside text editing.
+      const wave = target.closest('#wave-container, .wave-document-card, .wave-text-edit-overlay');
+      tooltip.style.pointerEvents = wave && (target.closest('.text-edit-mode, .wave-text-edit-overlay')
+        || tooltip.scrollHeight <= tooltip.clientHeight) ? 'none' : '';
+      tooltip.style.left = Math.max(8, Math.min(x + 12, innerWidth - bounds.width - 8)) + 'px';
+      tooltip.style.top = Math.max(8, Math.min(y + 18, innerHeight - bounds.height - 8)) + 'px';
+    }
+    // A column jump may rebind the same text node without a mouseover.
+    // Observe just the hovered label, including a literal becoming a formula.
+    let hoverX, hoverY;
+    const hintChanges = new MutationObserver(([record]) => {
+      const node = record.target;
+      clearTimeout(tooltipTimer);
+      tooltip.hidden = true;
+      if (!node.dataset.parameterHint) return;
+      tooltipTimer = setTimeout(() => {
+        if (node.isConnected && node.matches(':hover') && node.dataset.parameterHint) {
+          showHint(node, node.dataset.parameterHint, hoverX, hoverY);
+        }
+      }, 80);
+    });
     document.addEventListener('mouseover', (event) => {
       clearTimeout(tooltipTimer);
+      hintChanges.disconnect();
       if (tooltip.contains(event.target)) return;
-      let hint = ''; const target = event.target && event.target.closest('[data-parameter-hint], input, textarea, .cm-parameter');
+      const label = event.target.closest('.wave-data-text');
+      if (label) {
+        hoverX = event.clientX;
+        hoverY = event.clientY;
+        hintChanges.observe(label, { attributeFilter: ['data-parameter-hint'] });
+      }
+      let hint = ''; const target = event.target.closest('[data-parameter-hint], input, textarea, .cm-parameter');
       if (target) {
         hint = target.dataset.parameterHint || '';
         const value = target.value || target.textContent || '';
@@ -3905,17 +4163,22 @@
           try { hint = details(value, bridge.currentSource()); } catch (_) { /* Invalid JSON stays editable. */ }
         }
       }
-      if (!hint) { tooltipTimer = setTimeout(() => { tooltip.hidden = true; }, 120); return; }
-      tooltip.hidden = false; tooltip.textContent = hint;
-      if (hint) {
-        tooltip.style.left = '8px'; tooltip.style.top = '8px';
-        const bounds = tooltip.getBoundingClientRect();
-        tooltip.style.left = Math.max(8, Math.min(event.clientX + 12, innerWidth - bounds.width - 8)) + 'px';
-        tooltip.style.top = Math.max(8, Math.min(event.clientY + 18, innerHeight - bounds.height - 8)) + 'px';
-      }
+      if (hint) showHint(target, hint, event.clientX, event.clientY);
+      else if (tooltip.style.pointerEvents === 'none') tooltip.hidden = true;
+      else tooltipTimer = setTimeout(() => { tooltip.hidden = true; }, 120);
     });
+    function clearHint() {
+      hintChanges.disconnect();
+      clearTimeout(tooltipTimer);
+      tooltip.hidden = true;
+    }
+    // Leaving the document has no following mouseover to retire the hint.
+    document.addEventListener('mouseout', (event) => {
+      if (!event.relatedTarget) clearHint();
+    }, true);
+    global.addEventListener('blur', clearHint);
     document.addEventListener('pointerdown', (event) => {
-      if (!tooltip.contains(event.target)) { clearTimeout(tooltipTimer); tooltip.hidden = true; }
+      if (!tooltip.contains(event.target)) clearHint();
       if (referenceHighlight && event.target.closest('#wave-workspace')
           && !event.target.closest('[data-parameter-references], button, input, textarea, path, use, text, .wave-cell-hit-target')) clearReferenceHighlight();
     }, true);

@@ -13,26 +13,95 @@
   const labelPattern = new RegExp('(?:' + parameterToken.source + '|\\S)+', 'g');
   const dataLineCounts = new WeakMap();
   const dataPrefixes = new WeakMap();
+  const samplePrefixes = new WeakMap();
+  const labelIndexes = new WeakMap();
   const nodeIndexes = new WeakMap();
   const DATA_BLOCK_SIZE = 256;
+  const plainLabelBlock = new RegExp('\\s*(?:[^\\s{]+\\s+){' + DATA_BLOCK_SIZE + '}', 'y');
 
   const documentMediaType = 'application/vnd.visualwavedrom.document-v1';
+  const documentHeaders = Object.freeze({ Accept: documentMediaType, 'X-VWD-Binary': '1' });
 
-  async function readDocumentResponse(response) {
+  function parseDocumentHeader(header, bodyBytes) {
+    if (!header) throw new Error('波形图缺少文件信息');
+    const result = JSON.parse(header);
+    if (!result?.document || typeof result.document !== 'object' || Array.isArray(result.document)
+        || !bodyBytes || bodyBytes !== result.contentBytes) {
+      throw new Error('波形图正文不完整');
+    }
+    delete result.contentBytes;
+    return result;
+  }
+
+  async function readDocumentStream(reader, decoder, normalizeLines) {
+    let header = '', content = '', bodyBytes = -1;
+    let previousCR = false;
+    const size = 1024 * 1024;
+    let deadline = performance.now() + 10;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        // Some engines hand us the entire response in a single read.
+        for (let offset = 0; offset < value.length; offset += size) {
+          let chunk = value.subarray(offset, offset + size);
+          // Split the UTF-8 header before decoding the body, so the editor
+          // never needs a substring of a much larger network response.
+          if (bodyBytes < 0) {
+            const end = chunk.indexOf(10);
+            if (end < 0) header += decoder.decode(chunk, { stream: true });
+            else {
+              header += decoder.decode(chunk.subarray(0, end));
+              chunk = chunk.subarray(end + 1);
+              bodyBytes = 0;
+            }
+          }
+          if (bodyBytes >= 0) {
+            bodyBytes += chunk.length;
+            let part = decoder.decode(chunk, { stream: true });
+            // A CRLF can straddle reads. Keep the byte count and UTF-8
+            // validation on the original stream, including empty reads.
+            if (normalizeLines && part) {
+              if (previousCR && part[0] === '\n') part = part.slice(1);
+              previousCR = part.endsWith('\r');
+              if (part.includes('\r')) part = part.replace(/\r\n?/g, '\n');
+            }
+            content += part;
+          }
+          if (performance.now() >= deadline) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            deadline = performance.now() + 10;
+          }
+        }
+      }
+      content += decoder.decode();
+    } catch (error) {
+      reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    const result = parseDocumentHeader(bodyBytes < 0 ? '' : header, bodyBytes);
+    result.document.content = content;
+    return result;
+  }
+
+  async function readDocumentResponse(response, { normalizeStreamLines = false } = {}) {
     // Small documents, summaries and older services still return JSON.
-    if (response.headers?.get?.('Content-Type') !== documentMediaType) return response.json();
+    const type = response.headers?.get?.('Content-Type');
+    const binary = type === 'application/octet-stream' && response.headers.get('X-VWD-Document') === documentMediaType;
+    if (!binary && type !== documentMediaType) return response.json();
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    if (!asPreviewWorker && Number(response.headers.get('Content-Length')) >= 4 * 1024 * 1024
+        && typeof response.body?.getReader === 'function') {
+      return readDocumentStream(response.body.getReader(), decoder, normalizeStreamLines);
+    }
     const bytes = new Uint8Array(await response.arrayBuffer());
     const end = bytes.indexOf(10);
     if (end < 1) throw new Error('波形图缺少文件信息');
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-    const result = JSON.parse(decoder.decode(bytes.subarray(0, end)));
     const body = bytes.subarray(end + 1);
-    if (!result?.document || typeof result.document !== 'object' || Array.isArray(result.document)
-        || !body.length || body.length !== result.contentBytes) {
-      throw new Error('波形图正文不完整');
-    }
+    const result = parseDocumentHeader(decoder.decode(bytes.subarray(0, end)), body.length);
     result.document.content = decoder.decode(body);
-    delete result.contentBytes;
     return result;
   }
 
@@ -51,11 +120,39 @@
       sparsePointData(signal)?.totalSamples || 0);
   }
 
+  const cycleProjections = new WeakMap();
+
   function sparsePointData(signal) {
     const scope = signal && signal.scope;
     const points = scope && scope.sparseImport && scope.changePoints;
-    return points && Number.isSafeInteger(points.totalSamples) && points.totalSamples > 0
-      && points.sampleStep === 1 && Array.isArray(points.indices) && Array.isArray(points.values) ? points : null;
+    if (!points || !Array.isArray(points.indices) || !Array.isArray(points.values)) return null;
+    if (points.sampleStep === 0.5 && Number.isSafeInteger(points.totalSamples) && points.totalSamples > 0) {
+      // The timing diagram samples the left edge of each cycle. Keep the
+      // original half-cycle data intact for the scope and downstream formulas.
+      const cached = cycleProjections.get(points);
+      if (cached) return cached;
+      const totalSamples = Math.ceil(points.totalSamples / 2);
+      const indices = [], values = [];
+      const count = Math.min(points.indices.length, points.values.length);
+      for (let i = 0; i < count; i++) {
+        const cycle = Math.ceil(points.indices[i] / 2);
+        if (cycle >= totalSamples) break;
+        if (i + 1 < count && cycle === Math.ceil(points.indices[i + 1] / 2)) continue;
+        if (values.length && values[values.length - 1] === points.values[i]) continue;
+        indices.push(cycle);
+        values.push(points.values[i]);
+      }
+      const result = { sampleStep: 1, totalSamples, indices, values };
+      cycleProjections.set(points, result);
+      return result;
+    }
+    if (points.sampleStep !== 1) return null;
+    if (Number.isSafeInteger(points.totalSamples) && points.totalSamples > 0) return points;
+    // Older sparse imports omit the span. Use the final paired timestamp,
+    // not the last distinct value, without scanning every point on scroll.
+    const last = points.indices[Math.min(points.indices.length, points.values.length) - 1];
+    return points.totalSamples == null && Number.isSafeInteger(last) && last >= 0 && last < Number.MAX_SAFE_INTEGER
+      ? { ...points, totalSamples: last + 1 } : null;
   }
 
   function isRenderedSignalRow(signal) {
@@ -118,12 +215,18 @@
     const pixels = new Uint8Array(Math.ceil(limit * width / columns));
     const codes = palette.codes;
     let previous = codes['x'.charCodeAt(0)];
-    for (let col = 0; col < limit; col++) {
-      const token = wave.charCodeAt(col);
-      if (token !== 46 /* . */) previous = codes[token] || palette.other;
-      const x = Math.floor(col * width / columns);
-      if (previous <= 2) pixels[x] |= previous;
-      else pixels[x] = (pixels[x] & 3) | previous;
+    // Group columns by pixel so division and the mask write happen once per
+    // pixel. The ceiling is the first column belonging to the next pixel.
+    let col = 0;
+    for (let x = 0; x < pixels.length; x++) {
+      const end = Math.min(limit, Math.ceil((x + 1) * columns / width));
+      let bits = 0;
+      for (; col < end; col++) {
+        const token = wave.charCodeAt(col);
+        if (token !== 46 /* . */) previous = codes[token] || palette.other;
+        bits = previous <= 2 ? bits | previous : (bits & 3) | previous;
+      }
+      pixels[x] = bits;
     }
     return pixels;
   }
@@ -205,25 +308,96 @@
     return data.match(labelPattern) || [];
   }
 
+  // Keep one block of labels and a text offset per block, not a second copy
+  // of every label. The same tokenizer keeps spaces inside formulas intact.
+  function dataLabelAt(signal, index) {
+    const data = signal.data;
+    if (Array.isArray(data)) return data[index];
+    if (!data || typeof data !== 'string' || !Number.isSafeInteger(index) || index < 0) return;
+    let cache = labelIndexes.get(signal);
+    if (!cache || cache.data !== data) {
+      cache = { data, offsets: [0], block: -1, values: [], length: Infinity };
+      labelIndexes.set(signal, cache);
+    }
+    if (index >= cache.length) return;
+    const block = Math.floor(index / DATA_BLOCK_SIZE);
+    if (block !== cache.block) {
+      let cursor = Math.min(block, cache.offsets.length - 1);
+      labelPattern.lastIndex = cache.offsets[cursor];
+      while (cursor < block) {
+        // A distant jump can skip whole blocks without splitting the row.
+        // A potential expression must be scanned by the regular tokenizer.
+        plainLabelBlock.lastIndex = labelPattern.lastIndex;
+        if (plainLabelBlock.test(data)) {
+          labelPattern.lastIndex = plainLabelBlock.lastIndex;
+        } else {
+          for (let i = 0; i < DATA_BLOCK_SIZE; i++) {
+            if (!labelPattern.test(data)) {
+              cache.length = cursor * DATA_BLOCK_SIZE + i;
+              return;
+            }
+          }
+        }
+        cache.offsets.push(labelPattern.lastIndex);
+        cursor++;
+      }
+      cache.block = block;
+      cache.values = [];
+      for (let i = 0; i < DATA_BLOCK_SIZE; i++) {
+        const match = labelPattern.exec(data);
+        if (!match) {
+          cache.length = block * DATA_BLOCK_SIZE + i;
+          break;
+        }
+        cache.values.push(match[0]);
+      }
+      if (cache.values.length === DATA_BLOCK_SIZE) cache.offsets[block + 1] = labelPattern.lastIndex;
+    }
+    return cache.values[index % DATA_BLOCK_SIZE];
+  }
+
   function isSampleSequence(value) {
     return Array.isArray(value) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value));
   }
 
-  function sequenceValueAt(values, index, cursor) {
-    if (!isSampleSequence(values) || index < 0 || index >= values.length) return undefined;
-    // Resolve a run of dots only once per sequential read, even when data heads skip samples.
-    let value;
-    for (let previous = index; previous >= 0; previous -= 1) {
-      if (cursor && previous === cursor.index) {
-        value = cursor.value;
-        break;
+  function heldSample(values, index, cursor) {
+    if (cursor && cursor.index === index - 1) return cursor.value;
+    // Viewport slices and hover events use separate cursors. Remember only
+    // the source index at each crossed block boundary, never a copy of the data.
+    const cached = samplePrefixes.get(values);
+    let blocks = cached?.length === values.length ? cached.blocks : null;
+    let head = index, cachedBoundary;
+    for (; head >= 0; head--) {
+      if (cursor && head === cursor.index) return cursor.value;
+      if (head !== index) {
+        const sample = values[head];
+        if (typeof sample !== 'string' || sample.trim() !== '.') break;
       }
-      const sample = values[previous];
-      if (typeof sample !== 'string' || sample.trim() !== '.') {
-        value = sample;
+      if (!blocks || head % DATA_BLOCK_SIZE) continue;
+      const mark = blocks[head / DATA_BLOCK_SIZE];
+      if (mark) {
+        cachedBoundary = head;
+        head = mark - 2;
         break;
       }
     }
+    const stop = cachedBoundary ?? head;
+    if (index - stop >= DATA_BLOCK_SIZE) {
+      if (!blocks) {
+        blocks = new Uint32Array(Math.ceil(values.length / DATA_BLOCK_SIZE));
+        samplePrefixes.set(values, { length: values.length, blocks });
+      }
+      // 0 = unvisited; 1 = a leading run with no prior sample.
+      blocks.fill(head + 2, Math.floor(stop / DATA_BLOCK_SIZE) + 1, Math.floor(index / DATA_BLOCK_SIZE) + 1);
+    }
+    return head < 0 ? undefined : values[head];
+  }
+
+  function sequenceValueAt(values, index, cursor) {
+    if (!isSampleSequence(values) || index < 0 || index >= values.length) return undefined;
+    const sample = values[index];
+    const value = typeof sample === 'string' && sample.trim() === '.'
+      ? heldSample(values, index, cursor) : sample;
     if (cursor) {
       cursor.index = index;
       cursor.value = value;
@@ -346,8 +520,11 @@
     const points = sparsePointData(signal);
     if (!points) return null;
     const scope = signal.scope;
+    // sparsePointData already sampled the left edge of every cycle. Look
+    // up the original series only when it supplies a separate label source.
+    const step = Number(scope.sampleStep ?? 1);
     const alternateSamples = isSampleSequence(scope.values) || isSampleSequence(scope.samples)
-      || (scope.sampleStep != null && Number(scope.sampleStep) !== 1);
+      || (step !== 1 && step !== scope.changePoints.sampleStep);
     const data = [];
     let wave = '';
     let previous;
@@ -391,6 +568,16 @@
     return head < 0 ? null : { token: wave[head], column: head };
   }
 
+  // Count '=' and '2'..'9' without invoking a regular expression per column.
+  function countDataRange(wave, start, end) {
+    let count = 0;
+    for (let i = start; i < end; i++) {
+      const code = wave.charCodeAt(i);
+      if (code === 61 || (code >= 50 && code <= 57)) count++;
+    }
+    return count;
+  }
+
   // Cache counts at block boundaries only. Scrolling doesn't need an object
   // for every data cell, and replacing a wave invalidates its old offsets.
   function countDataBefore(signal, wave, end) {
@@ -403,16 +590,12 @@
       count = index.counts[block];
       while (column + DATA_BLOCK_SIZE <= end) {
         const limit = column + DATA_BLOCK_SIZE;
-        // Avoid a regular expression call per column on the first distant jump.
-        for (; column < limit; column++) {
-          const code = wave.charCodeAt(column);
-          if (code === 61 || (code >= 50 && code <= 57)) count++; // '=' or '2'..'9'
-        }
+        count += countDataRange(wave, column, limit);
+        column = limit;
         index.counts.push(count);
       }
     }
-    for (; column < end; column++) if (DATA_TOKEN_RE.test(wave[column])) count++;
-    return count;
+    return count + countDataRange(wave, column, end);
   }
 
   function dataSlotAtColumn(signal, column) {
@@ -423,10 +606,10 @@
     return { col: head.column, dataIdx: countDataBefore(signal, wave, head.column) };
   }
 
-  function sliceWave(signal, start, end) {
+  function sliceWave(signal, start, end, previousIndices) {
     const fullWave = typeof signal.wave === 'string' ? signal.wave : '';
     let renderedWave = fullWave.slice(start, end);
-    const dataIndices = [];
+    let dataIndices;
     // WaveDrom needs the actual state in the first cell. A bare "|" makes
     // it start an unknown run, even if the original row was a clock or bus.
     const continuation = /^[.|]/.test(renderedWave) ? findContinuationSource(signal, fullWave, start) : null;
@@ -435,11 +618,18 @@
       renderedWave = continuation.token + renderedWave.slice(1);
     }
 
-    if (DATA_TOKEN_RE.test(renderedWave)) {
+    // A slice always consumes consecutive data slots, even with intervening
+    // logic or continuation cells. Adjacent buses can share this read-only
+    // index list for the current window without sharing their actual labels.
+    const count = countDataRange(renderedWave, 0, renderedWave.length);
+    if (count) {
       const continuesData = continuation && DATA_TOKEN_RE.test(continuation.token);
-      let index = countDataBefore(signal, fullWave, continuesData ? continuation.column : start);
-      for (let i = 0; i < renderedWave.length; i++) {
-        if (DATA_TOKEN_RE.test(renderedWave[i])) dataIndices.push(index++);
+      const first = countDataBefore(signal, fullWave, continuesData ? continuation.column : start);
+      if (previousIndices?.length === count && previousIndices[0] === first) {
+        dataIndices = Object.isFrozen(previousIndices) ? previousIndices : Object.freeze(previousIndices);
+      } else {
+        dataIndices = new Array(count);
+        for (let i = 0; i < count; i++) dataIndices[i] = first + i;
       }
     }
 
@@ -447,7 +637,7 @@
       fullWave: fullWave,
       wave: renderedWave,
       continuation: continuation,
-      dataIndices: dataIndices
+      dataIndices: dataIndices || []
     };
   }
 
@@ -484,10 +674,42 @@
     return lines;
   }
 
+  // At load time the row is still the exact result of JSON.parse. A string
+  // cannot contain a line break unless its JSON had an escape sequence.
+  function prepareDataLines(signal, rowText) {
+    if (!Array.isArray(signal.data) || !signal.wave) return;
+    if (!rowText.includes('\\')) dataLineCounts.set(signal.data, { wave: null, lines: 1 });
+    else usedDataLines(signal, signal.wave);
+  }
+
+  function windowSampleLabels(signal, slice, start) {
+    const { wave, continuation, dataIndices } = slice;
+    const scope = signal.scope;
+    if (!scope || !dataIndices.length) return null;
+    // A dense numeric import has one label per cycle. Keep the general
+    // sampler for held values, offsets into runs, tables and fractional steps.
+    if (!continuation && dataIndices.length === wave.length && !scope.tbl
+        && (scope.sampleStep == null || scope.sampleStep === 1) && !Array.isArray(scope)) {
+      const values = isSampleSequence(scope.values) ? scope.values : scope.samples;
+      if (isSampleSequence(values) && start + wave.length <= values.length) {
+        const labels = new Array(wave.length);
+        let i = 0;
+        for (; i < wave.length; i++) {
+          const value = values[start + i];
+          if (!Number.isFinite(value)) break;
+          labels[i] = String(value);
+        }
+        if (i === wave.length) return labels;
+      }
+    }
+    return dataLabelsFromScope(signal, wave, start, continuation);
+  }
+
   function sliceSignalObject(signal, start, end, rows) {
     const copy = Object.assign({}, signal);
     const sparse = sparsePointData(signal);
-    const waveSlice = sparse ? { fullWave: '', wave: '', dataIndices: [] } : sliceWave(signal, start, end);
+    const waveSlice = sparse ? { fullWave: '', wave: '', dataIndices: [] }
+      : sliceWave(signal, start, end, rows[rows.length - 1]?.dataIndices);
     if (signal.scope && typeof signal.scope === 'object' && !Array.isArray(signal.scope)
         && Array.isArray(signal.scope.samples)) {
       copy.scope = Object.assign({}, signal.scope);
@@ -499,19 +721,28 @@
       if (waveSlice.continuation && waveSlice.fullWave[start] === '|') copy._vwdLeadingGap = true;
     }
     if (typeof signal.node === 'string') {
-      copy.node = signal.node.slice(start, end);
+      // N waveform cells have N + 1 boundaries, including the rightmost one.
+      copy.node = signal.node.slice(start, end + 1);
     }
-    if (Array.isArray(signal.data) || typeof signal.data === 'string') {
-      if (Array.isArray(signal.data)) {
-        const count = usedDataLines(signal, waveSlice.fullWave);
-        if (count > 1) copy._vwdDataLineCount = count;
+    if (Array.isArray(signal.data)) {
+      const count = usedDataLines(signal, waveSlice.fullWave);
+      if (count > 1) copy._vwdDataLineCount = count;
+      const length = waveSlice.dataIndices.length;
+      const first = waveSlice.dataIndices[0] || 0;
+      copy.data = signal.data.slice(first, first + length);
+      if (copy.data.includes(undefined)) {
+        for (let i = 0; i < copy.data.length; i++) {
+          if (copy.data[i] === undefined) copy.data[i] = '';
+        }
       }
-      const dataValues = Array.isArray(signal.data) ? signal.data : normalizeDataValues(signal.data);
+      while (copy.data.length < length) copy.data.push('');
+    } else if (typeof signal.data === 'string') {
       copy.data = waveSlice.dataIndices.map(function (dataIndex) {
-        return dataValues[dataIndex] === undefined ? '' : dataValues[dataIndex];
+        const value = dataLabelAt(signal, dataIndex);
+        return value === undefined ? '' : value;
       });
     } else {
-      const generatedData = dataLabelsFromScope(signal, waveSlice.wave, start, waveSlice.continuation);
+      const generatedData = windowSampleLabels(signal, waveSlice, start);
       if (generatedData) copy.data = generatedData;
       // A slice beyond the sampled range must not re-read samples from column zero at render time.
       else if (start > 0 && signal.scope && DATA_TOKEN_RE.test(waveSlice.wave)) copy.data = [];
@@ -586,20 +817,18 @@
     return positions;
   }
 
-  function placeBoundaryNode(rows, position, nodeId, start, end) {
-    if (!position || end <= start) return false;
+  function placeBoundaryNode(rows, position, nodeId, start, end, aliases) {
     const row = rows[position.rowIndex];
-    const size = end - start;
-    const fromLeft = position.column < start;
-    let node = String(row.signal.node || '').padEnd(size, '.').slice(0, size);
-    for (let offset = 0; offset < size; offset += 1) {
-      const column = fromLeft ? offset : size - 1 - offset;
-      if (node[column] !== '.' && node[column] !== nodeId) continue;
-      node = node.slice(0, column) + nodeId + node.slice(column + 1);
-      row.signal.node = node;
-      return true;
+    const size = end - start + 1;
+    const column = position.column < start ? 0 : size - 1;
+    const node = String(row.signal.node || '').padEnd(size, '.');
+    // A WaveDrom node string has one slot per boundary. Sharing that
+    // position must never push a clipped endpoint into the visible data.
+    if (/[a-zA-Z0-9]/.test(node[column])) {
+      if (node[column] !== nodeId) aliases.set(nodeId, node[column]);
+    } else {
+      row.signal.node = node.slice(0, column) + nodeId + node.slice(column + 1);
     }
-    return false;
   }
 
   function sliceEdges(source, renderedSource, rows, start, end) {
@@ -609,36 +838,26 @@
     const edgeOptions = [];
     const edgeIndexes = [];
     const crossingEdges = [];
+    const aliases = new Map();
 
     source.edge.forEach(function (edge, index) {
       const endpoints = parseEdgeEndpoints(edge);
       const fromPosition = nodePositions.get(endpoints.from);
       const toPosition = nodePositions.get(endpoints.to);
-      const fromVisible = !!fromPosition
-        && fromPosition.column >= start
-        && fromPosition.column < end;
-      const toVisible = !!toPosition
-        && toPosition.column >= start
-        && toPosition.column < end;
-      const spansWindow = !!fromPosition && !!toPosition && (
-        (fromPosition.column < start && toPosition.column >= end)
-        || (toPosition.column < start && fromPosition.column >= end)
-      );
-      const intersectsWindow = fromVisible || toVisible || spansWindow;
-      let fromReady = fromVisible;
-      let toReady = toVisible;
-      if (intersectsWindow && !fromVisible) {
-        fromReady = placeBoundaryNode(rows, fromPosition, endpoints.from, start, end);
-      }
-      if (intersectsWindow && !toVisible) {
-        toReady = placeBoundaryNode(rows, toPosition, endpoints.to, start, end);
-      }
-      if (fromReady && toReady) {
-        edges.push(edge);
-        edgeIndexes.push(index);
-        if (Array.isArray(source.edgeOptions)) edgeOptions.push(source.edgeOptions[index] || null);
-      }
-      if (intersectsWindow && (!fromVisible || !toVisible)) {
+      if (!fromPosition || !toPosition || end <= start) return;
+      const left = Math.min(fromPosition.column, toPosition.column);
+      const right = Math.max(fromPosition.column, toPosition.column);
+      // Keep vertical edges on the boundary, but never fold an outside line
+      // back into the window just because one endpoint touches it.
+      if (left === right ? left < start || left > end : right <= start || left >= end) return;
+      const fromVisible = fromPosition.column >= start && fromPosition.column <= end;
+      const toVisible = toPosition.column >= start && toPosition.column <= end;
+      if (!fromVisible) placeBoundaryNode(rows, fromPosition, endpoints.from, start, end, aliases);
+      if (!toVisible) placeBoundaryNode(rows, toPosition, endpoints.to, start, end, aliases);
+      edges.push(edge);
+      edgeIndexes.push(index);
+      if (Array.isArray(source.edgeOptions)) edgeOptions.push(source.edgeOptions[index] || null);
+      if (!fromVisible || !toVisible) {
         crossingEdges.push({
           index: index,
           from: endpoints.from,
@@ -649,6 +868,7 @@
       }
     });
 
+    if (aliases.size) renderedSource._vwdBoundaryNodes = aliases;
     if (edges.length) renderedSource.edge = edges;
     else delete renderedSource.edge;
     if (edgeOptions.some(Boolean)) renderedSource.edgeOptions = edgeOptions;
@@ -656,12 +876,53 @@
     return { edgeIndexes: edgeIndexes, crossingEdges: crossingEdges };
   }
 
-  function adjustColumnNumbers(source, renderedSource, start) {
+  const markTokens = new WeakMap();
+
+  function windowMarks(section, key, start, end) {
+    const value = section[key];
+    if (Number.isFinite(value) || value === true) return Number(value) + start;
+    let marks = value;
+    if (typeof value === 'string') {
+      let cache = markTokens.get(section);
+      if (!cache) markTokens.set(section, cache = {});
+      if (cache[key]?.value !== value) cache[key] = { value, tokens: value.trim().split(/\s+/) };
+      marks = cache[key].tokens;
+    }
+    if (!Array.isArray(marks) || !marks.length) return value;
+    if (marks.length <= 2 && marks.every(mark => Number.isFinite(Number(mark)))) {
+      const first = Number(marks[0]) + start;
+      return marks.length === 1 ? first : [first, marks[1]];
+    }
+    // A short tail of explicit labels is still a list, never [start, step].
+    const visible = marks.slice(start, end);
+    while (visible.length < 3) visible.push('');
+    return visible;
+  }
+
+  function adjustColumnNumbers(source, renderedSource, start, end, rows) {
+    // Slices share a source column. Only a uniform period gives that column
+    // a common cycle number. Mixed periods still need marks for the widest lane.
+    let period, span = 0, regular = !source.config?.hbounds;
+    for (const row of rows) {
+      if (!row.fullWave && !row.wave) continue;
+      const p = Number(row.signal.period ?? 1);
+      if (!(p > 0 && Number.isSafeInteger(p * 2)) || Number(row.signal.phase)
+          || /[<>]/.test(row.wave)) {
+        regular = false;
+        break;
+      }
+      if (period == null) period = p;
+      else if (period !== p) period = 1;
+      span = Math.max(span, row.wave.length * p);
+    }
+    const origin = regular ? start * (period || 1) : start;
+    if (!regular || !span) span = end - start;
+    renderedSource._vwdAxis = { origin, span: regular ? span : null };
     for (const key of ['head', 'foot']) {
       if (!isSignalObject(source[key])) continue;
       const section = Object.assign({}, source[key]);
-      if (Number.isFinite(section.tick)) section.tick += start;
-      if (Number.isFinite(section.tock)) section.tock += start;
+      if (section.tick != null) section.tick = windowMarks(source[key], 'tick', Math.ceil(origin), Math.floor(origin + span) + 1);
+      if (section.tock != null) section.tock = windowMarks(source[key], 'tock', Math.floor(origin), Math.ceil(origin + span - 0.5));
       renderedSource[key] = section;
     }
   }
@@ -679,7 +940,7 @@
     const renderedSource = Object.assign({}, source);
 
     renderedSource.signal = sliceSignalList(source && source.signal, start, end, rows);
-    adjustColumnNumbers(source || {}, renderedSource, start);
+    adjustColumnNumbers(source || {}, renderedSource, start, end, rows);
     const edgeMeta = sliceEdges(source || {}, renderedSource, rows, start, end);
 
     return {
@@ -702,7 +963,7 @@
         // Avoid even assembling a large response buffer on the UI thread.
         if (data.url) {
           const response = await fetch(data.url, {
-            cache: 'no-store', mode: 'same-origin', headers: { Accept: documentMediaType }
+            cache: 'no-store', mode: 'same-origin', headers: documentHeaders
           });
           if (!response.ok) return self.postMessage(null);
           data.response = await readDocumentResponse(response);
@@ -724,13 +985,18 @@
     compactPreview,
     createPreviewWorker,
     documentMediaType,
+    documentHeaders,
     readDocumentResponse,
     sparsePointData: sparsePointData,
     sparseMotionColumn: sparseMotionColumn,
     sparseWaveSlice: sparseWaveSlice,
     scopeDataLabel: scopeDataLabel,
+    formatScopeLabel,
     dataLabelsFromScope: dataLabelsFromScope,
     dataSlotAtColumn: dataSlotAtColumn,
+    dataLabelAt,
+    prepareDataLines,
+    countDataBefore,
     scopeValueAtColumn: scopeValueAtColumn,
     collectDataSlots: collectDataSlots,
     parameterToken: parameterToken,

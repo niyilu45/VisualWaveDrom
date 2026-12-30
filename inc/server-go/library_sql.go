@@ -34,7 +34,8 @@ func libraryLocation(reference string) (file, prefix string) {
 // bound separately; the namespace is a SHA-256 identifier, never user SQL.
 type libraryDB struct {
 	*sql.DB
-	prefix string
+	prefix   string
+	draftDir string
 }
 
 func librarySQL(query, prefix string) string {
@@ -58,7 +59,8 @@ func (db *libraryDB) QueryRow(query string, args ...any) *sql.Row {
 
 type libraryTx struct {
 	*sql.Tx
-	prefix string
+	prefix   string
+	draftDir string
 }
 
 type libraryRowReader interface {
@@ -67,13 +69,15 @@ type libraryRowReader interface {
 
 // Keep metadata and chunks on the same snapshot without taking the
 // immediate write lock used by Begin.
-func (db *libraryDB) beginRead(withContent bool) (*libraryTx, error) {
+func (db *libraryDB) beginRead(ctx context.Context, withContent bool) (*libraryTx, error) {
 	if withContent && db.prefix != "" && runtime.GOOS == "linux" {
 		// Avoid per-page reads on WSL mounted drives. Only this draft
 		// connection is mapped; SQLite can fall back to ordinary reads.
 		_, _ = db.Exec("PRAGMA main.mmap_size=1073741824")
 	}
-	tx, err := db.DB.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	// A cancelled HTTP read should release its result rows and snapshot, even
+	// when it is still assembling a document from thousands of chunks.
+	tx, err := db.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +89,7 @@ func (db *libraryDB) Begin() (*libraryTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &libraryTx{Tx: tx, prefix: db.prefix}, nil
+	return &libraryTx{Tx: tx, prefix: db.prefix, draftDir: db.draftDir}, nil
 }
 
 func (tx *libraryTx) Exec(query string, args ...any) (sql.Result, error) {

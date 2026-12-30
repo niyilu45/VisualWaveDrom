@@ -116,9 +116,26 @@
     const presetState = document.getElementById('wave-collection-preset-state');
     const variablesHost = document.getElementById('wave-collection-vars');
     const resultsHost = document.getElementById('wave-collection-results');
+    const resultsGroup = resultsHost.closest('fieldset.wave-collection-section');
+    const pendingPreviews = new Map();
+    const mountedSingles = new Map();
+    let hasDeferredSingles = false;
+    const previewObserver = resultsGroup && typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver((changes) => {
+        for (const change of changes) {
+          if (change.isIntersecting) mountPendingPreview(change.target);
+        }
+      }, { root: resultsHost, rootMargin: '860px 0px' })
+      : null;
     const resultSummary = document.getElementById('wave-collection-result-summary');
     const hint = document.getElementById('wave-collection-hint');
     const footerProgress = document.getElementById('wave-collection-import-progress');
+    const progressDetail = document.getElementById('wave-collection-progress-detail');
+    const progressElapsed = document.getElementById('wave-collection-progress-elapsed');
+    let progressScrolled = false;
+    progressDetail?.addEventListener('scroll', () => {
+      progressScrolled = progressDetail.scrollTop !== 0;
+    });
     const cancelButton = document.getElementById('wave-collection-cancel');
     const savePresetButton = document.getElementById('wave-collection-save-preset');
     const searchButton = document.getElementById('wave-collection-search');
@@ -133,6 +150,8 @@
     let importCancellationAllowed = false;
     let parsedPreset = null;
     let originalPresetPath = '';
+    // The editor belongs to the last loaded file, not an unconfirmed path in the input.
+    let loadedPresetPath = '';
     let searchResult = null;
     let editorParseTimer = 0;
     let progressTimer = 0;
@@ -176,10 +195,25 @@
       hint.classList.toggle('is-info', !!message && !isError);
     }
 
-    function setFooterProgress(message, isError) {
+    function setFooterProgress(message, isError, seconds) {
       if (!footerProgress) return;
       const text = String(message || '');
-      footerProgress.textContent = text;
+      const elapsed = Number.isFinite(seconds) ? '已等待 ' + seconds + ' 秒' : '';
+      if (progressDetail && progressElapsed) {
+        // A timer tick must not reset the user's scroll in a long formula name.
+        if (progressDetail.textContent !== text) {
+          progressDetail.textContent = text;
+          // Writing scrollTop forces layout of the whole dialog, even at zero.
+          if (progressScrolled) {
+            progressDetail.scrollTop = 0;
+            progressScrolled = false;
+          }
+        }
+        progressElapsed.textContent = elapsed;
+        progressElapsed.hidden = !elapsed;
+      } else {
+        footerProgress.textContent = elapsed ? text + '，' + elapsed : text;
+      }
       footerProgress.hidden = !text;
       footerProgress.classList.toggle('is-error', !!text && !!isError);
     }
@@ -254,7 +288,9 @@
       if (Number(state.failedFiles || 0) > 0) {
         message += '，失败 ' + Number(state.failedFiles) + ' 个文件';
       }
-      if (state.phase === 'formula') {
+      if (state.phase === 'receiving') {
+        message += '，正在接收信号 ' + state.received + '/' + state.expected;
+      } else if (state.phase === 'formula') {
         const formulaIndex = Math.max(0, Number(state.formulaIndex || 0));
         const totalFormulas = Math.max(0, Number(state.totalFormulas || 0));
         const action = state.formulaStage === 'preparing'
@@ -273,8 +309,7 @@
         };
         message += '，' + (applyMessages[state.applyStage] || '正在写入并保存当前波形图');
       }
-      message += '，已等待 ' + seconds + ' 秒';
-      setFooterProgress(message, false);
+      setFooterProgress(message, false, seconds);
     }
 
     function renderProgress() {
@@ -284,10 +319,8 @@
         renderImportProgress(seconds);
         return;
       }
-      const message = progressMessage
-        + (seconds ? '（已等待 ' + seconds + ' 秒，程序仍在处理）' : '');
-      if (busyAction === 'import') setFooterProgress(message, false);
-      else setHint(message, false);
+      if (busyAction === 'import') setFooterProgress(progressMessage, false, seconds);
+      else setHint(progressMessage + (seconds ? '（已等待 ' + seconds + ' 秒，程序仍在处理）' : ''), false);
     }
 
     function stopImportProgressPolling() {
@@ -368,7 +401,9 @@
     }
 
     function getPresetEditorValue() {
-      return presetCodeEditor ? presetCodeEditor.getValue() : presetEditor.value;
+      // Both setPresetEditorValue and the CodeMirror change handler update
+      // this mirror. Do not concatenate thousands of lines per status check.
+      return presetEditor.value;
     }
 
     function scanJsonStringEnd(text, start) {
@@ -413,9 +448,9 @@
       return index;
     }
 
-    function lineNumberAt(text, position) {
-      let line = 1;
-      for (let index = 0; index < position; index += 1) {
+    function lineNumberAt(text, position, previous) {
+      let line = previous?.line ?? 1;
+      for (let index = previous?.start ?? 0; index < position; index += 1) {
         if (text[index] === '\n') line += 1;
       }
       return line;
@@ -444,7 +479,8 @@
               if (text[index] === ']') return ranges;
               const start = index;
               const end = scanJsonValueEnd(text, index);
-              ranges.push({ start, end, line: lineNumberAt(text, start) });
+              // Paths are scanned in order; count only the lines since the previous path.
+              ranges.push({ start, end, line: lineNumberAt(text, start, ranges.at(-1)) });
               index = skipJsonWhitespace(text, end);
               if (text[index] === ',') {
                 index += 1;
@@ -644,9 +680,8 @@
       return indexed;
     }
 
-    function renderPresetNavigationSearchStates(payload) {
+    function renderPresetNavigationSearchStates(entries) {
       if (!presetNavigation) return;
-      const entries = searchEntriesBySourceIndex(payload);
       presetNavigation.querySelectorAll('.wave-collection-preset-nav-item').forEach((button) => {
         const previous = button.querySelector('.wave-collection-preset-nav-status');
         if (previous) previous.remove();
@@ -669,9 +704,9 @@
     }
 
     function renderPresetNavigation(preset, text) {
+      presetNavigationRanges = preset ? findPresetPathObjectRanges(String(text || '')) : [];
       if (!presetNavigation) return;
       const paths = preset && Array.isArray(preset.paths) ? preset.paths : [];
-      presetNavigationRanges = preset ? findPresetPathObjectRanges(String(text || '')) : [];
       presetNavigation.innerHTML = '';
       if (!paths.length) {
         const empty = document.createElement('div');
@@ -707,7 +742,6 @@
         fragment.appendChild(button);
       });
       presetNavigation.appendChild(fragment);
-      renderPresetNavigationSearchStates(searchResult);
       if (activePresetNavigationIndex >= paths.length) activePresetNavigationIndex = -1;
       setActivePresetNavigation(activePresetNavigationIndex);
     }
@@ -721,10 +755,6 @@
       if (pathIndex !== activePresetNavigationIndex) {
         setActivePresetNavigation(pathIndex);
       }
-    }
-
-    function findPresetPathObjectLines(text) {
-      return findPresetPathObjectRanges(text).map((range) => range.line);
     }
 
     function findJsonObjectKeyLine(text, range, expectedKey) {
@@ -837,39 +867,37 @@
 
     function clearSearchMarkers() {
       if (presetCodeEditor) presetCodeEditor.clearGutter(SEARCH_GUTTER);
-      renderPresetNavigationSearchStates(null);
+      renderPresetNavigationSearchStates(new Map());
     }
 
     function renderSearchMarkers(payload) {
-      clearSearchMarkers();
-      renderPresetNavigationSearchStates(payload);
+      const entries = searchEntriesBySourceIndex(payload);
+      renderPresetNavigationSearchStates(entries);
       if (!presetCodeEditor) return;
-      const lines = findPresetPathObjectLines(getPresetEditorValue());
-      const entries = Array.from(searchEntriesBySourceIndex(payload).values());
       const markersByLine = new Map();
-      entries.forEach((entry, fallbackIndex) => {
-        const entryIndex = Number.isInteger(Number(entry.index))
-          ? Number(entry.index)
-          : fallbackIndex;
-        const lineNumber = lines[entryIndex];
+      entries.forEach((entry, index) => {
+        const lineNumber = presetNavigationRanges[index]?.line;
         if (!lineNumber) return;
         const statusInfo = searchEntryStatus(entry);
         if (!statusInfo) return;
         if (!markersByLine.has(lineNumber)) markersByLine.set(lineNumber, []);
         markersByLine.get(lineNumber).push(statusInfo);
       });
-      markersByLine.forEach((items, lineNumber) => {
-        const marker = document.createElement('span');
-        marker.className = 'wave-collection-search-markers';
-        marker.title = items.map((item) => item.label).join('；');
-        marker.setAttribute('aria-label', marker.title);
-        items.forEach((item) => {
-          const symbol = document.createElement('span');
-          symbol.className = 'wave-collection-search-marker is-' + item.state;
-          symbol.textContent = item.symbol;
-          marker.appendChild(symbol);
+      presetCodeEditor.operation(() => {
+        presetCodeEditor.clearGutter(SEARCH_GUTTER);
+        markersByLine.forEach((items, lineNumber) => {
+          const marker = document.createElement('span');
+          marker.className = 'wave-collection-search-markers';
+          marker.title = items.map((item) => item.label).join('；');
+          marker.setAttribute('aria-label', marker.title);
+          items.forEach((item) => {
+            const symbol = document.createElement('span');
+            symbol.className = 'wave-collection-search-marker is-' + item.state;
+            symbol.textContent = item.symbol;
+            marker.appendChild(symbol);
+          });
+          presetCodeEditor.setGutterMarker(lineNumber - 1, SEARCH_GUTTER, marker);
         });
-        presetCodeEditor.setGutterMarker(lineNumber - 1, SEARCH_GUTTER, marker);
       });
     }
 
@@ -878,8 +906,9 @@
       const keepHistory = !!(options && options.keepHistory);
       clearSearchMarkers();
       clearJsonErrorMarker();
+      if (presetEditor.value === text) return;
       presetEditor.value = text;
-      if (!presetCodeEditor || presetCodeEditor.getValue() === text) return;
+      if (!presetCodeEditor) return;
       syncingPresetCodeEditor = true;
       try {
         presetCodeEditor.setValue(text);
@@ -889,7 +918,8 @@
       }
     }
 
-    let waveStateKey = '', hasWaveState = false, opening = false;
+    let waveStateKey = '', hasWaveState = false, pendingOpen = null;
+    let observedWaveState = null;
 
     function normalizeRememberedState(value) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -909,11 +939,13 @@
     }
 
     function readRememberedState() {
+      observedWaveState = null;
+      hasWaveState = false;
       try {
         const storage = window.localStorage;
-        const scoped = waveStateKey && storage.getItem(waveStateKey);
-        hasWaveState = !!scoped;
-        const raw = scoped || storage.getItem(LAST_IMPORT_STORAGE_KEY) || storage.getItem(LAST_STATE_STORAGE_KEY);
+        if (waveStateKey) observedWaveState = storage.getItem(waveStateKey);
+        hasWaveState = !!observedWaveState;
+        const raw = observedWaveState || storage.getItem(LAST_IMPORT_STORAGE_KEY) || storage.getItem(LAST_STATE_STORAGE_KEY);
         if (!raw) return null;
         return normalizeRememberedState(JSON.parse(raw));
       } catch (error) {
@@ -922,10 +954,9 @@
       }
     }
 
-    async function postRememberedUse(action, details) {
+    async function postRememberedUse(action, details, controller = new AbortController()) {
       const [libraryId, waveId] = openedContextToken.split('\u0000');
       if (!libraryId || !waveId) return {};
-      const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);
       try {
         return await post(action, { libraryId, waveId, ...details }, { signal: controller.signal });
@@ -956,7 +987,7 @@
       const state = {
         rootPath: String(rootPathInput.value || '').trim(),
         presetSearchPath: String(presetSearchPathInput.value || '').trim(),
-        presetPath: String(presetPathInput.value || '').trim(),
+        presetPath: loadedPresetPath,
         originalPresetPath: String(originalPresetPath || '').trim(),
         discoveredPresetRelativePath: selectedDiscoveredPreset
           ? selectedDiscoveredPreset.relativePath
@@ -967,10 +998,19 @@
       try {
         const storage = window.localStorage, serialized = JSON.stringify(state);
         if (reason === 'import-complete') storage.setItem(LAST_IMPORT_STORAGE_KEY, serialized);
-        if (waveStateKey && (hasWaveState || reason === 'import-complete'
-            || /^(preset-loaded|preset-discovered-loaded|preset-browser-loaded)$/.test(reason))) {
-          storage.setItem(waveStateKey, serialized);
-          hasWaveState = true;
+        const explicit = reason === 'import-complete' || reason === 'preset-saved'
+          || /^(preset-loaded|preset-discovered-loaded|preset-browser-loaded)$/.test(reason);
+        if (waveStateKey && (hasWaveState || explicit)) {
+          // The chart and scope can both have this dialog open. A delayed
+          // draft or close from the older dialog must not undo a newer import.
+          const current = storage.getItem(waveStateKey);
+          if (explicit || current === observedWaveState) {
+            if (current !== serialized) storage.setItem(waveStateKey, serialized);
+            observedWaveState = serialized;
+            hasWaveState = true;
+          } else {
+            debug({ phase: 'state-save-skipped', reason, newerState: true });
+          }
         }
         debug({
           phase: 'state-saved',
@@ -1015,8 +1055,8 @@
       }
       rootPathInput.value = state.rootPath;
       presetSearchPathInput.value = state.presetSearchPath || DEFAULT_PRESET_SEARCH_PATH;
-      presetPathInput.value = state.presetPath;
-      originalPresetPath = state.originalPresetPath;
+      setLoadedPresetPath(state.originalPresetPath,
+        state.discoveredPresetRelativePath || state.originalPresetPath || state.presetPath);
       selectedDiscoveredPreset = state.discoveredPresetRelativePath
         ? {
           searchPath: presetSearchPathInput.value,
@@ -1024,7 +1064,7 @@
         }
         : null;
       if (selectedBrowserPresetFile
-          && selectedBrowserPresetFile.name !== state.presetPath) {
+          && selectedBrowserPresetFile.name !== loadedPresetPath) {
         selectedBrowserPresetFile = null;
       }
       variableValues.clear();
@@ -1115,17 +1155,94 @@
       return presetCodeEditor;
     }
 
+    async function readImportRows(response, count, signal) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let result, complete = false;
+      const fragments = [];
+      let deadline = progressNow() + 8, nextReport = 0;
+      try {
+        if (!Number.isSafeInteger(count) || count < 1) throw new Error('Invalid import count');
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (signal?.aborted) throw new DOMException('导入已取消', 'AbortError');
+          const chunk = decoder.decode(value, { stream: !done });
+          let start = 0, end;
+          while ((end = chunk.indexOf('\n', start)) >= 0) {
+            fragments.push(chunk.slice(start, end));
+            const line = fragments.join('');
+            fragments.length = 0;
+            start = end + 1;
+            if (!result) {
+              if (!line.endsWith(',"updates":[')) throw new Error('Invalid import header');
+              result = JSON.parse(line + ']}');
+              // The server has finished parsing. Late polling results should
+              // no longer overwrite the progress of the transfer.
+              stopImportProgressPolling();
+              importProgressState = Object.assign({}, importProgressState, result.progress, {
+                phase: 'receiving', received: 0, expected: count
+              });
+              renderProgress();
+              nextReport = progressNow() + 100;
+            } else if (complete) {
+              throw new Error('Unexpected data after import');
+            } else if (line === ']}') {
+              complete = true;
+            } else {
+              const index = result.updates.length;
+              if (index >= count || (index && line[0] !== ',')) throw new Error('Unexpected import row');
+              result.updates.push(JSON.parse(index ? line.slice(1) : line));
+            }
+            // A buffered stream can resolve reads without ever yielding a frame.
+            const now = progressNow();
+            if (now >= deadline) {
+              if (now >= nextReport && importProgressState?.phase === 'receiving') {
+                importProgressState.received = result.updates.length;
+                renderProgress();
+                nextReport = now + 100;
+              }
+              await new Promise(resolve => setTimeout(resolve, 0));
+              if (signal?.aborted) throw new DOMException('导入已取消', 'AbortError');
+              deadline = progressNow() + 8;
+            }
+          }
+          if (start < chunk.length) fragments.push(chunk.slice(start));
+          if (done) break;
+        }
+        if (!complete || fragments.length || result.updates.length !== count) {
+          throw new Error('Incomplete import');
+        }
+        return result;
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
     async function post(action, payload, options) {
+      const headers = { 'Content-Type': 'application/json' };
+      const stream = action === 'import' && typeof TextDecoder === 'function'
+        && typeof ReadableStream === 'function';
+      if (stream) headers['X-VWD-Import-Rows'] = '1';
       const response = await fetch('/api/import-wave-collection', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(Object.assign({ action }, payload || {})),
         signal: options && options.signal ? options.signal : undefined
       });
       let result = null;
       try {
-        result = await response.json();
-      } catch (_error) {
+        const count = stream && response.ok && response.headers.get('X-VWD-Import-Rows');
+        result = count && response.body?.getReader
+          ? await readImportRows(response, Number(count), options?.signal)
+          : await response.json();
+      } catch (error) {
+        if (options?.signal?.aborted || error.name === 'AbortError') throw error;
+        if (response.ok && action === 'import') {
+          throw new Error('导入响应不完整或无法解析，未写入波形，请重新导入');
+        }
         // The status text below is more useful than a JSON parsing error.
       }
       if (!response.ok) {
@@ -1142,7 +1259,96 @@
       return result || {};
     }
 
+    function clearPendingPreviews() {
+      previewObserver?.disconnect();
+      pendingPreviews.clear();
+      mountedSingles.clear();
+      hasDeferredSingles = false;
+    }
+
+    function mountPendingPreview(row) {
+      const mount = pendingPreviews.get(row);
+      if (!mount) return;
+      if (row.classList.contains('is-pending-single')) {
+        mountedSingles.set(row, { mount, text: row.textContent });
+      } else {
+        previewObserver.unobserve(row);
+        row.classList.remove('is-pending-table');
+      }
+      pendingPreviews.delete(row);
+      mount();
+    }
+
+    // Scroll events precede paint; IntersectionObserver alone can leave a
+    // one-frame gap after a large scrollbar jump. Rows can have unequal heights.
+    function updateSingleWindow() {
+      if (!hasDeferredSingles) return;
+      const bounds = resultsHost.getBoundingClientRect();
+      if (!bounds.height) return;
+      const rows = resultsHost.children;
+      const margin = 860;
+      let first = 0;
+      let end = rows.length;
+      while (first < end) {
+        const mid = (first + end) >> 1;
+        if (rows[mid].getBoundingClientRect().bottom < bounds.top - margin) first = mid + 1;
+        else end = mid;
+      }
+      const near = [];
+      const center = (bounds.top + bounds.bottom) / 2;
+      let anchor = null;
+      for (let i = first; i < rows.length; i++) {
+        const row = rows[i];
+        const box = row.getBoundingClientRect();
+        if (box.top > bounds.bottom + margin) break;
+        if (box.top <= center && box.bottom > center) anchor = { row, top: box.top };
+        if (pendingPreviews.has(row) && row.classList.contains('is-pending-single')) near.push(row);
+      }
+      // Read all positions before modifying the DOM. Keep extra space for a
+      // direction change and never discard a focused control or selected text.
+      const far = [];
+      const selection = window.getSelection();
+      for (const row of mountedSingles.keys()) {
+        const box = row.getBoundingClientRect();
+        if (box.bottom >= bounds.top - margin * 2 && box.top <= bounds.bottom + margin * 2) continue;
+        if (row.contains(document.activeElement) || (selection && !selection.isCollapsed && selection.containsNode(row, true))) continue;
+        far.push(row);
+      }
+      if (!near.length && !far.length) return;
+      const atEnd = resultsHost.scrollHeight - resultsHost.clientHeight - resultsHost.scrollTop <= 1;
+      for (const row of far) {
+        const { mount, text } = mountedSingles.get(row);
+        mountedSingles.delete(row);
+        row.className = 'wave-collection-result has-single-preview is-pending-single';
+        row.textContent = text;
+        pendingPreviews.set(row, mount);
+      }
+      const jumping = anchor && near.includes(anchor.row);
+      near.forEach(mountPendingPreview);
+      // Only compensate large jumps into unmounted rows. A wrapped path
+      // can add extra lines above the requested row on a narrow screen.
+      if (atEnd) {
+        resultsHost.scrollTop = resultsHost.scrollHeight;
+      } else if (jumping) {
+        const delta = anchor.row.getBoundingClientRect().top - anchor.top;
+        if (Math.abs(delta) >= 1) resultsHost.scrollTop += delta;
+      }
+    }
+    resultsHost.addEventListener('scroll', updateSingleWindow, { passive: true });
+    if (window.ResizeObserver) new ResizeObserver(updateSingleWindow).observe(resultsHost);
+
+    // Prepare the next preview before the browser resolves the Tab destination,
+    // including jumps across unmatched files with no focusable controls.
+    resultsHost.addEventListener('keydown', (event) => {
+      if (event.key !== 'Tab' || !pendingPreviews.size) return;
+      const step = event.shiftKey ? 'previousElementSibling' : 'nextElementSibling';
+      let row = event.target.closest('.wave-collection-result')?.[step];
+      while (row && !pendingPreviews.has(row) && !row.querySelector('input, button, select')) row = row[step];
+      if (row) mountPendingPreview(row);
+    });
+
     function setEmptyResults(message) {
+      clearPendingPreviews();
       resultsHost.innerHTML = '';
       const empty = document.createElement('div');
       empty.className = 'modal-empty-state';
@@ -1160,6 +1366,7 @@
     function updateDiscoveredPresetSelection() {
       presetDiscoveryHost.querySelectorAll('[data-preset-relative-path]').forEach((button) => {
         const selected = !!selectedDiscoveredPreset
+          && presetPathInput.value.trim() === loadedPresetPath
           && button.dataset.presetRelativePath === selectedDiscoveredPreset.relativePath;
         button.classList.toggle('is-selected', selected);
         button.setAttribute('aria-pressed', String(selected));
@@ -1272,10 +1479,17 @@
     function invalidateSearch(reason) {
       if (searchResult) {
         debug({ phase: 'search-invalidated', reason: reason || 'changed' });
+        searchResult = null;
+        if (parsedPreset && (formulaDiagnostics.size || multiWaveDiagnostics.size)
+            && (reason === 'root-path-change' || reason === 'root-selected' || reason === 'variable-change')) {
+          // File matches expired, but the editor can still diagnose formulas without them.
+          refreshPresetDiagnostics(parsedPreset, null);
+          renderSearchMarkers(null);
+        } else {
+          clearSearchMarkers();
+        }
       }
-      searchResult = null;
       singlePreviewStates.clear();
-      clearSearchMarkers();
       setEmptyResults('预设、目录或变量已变化，请重新搜索');
       updateButtons();
     }
@@ -1737,12 +1951,36 @@
         && Array.isArray(entry.matches) && entry.matches.length > 0;
     }
 
+    function setLoadedPresetPath(path, display = path) {
+      originalPresetPath = path;
+      loadedPresetPath = display;
+      presetPathInput.value = display;
+      manualSavePathMode = false;
+    }
+
+    function presetPathPending() {
+      const path = presetPathInput.value.trim();
+      return !!path && path !== loadedPresetPath;
+    }
+
+    function collectionPresetKey() {
+      // Editing the JSON, changing variables or switching data folders does not
+      // change ownership. Keep the local directory out of the shared wave file.
+      let path = originalPresetPath || loadedPresetPath;
+      if (!path) return 'inline';
+      if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) path = path.replace(/\\/g, '/').toLowerCase();
+      return path.split('/').pop() + '#' + window.VisualWaveDromFormula.stableHash(path);
+    }
+
     function formulaSignalNames(preset, payload) {
       const names = new Set();
       const arrayMembers = new Map();
       if (typeof settings.getFormulaSignals === 'function') {
         try {
+          const presetKey = collectionPresetKey();
           (settings.getFormulaSignals() || []).forEach((signal) => {
+            // This search's actual outputs are added below, including I/Q and array members.
+            if (signal?.scope?.importPreset === presetKey) return;
             const name = String(signal?.name || '').trim();
             if (!name) return;
             names.add(name);
@@ -1844,6 +2082,12 @@
       entries.forEach((entry) => {
         const original = preset.paths[entrySourceIndex(entry)];
         if (!original) return;
+        // Only derived rules need rewritten expressions. File rules can
+        // share their original (potentially wide) column definitions.
+        if (!presetPathFormula(original) && !presetPathMultiWave(original)) {
+          paths[entry.index] = original;
+          return;
+        }
         const copy = JSON.parse(JSON.stringify(original));
         copy.usrGen.name = String(entry.name || copy.usrGen.name || '');
         const resolve = (name) => {
@@ -1874,10 +2118,19 @@
       return Object.assign({}, preset, { paths });
     }
 
-    function refreshFormulaDiagnostics(preset, payload) {
-      preset = collectionAnalysisPreset(preset, payload);
+    function refreshPresetDiagnostics(preset, payload) {
       formulaDiagnostics = new Map();
       multiWaveDiagnostics = new Map();
+      const hasFormulas = preset.paths.some(presetPathFormula);
+      const hasMultiWaves = preset.paths.some(presetPathMultiWave);
+      if (!hasFormulas && !hasMultiWaves) return;
+      const expanded = collectionAnalysisPreset(preset, payload);
+      const names = formulaSignalNames(expanded, payload);
+      if (hasFormulas) refreshFormulaDiagnostics(expanded, names);
+      if (hasMultiWaves) refreshMultiWaveDiagnostics(expanded, names);
+    }
+
+    function refreshFormulaDiagnostics(preset, signalNames) {
       const formulaEngine = window.VisualWaveDromFormula;
       const definitions = [];
       (preset && Array.isArray(preset.paths) ? preset.paths : []).forEach((entry, index) => {
@@ -1905,10 +2158,7 @@
         });
         return formulaDiagnostics;
       }
-      const analysis = formulaEngine.analyzeDefinitions(
-        definitions,
-        formulaSignalNames(preset, payload)
-      );
+      const analysis = formulaEngine.analyzeDefinitions(definitions, signalNames);
       analysis.items.forEach((item) => {
         const index = Number(item.id);
         const entry = preset.paths[index];
@@ -1920,6 +2170,7 @@
         const errors = Array.from(new Set(structureErrors.concat(item.errors || [])));
         formulaDiagnostics.set(index, Object.assign({}, item, {
           index,
+          dly: entry.usrGen.dly || 0,
           valid: errors.length === 0,
           errors,
           error: errors.join('；')
@@ -1934,10 +2185,8 @@
       return formulaDiagnostics;
     }
 
-    function refreshMultiWaveDiagnostics(preset, payload) {
-      preset = collectionAnalysisPreset(preset, payload);
-      multiWaveDiagnostics = new Map();
-      const knownNames = new Set(formulaSignalNames(preset, payload));
+    function refreshMultiWaveDiagnostics(preset, signalNames) {
+      const knownNames = new Set(signalNames);
       formulaDiagnostics.forEach((diagnostic) => {
         if (diagnostic.valid && diagnostic.name) knownNames.add(String(diagnostic.name));
       });
@@ -1953,6 +2202,7 @@
         multiWaveDiagnostics.set(index, {
           index,
           name,
+          dly: entry.usrGen.dly || 0,
           sources: sources.slice(),
           scales: entry.usrGen.multiWaveScales || {},
           valid: errors.length === 0,
@@ -1964,39 +2214,8 @@
 
     function decorateFormulaSearchResult(payload, preset) {
       if (!payload || typeof payload !== 'object') return payload;
-      refreshFormulaDiagnostics(preset, payload);
-      refreshMultiWaveDiagnostics(preset, payload);
-      const indexed = new Map();
-      (Array.isArray(payload.entries) ? payload.entries : []).forEach((entry, fallbackIndex) => {
-        const parsedIndex = Number(entry && entry.index);
-        indexed.set(Number.isInteger(parsedIndex) ? parsedIndex : fallbackIndex, entry);
-      });
-      formulaDiagnostics.forEach((diagnostic, index) => {
-        const existing = indexed.get(index) || {};
-        indexed.set(index, Object.assign({}, existing, {
-          index,
-          name: diagnostic.name,
-          importMode: 'formula',
-          formula: diagnostic.formula,
-          outputNames: diagnostic.name ? [diagnostic.name] : [],
-          matches: [],
-          status: diagnostic.valid ? 'formula-ready' : 'formula-error',
-          message: diagnostic.error || ''
-        }));
-      });
-      multiWaveDiagnostics.forEach((diagnostic, index) => {
-        const existing = indexed.get(index) || {};
-        indexed.set(index, Object.assign({}, existing, {
-          index,
-          name: diagnostic.name,
-          importMode: 'multi-wave',
-          multiWave: diagnostic.sources,
-          outputNames: diagnostic.name ? [diagnostic.name] : [],
-          matches: [],
-          status: diagnostic.valid ? 'multi-wave-ready' : 'multi-wave-error',
-          message: diagnostic.error || ''
-        }));
-      });
+      refreshPresetDiagnostics(preset, payload);
+      const indexed = searchEntriesByIndex(payload);
       payload.entries = Array.from(indexed.values()).sort((left, right) =>
         Number(left.index) - Number(right.index));
       payload.formulaCount = Array.from(formulaDiagnostics.values())
@@ -2019,8 +2238,7 @@
           : '';
         const nextVariables = nextPreset.vars.join('\u0000');
         parsedPreset = nextPreset;
-        refreshFormulaDiagnostics(nextPreset, searchResult);
-        refreshMultiWaveDiagnostics(nextPreset, searchResult);
+        refreshPresetDiagnostics(nextPreset, searchResult);
         presetState.textContent = '从预设模板自动识别 ' + nextPreset.vars.length + ' 个变量，'
           + nextPreset.paths.length + ' 条搜索规则';
         if (previousVariables !== nextVariables || !variablesHost.childElementCount) {
@@ -2055,17 +2273,13 @@
       const merged = mergeGeneratedPresetWithFormulas(value, sourcePreset || parsedPreset);
       const normalized = validatePresetShape(merged);
       parsedPreset = normalized;
-      refreshFormulaDiagnostics(normalized, searchResult);
-      refreshMultiWaveDiagnostics(normalized, searchResult);
       setPresetEditorValue(JSON.stringify(normalized, null, 2), { keepHistory: true });
       presetState.textContent = '从预设模板自动识别 ' + normalized.vars.length + ' 个变量，'
         + normalized.paths.length + ' 条搜索规则；autoGen 已更新';
       if (searchResult) searchResult.preset = normalized;
       renderVariables(normalized.vars);
       renderPresetNavigation(normalized, getPresetEditorValue());
-      renderSearchMarkers(searchResult);
       scheduleRememberState(reason || 'autogen-updated');
-      updateButtons();
       return normalized;
     }
 
@@ -2085,6 +2299,10 @@
     function fileImportErrorMessage(message) {
       const reason = String(message || '无法解析').replace(/^fileProc:\s*/i, '');
       return reason
+        .replace(/^(?:cannot read NPY: )?line (\d+): sequence (\d+) has (\d+) array elements; expected (\d+) \(from sequence (\d+)\)$/i,
+          '第 $1 行起，序号 $2 有 $3 个元素，应与首个序号 $5 一样为 $4 个')
+        .replace(/^(?:cannot read NPY: )?NPY row (\d+) sequence numbers must be monotonically increasing$/i,
+          '第 $1 行序号倒退，序号必须单调递增')
         .replace(/^line (\d+): sequence number (\d+) must be at least (\d+)$/i,
           '第 $1 行序号 $2 小于上一序号 $3，序号不能倒退')
         .replace(/^line (\d+) has an invalid sequence number: (.*)$/i,
@@ -2106,7 +2324,8 @@
     function showFileImportErrors(entries) {
       const failed = entries.filter(entry => entry.importError);
       if (!failed.length) return false;
-      const message = failed.length + ' 项文件检查失败，未写入波形。请查看标红的结果。';
+      const message = failed.length + ' 项文件检查失败，未写入波形。请修正标红的文件后重新搜索。';
+      searchResult.needsRefresh = true;
       renderSearchResults(searchResult);
       revealEntryImportError(failed[0].index);
       setHint(message, true);
@@ -2119,6 +2338,8 @@
       delete entry.importError;
       const path = parsedPreset.paths[entrySourceIndex(entry)];
       const importMode = entry.importMode || 'single';
+      const siblings = (searchResult?.entries || []).filter(other => other !== entry
+        && entrySourceIndex(other) === entrySourceIndex(entry) && other.importMode === importMode);
       const autoGen = Object.assign({}, path.autoGen || {}, {
         importMode,
         delimiter: entry.delimiter || 'auto',
@@ -2144,6 +2365,36 @@
           if (filter) normalized.filter = filter;
           return normalized;
         });
+        // Different expansions of one rule may share only part of a header.
+        // Keep each file's column order, and propagate edits by original name.
+        const bySource = new Map(autoGen.columns.map(column => [column.source, column]));
+        let mixed = false;
+        for (const sibling of siblings) {
+          if (!sibling.columns?.length) continue;
+          if (sibling.schemaHash !== entry.schemaHash) mixed = true;
+          for (const column of sibling.columns) {
+            const edit = bySource.get(column.source);
+            if (!edit) continue;
+            column.enabled = edit.enabled;
+            column.name = edit.name;
+            column.filter = edit.filter || '';
+          }
+          if (reason === 'index-column-change') {
+            sibling.indexColumn = sibling.columns.some(c => c.source === entry.indexColumn) ? entry.indexColumn : '';
+          }
+        }
+        if (mixed) {
+          const previous = path.usrGen?.columns?.length ? path.usrGen.columns : path.autoGen?.columns;
+          for (const column of previous || []) {
+            if (!bySource.has(column.source)) bySource.set(column.source, column);
+          }
+          delete autoGen.schemaHash;
+          autoGen.columns = Array.from(bySource.values()).filter(column =>
+            path.usrGen?.columns?.length || column.enabled === false || column.name !== column.source || column.filter);
+          if (reason !== 'index-column-change' && path.autoGen?.indexColumn) {
+            autoGen.indexColumn = path.autoGen.indexColumn;
+          }
+        }
         // Explicit preset fields take precedence over autoGen during import.
         if (reason === 'index-column-change' && path.usrGen?.indexColumn) {
           if (autoGen.indexColumn) path.usrGen.indexColumn = autoGen.indexColumn;
@@ -2168,14 +2419,19 @@
         if (autoGen[key] === '') delete autoGen[key];
       });
       path.autoGen = autoGen;
-      (searchResult && searchResult.entries || []).forEach((sibling) => {
-        if (sibling === entry || entrySourceIndex(sibling) !== entrySourceIndex(entry)) return;
-        ['hasSeq', 'importMode', 'delimiter', 'parser', 'headerRow', 'indexColumn', 'columns'].forEach((key) => {
-          if (entry[key] !== undefined) sibling[key] = JSON.parse(JSON.stringify(entry[key]));
-          else delete sibling[key];
-        });
-        if (sibling.importMode === 'single') updateSingleOutputs(sibling);
-        else sibling.outputNames = collectionEntryOutputNames(sibling);
+      siblings.forEach((sibling) => {
+        if (importMode === 'single') {
+          // A mounted toggle holds this object. Invalidate the old data
+          // without disconnecting that toggle from future preview reads.
+          const preview = singlePreviewStates.get(sibling.index);
+          if (preview && sibling.hasSeq !== entry.hasSeq) {
+            preview.expanded = false;
+            invalidateSinglePreview(preview, entry.hasSeq);
+          }
+          sibling.hasSeq = entry.hasSeq;
+          sibling.parser = isNpyEntry(sibling) ? 'parse_npy_data' : singleEntryParser(!!entry.hasSeq, sibling.delimiter);
+          updateSingleOutputs(sibling);
+        } else sibling.outputNames = collectionEntryOutputNames(sibling);
         delete sibling.importError;
       });
       if (entry.importMode === 'single') updateSingleOutputs(entry);
@@ -2254,6 +2510,7 @@
         .map((item) => ({
           id: String(item.index),
           name: item.name,
+          dly: item.dly,
           formula: item.formula
         }));
     }
@@ -2265,6 +2522,7 @@
         .map((item) => ({
           id: String(item.index),
           name: item.name,
+          dly: item.dly,
           multiWave: item.sources.slice(),
           multiWaveScales: item.scales
         }));
@@ -2308,15 +2566,16 @@
       const hasRoot = !!String(rootPathInput.value || '').trim();
       const hasPresetSearchPath = !!String(presetSearchPathInput.value || '').trim();
       const hasPresetPath = !!String(presetPathInput.value || '').trim();
-      const canSearch = !!parsedPreset && hasRoot;
+      const canSearch = !!parsedPreset && hasRoot && !presetPathPending();
       Object.values(pathInputs).forEach((input) => {
         input.disabled = false;
         input.readOnly = busy;
       });
       presetPathInput.classList.toggle('is-save-target', manualSavePathMode);
       presetEditor.disabled = busy;
-      if (presetCodeEditor) {
-        presetCodeEditor.setOption('readOnly', busy ? 'nocursor' : false);
+      const readOnly = busy ? 'nocursor' : false;
+      if (presetCodeEditor && presetCodeEditor.getOption('readOnly') !== readOnly) {
+        presetCodeEditor.setOption('readOnly', readOnly);
         presetCodeEditor.getWrapperElement().setAttribute('aria-disabled', String(busy));
       }
       pickRootButton.disabled = busy;
@@ -2331,11 +2590,22 @@
         && (busyAction !== 'import' || importCancelRequested || !importCancellationAllowed);
       savePresetButton.disabled = busy || !parsedPreset;
       searchButton.disabled = busy || !canSearch;
-      const selection = collectionSelectionStatus();
-      confirmButton.disabled = busy || !selection.valid;
-      resultsHost.querySelectorAll('input, button, select').forEach((control) => {
-        control.disabled = busy || control.dataset.permanentDisabled === 'true';
-      });
+      const retrySearch = searchResult?.needsRefresh;
+      const label = busyAction === 'search' ? '正在搜索…' : retrySearch ? '重新搜索' : '搜索数据';
+      searchButton.classList.toggle('modal-btn-primary', !!retrySearch);
+      if (searchButton.textContent !== label) searchButton.textContent = label;
+      confirmButton.disabled = busy || retrySearch || presetPathInput.value.trim() !== loadedPresetPath
+        || !collectionSelectionStatus().valid;
+      // Lock the whole preview without rewriting thousands of CSV controls.
+      if (resultsGroup) {
+        if (resultsGroup.disabled !== busy) resultsGroup.disabled = busy;
+      } else {
+        // Allow older pages without a wrapping fieldset.
+        resultsHost.querySelectorAll('input, button, select').forEach((control) => {
+          const disabled = busy || control.dataset.permanentDisabled === 'true';
+          if (control.disabled !== disabled) control.disabled = disabled;
+        });
+      }
       presetDiscoveryHost.querySelectorAll('button').forEach((control) => {
         control.disabled = busy;
       });
@@ -2344,8 +2614,9 @@
     function setBusy(nextBusy, action) {
       busy = nextBusy;
       busyAction = nextBusy ? String(action || '') : '';
+      // Drop the previous preview before parsing, never after drawing the new diagnostics.
+      if (busyAction === 'load') invalidateSearch('preset-loading');
       if (!nextBusy) stopProgress();
-      searchButton.textContent = nextBusy && action === 'search' ? '正在搜索…' : '搜索数据';
       scanPresetsButton.textContent = nextBusy && action === 'scan-presets'
         ? '正在搜索…'
         : '搜索预设';
@@ -2407,6 +2678,13 @@
       return singlePreviewStates.get(entryIndex);
     }
 
+    function invalidateSinglePreview(preview, hasSeq) {
+      preview.loaded = false;
+      preview.error = '';
+      preview.lines = [];
+      preview.sequenceColumnHidden = hasSeq;
+    }
+
     function formatPreviewLineCount(value) {
       const count = Math.max(0, Number(value || 0));
       try {
@@ -2422,7 +2700,7 @@
       previewState.loading = true;
       previewState.error = '';
       setBusy(true, 'single-preview');
-      renderSearchResults(searchResult);
+      renderSearchResults(searchResult, { previewIndex: entryIndex });
       startProgress(previewState.loaded
         ? '正在读取指定范围…'
         : '正在统计文件总行数并读取预览…');
@@ -2474,16 +2752,111 @@
       } finally {
         previewState.loading = false;
         setBusy(false, '');
-        renderSearchResults(searchResult);
+        renderSearchResults(searchResult, { previewIndex: entryIndex });
       }
     }
 
-    function renderSearchResults(payload) {
-      const entries = Array.from(searchEntriesByIndex(payload).values())
+    function tableResultName(entry) {
+      const columns = (entry.columns || []).filter(column =>
+        String(column.source || '') !== String(entry.indexColumn || ''));
+      const enabled = columns.filter(column => column.enabled !== false).length;
+      return String(entry.name || '表格文件') + '（表格，已选 ' + enabled + '/' + columns.length + ' 列）';
+    }
+
+    function singleResultName(entry) {
+      return String(entry.name || '未命名信号') + (entry.hasSeq ? '（含序号）' : '（自动编号）');
+    }
+
+    function updateSequenceCheckbox(checkbox, entry) {
+      const width = entry.singleLayouts?.indexed?.width;
+      checkbox.checked = !!entry.hasSeq;
+      checkbox.disabled = !entry.hasSeq && (width === 0 || width > 10000
+        || !!(entry.npy && (entry.npy.shape || []).length < 2));
+      if (checkbox.disabled) checkbox.dataset.permanentDisabled = 'true';
+      else delete checkbox.dataset.permanentDisabled;
+      if (width > 10000) checkbox.title = '每个序号的数组长度超过 10000';
+    }
+
+    function renderSearchResults(payload, { previewIndex, changedEntry, rebuildTable = false, target = resultsHost } = {}) {
+      const previewOnly = previewIndex !== undefined;
+      const entries = previewOnly ? payload.entries : Array.from(searchEntriesByIndex(payload).values())
         .sort((left, right) => Number(left.index) - Number(right.index));
       if (payload && typeof payload === 'object') payload.entries = entries;
+      const patch = (previewOnly || changedEntry) && entries.length === resultsHost.children.length
+        && entries.every((entry, i) => resultsHost.children[i].dataset.entryIndex === String(entry.index));
+      if (!patch) clearPendingPreviews();
+      // Keep validation independent of controls that have not been mounted.
+      const lazy = previewObserver && entries.length > 24;
+      const tables = lazy
+        ? entries.filter(entry => entry.importMode === 'table' && entry.matches?.length)
+        : [];
       const resultFragment = document.createDocumentFragment();
-      entries.forEach((entry) => {
+      entries.forEach((entry, position) => {
+        const previous = patch && resultsHost.children[position];
+        // Reading a preview changes no rule. Editing one rule can also change
+        // its variable expansions, dependent formulas and multi-wave results.
+        if (previous && previewOnly && entry.index !== previewIndex) return;
+        if (previous && changedEntry && entry.importMode !== 'formula' && entry.importMode !== 'multi-wave') {
+          if (entrySourceIndex(entry) !== entrySourceIndex(changedEntry)) return;
+          if (entry.importMode === 'single' && entry.matches?.length && !entry.npy
+              && !previous.classList.contains('is-error')) {
+            // Expanded files share the setting. Pending controls read it on
+            // first display; mounted checkboxes keep focus during the edit.
+            if (pendingPreviews.has(previous)) return;
+            if (!previous.querySelector('.wave-collection-single-preview')) {
+              previous.querySelector('.wave-collection-result-name').textContent = singleResultName(entry);
+              updateSequenceCheckbox(previous.querySelector('.wave-collection-sequence-option input'), entry);
+              return;
+            }
+          }
+          if (entry.importMode === 'table' && !rebuildTable && !previous.classList.contains('is-error')) {
+            // Keep the input a click or Tab is about to focus, and its filter.
+            const title = previous.querySelector('.wave-collection-result-name');
+            const label = tableResultName(entry);
+            if (title.textContent !== label) title.textContent = label;
+            const rows = previous.querySelectorAll('.wave-collection-column');
+            (entry.columns || []).forEach((column, index) => {
+              const row = rows[index];
+              if (!row) return;
+              const checkbox = row.querySelector('input[type="checkbox"]');
+              checkbox.checked = !checkbox.disabled && column.enabled !== false;
+              const rename = row.querySelector('.wave-collection-column-name');
+              const condition = row.querySelector('.wave-collection-column-condition');
+              const name = column.name || column.source;
+              if (rename.value !== name) rename.value = name;
+              if (condition.value !== (column.filter || '')) condition.value = column.filter || '';
+              const searchText = (column.source + ' ' + name).toLowerCase();
+              if (row.dataset.searchText !== searchText) row.dataset.searchText = searchText;
+            });
+            return;
+          }
+        }
+        if (previous && pendingPreviews.delete(previous)) previewObserver.unobserve(previous);
+        if (previous) mountedSingles.delete(previous);
+        const row = document.createElement('div');
+        row.dataset.entryIndex = String(entry.index);
+        // Keep names and paths searchable even when the controls are deferred.
+        if (lazy && !patch && position >= 8 && position < entries.length - 8
+            && entry.importMode === 'single' && entry.matches?.length === 1
+            && !entry.npy && !entry.importError && entry.status === 'matched'
+            && !singlePreviewStates.get(entry.index)?.expanded) {
+          row.className = 'wave-collection-result has-single-preview is-pending-single';
+          row.textContent = entry.name + ' · ' + entry.matches[0].path;
+          hasDeferredSingles = true;
+          pendingPreviews.set(row, () => {
+            row.replaceChildren();
+            populateResult(row, entry, position);
+          });
+        } else {
+          const query = entry.importMode === 'table' && previous
+            && previous.querySelector('.wave-collection-column-filter')?.value;
+          populateResult(row, entry, position, query);
+        }
+        if (previous) previous.replaceWith(row);
+        else resultFragment.appendChild(row);
+      });
+
+      function populateResult(row, entry, position, columnQuery) {
         const matches = Array.isArray(entry.matches) ? entry.matches : [];
         const importError = String(entry.importError || '');
         const formulaError = entry.status === 'formula-error'
@@ -2494,8 +2867,6 @@
           : '';
         const configError = entry.status === 'config-error' ? String(entry.message || '文件配置有误') : '';
         const displayedError = importError || configError || formulaError || multiWaveError;
-        const row = document.createElement('div');
-        row.dataset.entryIndex = String(entry.index);
         row.className = 'wave-collection-result '
           + (displayedError
             ? 'is-error'
@@ -2510,16 +2881,9 @@
         } else if (entry.importMode === 'multi-wave') {
           name.textContent = String(entry.name || 'multiWave') + '（多波形）';
         } else if (entry.importMode === 'table') {
-          const importableColumns = (entry.columns || [])
-            .filter((column) => String(column.source || '') !== String(entry.indexColumn || ''));
-          const enabledCount = (entry.columns || [])
-            .filter((column) => column.enabled !== false
-              && String(column.source || '') !== String(entry.indexColumn || '')).length;
-          name.textContent = String(entry.name || '表格文件') + '（表格，已选 '
-            + enabledCount + '/' + importableColumns.length + ' 列）';
+          name.textContent = tableResultName(entry);
         } else {
-          name.textContent = String(entry.name || '未命名信号')
-            + (entry.hasSeq ? '（含序号）' : '（自动编号）');
+          name.textContent = singleResultName(entry);
         }
         if (entry.expanded) {
           name.title = Object.entries(entry.variables || {}).map(([key, value]) => key + '=' + value).join(', ');
@@ -2580,6 +2944,11 @@
         actions.appendChild(state);
         let previewState = null;
         if (entry.importMode === 'single' && matches.length) {
+          // Paint the first and last screen immediately, even when the modal
+          // itself scrolls into the results before visibility is recomputed.
+          if (entries.length > 24 && position >= 8 && position < entries.length - 8 && !mountedSingles.has(row)) {
+            row.classList.add('has-single-preview');
+          }
           previewState = singlePreviewState(entry.index);
           const togglePreview = document.createElement('button');
           togglePreview.type = 'button';
@@ -2593,10 +2962,11 @@
           );
           togglePreview.addEventListener('click', () => {
             previewState.expanded = !previewState.expanded;
-            renderSearchResults(payload);
             if (previewState.expanded && !previewState.loaded && !previewState.loading) {
               void loadSingleFilePreview(
                 entry.index, previewState.startLine, previewState.lineCount);
+            } else {
+              renderSearchResults(payload, { previewIndex: entry.index });
             }
           });
           actions.appendChild(togglePreview);
@@ -2618,12 +2988,7 @@
           sequenceLabel.className = 'wave-collection-sequence-option';
           const sequenceCheckbox = document.createElement('input');
           sequenceCheckbox.type = 'checkbox';
-          sequenceCheckbox.checked = !!entry.hasSeq;
-          const indexedWidth = entry.singleLayouts?.indexed?.width;
-          sequenceCheckbox.disabled = !entry.hasSeq && (indexedWidth === 0 || indexedWidth > 10000
-            || !!(entry.npy && (entry.npy.shape || []).length < 2));
-          if (sequenceCheckbox.disabled) sequenceCheckbox.dataset.permanentDisabled = 'true';
-          if (indexedWidth > 10000) sequenceCheckbox.title = '每个序号的数组长度超过 10000';
+          updateSequenceCheckbox(sequenceCheckbox, entry);
           sequenceCheckbox.setAttribute(
             'aria-label', String(entry.name || '单波形文件') + ' 第一列为序号');
           const sequenceText = document.createElement('span');
@@ -2631,12 +2996,7 @@
           sequenceCheckbox.addEventListener('change', () => {
             entry.hasSeq = sequenceCheckbox.checked;
             syncEntryAutoGen(entry, 'single-has-seq-change');
-            if (previewState) {
-              previewState.loaded = false;
-              previewState.error = '';
-              previewState.lines = [];
-              previewState.sequenceColumnHidden = entry.hasSeq;
-            }
+            invalidateSinglePreview(previewState, entry.hasSeq);
             setHint(entry.hasSeq
               ? '预览已隐藏第一列；导入时第一列作为序号'
               : '预览显示完整文件；导入时从 0 自动编号', false);
@@ -2648,7 +3008,7 @@
               previewLineCount: previewState ? previewState.lines.length : 0,
               previewRefresh: !!(previewState && previewState.expanded)
             });
-            renderSearchResults(payload);
+            renderSearchResults(payload, { changedEntry: entry });
             if (previewState && previewState.expanded && !previewState.loading) {
               void loadSingleFilePreview(
                 entry.index, previewState.startLine, previewState.lineCount);
@@ -2792,7 +3152,7 @@
           }
           row.appendChild(config);
         }
-        if (entry.importMode === 'table' && matches.length) {
+        function appendTablePreview() {
           const config = document.createElement('div');
           config.className = 'wave-collection-table-config';
 
@@ -2867,7 +3227,7 @@
             setHint(entry.indexColumn
               ? ('已将 ' + entry.indexColumn + ' 设为序号列；该列不作为波形信号导入')
               : '未使用序号列；筛选后的数据将从 0 开始重新编号', false);
-            renderSearchResults(payload);
+            renderSearchResults(payload, { changedEntry: entry, rebuildTable: true });
           });
           indexLabel.appendChild(indexSelect);
           headerControls.appendChild(indexLabel);
@@ -2999,7 +3359,7 @@
             checkbox.addEventListener('change', () => {
               column.enabled = checkbox.checked;
               syncEntryAutoGen(entry, 'column-toggle');
-              renderSearchResults(payload);
+              renderSearchResults(payload, { changedEntry: entry });
             });
             rename.addEventListener('input', () => {
               column.name = rename.value;
@@ -3010,6 +3370,7 @@
               }
               renameSyncTimer = window.setTimeout(() => {
                 renameSyncTimer = 0;
+                if (searchResult !== payload) return;
                 syncEntryAutoGen(entry, 'column-rename-input');
               }, 180);
               updateButtons();
@@ -3019,7 +3380,7 @@
               renameSyncTimer = 0;
               column.name = rename.value.trim() || String(column.source || '');
               syncEntryAutoGen(entry, 'column-rename');
-              renderSearchResults(payload);
+              if (!modal.hidden) renderSearchResults(payload, { changedEntry: entry });
             });
             condition.addEventListener('input', () => {
               column.filter = condition.value;
@@ -3028,6 +3389,7 @@
               if (!error) {
                 conditionSyncTimer = window.setTimeout(() => {
                   conditionSyncTimer = 0;
+                  if (searchResult !== payload) return;
                   syncEntryAutoGen(entry, 'column-filter-input');
                 }, 180);
               }
@@ -3046,6 +3408,7 @@
               }
               setHint('', false);
               syncEntryAutoGen(entry, 'column-filter');
+              if (!modal.hidden) renderSearchResults(payload, { changedEntry: entry });
             });
             columnRow.appendChild(checkbox);
             columnRow.appendChild(source);
@@ -3061,13 +3424,18 @@
           const visibleColumns = () => Array.from(
             columnsHost.querySelectorAll('.wave-collection-column:not([hidden])')
           );
-          filter.addEventListener('input', () => {
+          const applyColumnQuery = () => {
             const query = filter.value.trim().toLowerCase();
             columnsHost.querySelectorAll('.wave-collection-column').forEach((columnRow) => {
               columnRow.hidden = !!query && !columnRow.dataset.searchText.includes(query);
             });
             filterEmpty.hidden = visibleColumns().length > 0;
-          });
+          };
+          filter.addEventListener('input', applyColumnQuery);
+          if (columnQuery) {
+            filter.value = columnQuery;
+            applyColumnQuery();
+          }
           filter.addEventListener('keydown', (event) => {
             event.stopPropagation();
             if (event.key === 'Enter') event.preventDefault();
@@ -3087,18 +3455,37 @@
               }
             });
             syncEntryAutoGen(entry, enabled ? 'columns-select-all' : 'columns-select-none');
-            renderSearchResults(payload);
+            renderSearchResults(payload, { changedEntry: entry });
           };
           selectAll.addEventListener('click', () => setVisibleSelection(true));
           selectNone.addEventListener('click', () => setVisibleSelection(false));
           config.appendChild(columnsHost);
           row.appendChild(config);
         }
-        resultFragment.appendChild(row);
-      });
-      resultsHost.replaceChildren(resultFragment);
+        if (entry.importMode === 'table' && matches.length) {
+          if (entries.length > 8) {
+            row.classList.add('has-table-preview');
+            row.style.setProperty('--preview-rows', String(entry.previewRows?.length || 0));
+            row.style.setProperty('--preview-columns', String(entry.columns?.length || 0));
+          }
+          const old = resultsHost.children[position];
+          if (tables.length > 24 && entry !== tables[0] && entry !== tables[tables.length - 1]
+              && !old?.matches('.has-table-preview:not(.is-pending-table)')) {
+            row.classList.add('is-pending-table');
+            pendingPreviews.set(row, appendTablePreview);
+            previewObserver.observe(row);
+          } else {
+            appendTablePreview();
+          }
+        }
+      }
+      if (patch && previewOnly) return;
+      // CodeMirror measures layout. Update the gutter before attaching the
+      // new results, unless syncEntryAutoGen just refreshed it for an edit.
+      if (!changedEntry || rebuildTable) renderSearchMarkers(payload);
+      if (!patch) target.replaceChildren(resultFragment);
+      if (!patch && target === resultsHost && hasDeferredSingles) window.requestAnimationFrame(updateSingleWindow);
       if (!entries.length) setEmptyResults('预设中没有搜索规则');
-      renderSearchMarkers(payload);
       const multipleCount = entries.filter((entry) => entry.status === 'multiple').length;
       const skippedCount = entries.filter((entry) =>
         entry.status === 'missing' || entry.status === 'folder-missing'
@@ -3108,7 +3495,7 @@
       const selection = collectionSelectionStatus();
       const importErrorCount = entries.filter(entry => entry.importError).length;
       payload.ready = selection.valid;
-      resultSummary.textContent = importErrorCount ? (importErrorCount + ' 项文件有错误，修正后可重试') : selection.valid
+      resultSummary.textContent = importErrorCount ? (importErrorCount + ' 项文件有错误，修正后请重新搜索') : selection.valid
         ? ('已选择 ' + selection.fileCount + ' 个文件、' + formulaCount + ' 个公式、'
           + multiWaveCount + ' 个多波形，可以导入'
           + (skippedCount ? '；跳过 ' + skippedCount + ' 条无效或未匹配规则' : '')
@@ -3117,6 +3504,7 @@
           ? '没有匹配到文件，不会导入或覆盖波形'
           : '没有找到可导入的文件、有效公式或多波形'));
       updateButtons();
+      return selection;
     }
 
     async function previewEntryHeader(entryIndex, headerRow) {
@@ -3141,7 +3529,8 @@
         const position = searchResult.entries.findIndex((entry) => entry.index === entryIndex);
         if (position >= 0) searchResult.entries[position] = payload.entry;
         searchResult.preset = normalized;
-        renderSearchResults(searchResult);
+        decorateFormulaSearchResult(searchResult, normalized);
+        renderSearchResults(searchResult, { changedEntry: payload.entry, rebuildTable: true });
         setHint('已更新标题、列配置和筛选后的数据预览', false);
         debug({ phase: 'table-preview-complete', entryIndex, headerRow });
       } catch (error) {
@@ -3199,13 +3588,12 @@
       const startedAt = progressStartedAt;
       debug({ phase: 'preset-load-start', path });
       try {
-        const payload = await post('load', { presetPath: path });
+        const presetPath = path === loadedPresetPath && originalPresetPath ? originalPresetPath : path;
+        const payload = await post('load', { presetPath });
         selectedBrowserPresetFile = null;
         selectedDiscoveredPreset = null;
         updateDiscoveredPresetSelection();
-        originalPresetPath = String(payload.presetPath || path);
-        manualSavePathMode = false;
-        presetPathInput.value = originalPresetPath;
+        setLoadedPresetPath(String(payload.presetPath || presetPath));
         const presetText = typeof payload.presetText === 'string'
           ? payload.presetText.replace(/^\uFEFF/, '')
           : JSON.stringify(payload.preset || EMPTY_PRESET, null, 2);
@@ -3213,7 +3601,6 @@
         variableValues.clear();
         parsedPreset = null;
         const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
-        invalidateSearch('preset-loaded');
         rememberState('preset-loaded');
         if (loadedPreset) {
           setHint('预设已读取；变量从预设模板自动识别，留空按 0 匹配', false);
@@ -3251,9 +3638,7 @@
           searchPath,
           relativePath: String(payload.relativePath || relativePath)
         };
-        originalPresetPath = String(payload.presetPath || '');
-        manualSavePathMode = false;
-        presetPathInput.value = selectedDiscoveredPreset.relativePath;
+        setLoadedPresetPath(String(payload.presetPath || ''), selectedDiscoveredPreset.relativePath);
         const presetText = typeof payload.presetText === 'string'
           ? payload.presetText.replace(/^\uFEFF/, '')
           : JSON.stringify(payload.preset || EMPTY_PRESET, null, 2);
@@ -3261,7 +3646,6 @@
         variableValues.clear();
         parsedPreset = null;
         const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
-        invalidateSearch('preset-discovered-loaded');
         updateDiscoveredPresetSelection();
         rememberState('preset-discovered-loaded');
         if (loadedPreset) {
@@ -3307,14 +3691,11 @@
         selectedBrowserPresetFile = file;
         selectedDiscoveredPreset = null;
         updateDiscoveredPresetSelection();
-        originalPresetPath = '';
-        manualSavePathMode = false;
-        presetPathInput.value = file.name;
+        setLoadedPresetPath('', file.name);
         setPresetEditorValue(text);
         variableValues.clear();
         parsedPreset = null;
         const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
-        invalidateSearch('preset-browser-loaded');
         rememberState('preset-browser-loaded');
         if (loadedPreset) setHint('已读取预设文件：' + file.name, false);
         debug({
@@ -3526,12 +3907,9 @@
           });
         } else if (!result.cancelled && result.path) {
           selectedPath = result.path;
-          selectedBrowserPresetFile = null;
-          selectedDiscoveredPreset = null;
           manualSavePathMode = false;
           presetPathInput.value = selectedPath;
           updateDiscoveredPresetSelection();
-          rememberState('preset-native-selected');
           debug({ phase: 'preset-native-picker-selected', path: selectedPath });
         } else {
           debug({ phase: 'preset-native-picker-cancelled' });
@@ -3594,12 +3972,12 @@
           presetPath: selected,
           preset
         });
-        originalPresetPath = String(payload.presetPath || selected);
-        manualSavePathMode = false;
+        const previousKey = collectionPresetKey();
+        setLoadedPresetPath(String(payload.presetPath || selected));
+        if (searchResult && previousKey !== collectionPresetKey()) invalidateSearch('preset-saved-as');
         selectedBrowserPresetFile = null;
         selectedDiscoveredPreset = null;
         updateDiscoveredPresetSelection();
-        presetPathInput.value = originalPresetPath;
         setPresetEditorValue(JSON.stringify(payload.preset || preset, null, 2));
         parseEditor(false);
         const warning = await persistRememberedUse('preset-saved');
@@ -3621,8 +3999,36 @@
       }
     }
 
+    // Separate decoding, building controls and laying out long results. Keep
+    // the fieldset locked until every chunk is attached, even in background tabs.
+    async function presentSearchResults(payload) {
+      if (payload.entries.length <= 512 || document.hidden) return renderSearchResults(payload);
+      const yieldTask = () => new Promise(resolve => setTimeout(resolve, 0));
+      await yieldTask();
+      const target = document.createDocumentFragment();
+      const selection = renderSearchResults(payload, { target });
+      const rows = Array.from(target.children);
+      const batchSize = 384;
+      for (let i = 0; i < rows.length; i += batchSize) {
+        if (!document.hidden) await yieldTask();
+        if (searchResult !== payload) return null;
+        const part = rows.slice(i, i + batchSize);
+        if (!i) resultsHost.replaceChildren(...part);
+        else resultsHost.append(...part);
+      }
+      if (hasDeferredSingles) window.requestAnimationFrame(updateSingleWindow);
+      return selection;
+    }
+
     async function searchFiles() {
-      if (busy) return;
+      if (busy || presetPathPending()) return;
+      if (!presetPathInput.value.trim() && loadedPresetPath) {
+        // Clearing the input switches to an inline preset only when the user searches.
+        setLoadedPresetPath('');
+        selectedBrowserPresetFile = null;
+        selectedDiscoveredPreset = null;
+        updateDiscoveredPresetSelection();
+      }
       const paths = capturePaths();
       const preset = parseEditor(true);
       if (!preset) return;
@@ -3658,7 +4064,8 @@
         }
         decorateFormulaSearchResult(payload, effectivePreset);
         searchResult = payload;
-        renderSearchResults(payload);
+        const selection = await presentSearchResults(payload);
+        if (!selection) return;
         const searchDetails = '扫描 ' + Number(payload.visitedFiles || 0)
           + ' 个文件、' + Number(payload.scanCount || 0) + ' 个目录根，耗时 '
           + Number(payload.durationMs || Math.round(progressNow() - startedAt)) + ' ms';
@@ -3669,7 +4076,6 @@
           ? payload.entries.filter((entry) =>
             entry.status === 'missing' || entry.status === 'folder-missing').length
           : 0;
-        const selection = collectionSelectionStatus();
         const validFormulaCount = Number(payload.formulaCount || 0);
         const validMultiWaveCount = Number(payload.multiWaveCount || 0);
         setHint(selection.valid
@@ -3696,6 +4102,7 @@
         });
       } catch (error) {
         searchResult = null;
+        clearSearchMarkers();
         setEmptyResults('搜索失败');
         setHint(error.message || String(error), true);
         status(false, '搜索预设集合失败：' + (error.message || String(error)));
@@ -3762,13 +4169,17 @@
     }
 
     async function confirmImport() {
-      if (busy || !searchResult) return;
+      if (busy || !searchResult || presetPathInput.value.trim() !== loadedPresetPath) return;
+      // A corrected file invalidates the previous match. Preview again before
+      // replacing preset-owned rows, since matches or array widths can change.
+      if (searchResult.needsRefresh) return;
       const contextToken = openedContextToken;
       if (typeof settings.getContextToken === 'function' && settings.getContextToken() !== contextToken) {
         setHint('目标波形图或波形库已切换，请关闭后重新打开导入窗口', true);
         return;
       }
       const target = settings.captureImportTarget?.();
+      const presetKey = collectionPresetKey();
       const preset = parseEditor(true);
       if (!preset) return;
       const selection = collectionSelectionStatus();
@@ -3786,18 +4197,10 @@
       }
       const rootPath = String(rootPathInput.value || '').trim();
       const entries = Array.isArray(searchResult.entries) ? searchResult.entries : [];
-      if (entries.some(entry => entry.importError)) {
-        entries.forEach(entry => { delete entry.importError; });
-        renderSearchResults(searchResult);
-      }
       const fileCount = selection.fileCount;
-      const expandedPreset = collectionAnalysisPreset(preset, searchResult);
-      const withDelay = (item) => Object.assign(item, {
-        commDly: preset.commDly || 0,
-        dly: expandedPreset.paths[Number(item.id)]?.usrGen?.dly || 0
-      });
-      const formulas = validFormulaDefinitions().map(withDelay);
-      const multiWaves = validMultiWaveDefinitions().map(withDelay);
+      const withCommonDelay = (item) => Object.assign(item, { commDly: preset.commDly || 0 });
+      const formulas = validFormulaDefinitions().map(withCommonDelay);
+      const multiWaves = validMultiWaveDefinitions().map(withCommonDelay);
       const progressToken = createImportProgressToken();
       const importController = typeof window.AbortController === 'function'
         ? new window.AbortController()
@@ -3853,8 +4256,19 @@
           cancelled.name = 'AbortError';
           throw cancelled;
         }
+        // Never let locally generated formulas mask a missing file response.
+        if (fileCount > 0) {
+          const files = payload.files;
+          const count = Array.isArray(files) && files.every(file => Number.isInteger(file?.updateCount))
+            ? files.reduce((sum, file) => sum + file.updateCount, 0) : null;
+          if (!Array.isArray(payload.updates) || !payload.updates.length
+              || (count !== null && count !== payload.updates.length)) {
+            throw new Error('导入响应缺少信号，未写入波形，请重新导入');
+          }
+        }
         payload.formulas = formulas;
         payload.multiWaves = multiWaves;
+        payload.importPreset = presetKey;
         payload.signalOrder = collectionImportSignalOrder(payload, formulas, multiWaves);
         payload.updates = (Array.isArray(payload.updates) ? payload.updates : []).concat(
           multiWaves.map((definition) => ({
@@ -3914,6 +4328,7 @@
             + (formulas.length ? '（含 ' + formulas.length + ' 个公式）' : '')
             + (multiWaves.length ? '（含 ' + multiWaves.length + ' 个多波形）' : '')
             + (result.createdCount ? '，新增 ' + result.createdCount + ' 行' : '')
+            + (result.removedCount ? '，清理本预设旧信号 ' + result.removedCount + ' 行' : '')
             + '，耗时 ' + elapsedSeconds + ' 秒' + warning
         );
         debug({
@@ -3931,6 +4346,7 @@
         });
         busy = false;
         close();
+        window.dispatchEvent(new Event('vwd-wave-collection-imported'));
       } catch (error) {
         const message = error.message || String(error);
         if (importWasCancelled(error)) {
@@ -3941,6 +4357,16 @@
             message,
             progress: importProgressState
           });
+          return;
+        }
+        if (error.action === 'import' && !error.fileErrors?.length && /; search again$/i.test(message)) {
+          const changed = /^matched file (?:changed after searching|is no longer available): (.+); search again$/i.exec(message);
+          const reason = changed ? '文件已更新或不可用：' + changed[1] : '搜索结果已失效';
+          const hint = reason + '。未写入波形，请重新搜索。';
+          searchResult.needsRefresh = true;
+          setHint(hint, true);
+          status(false, hint);
+          debug({ phase: 'import-search-expired', message });
           return;
         }
         if (Array.isArray(error.fileErrors)) {
@@ -3982,7 +4408,8 @@
     }
 
     async function open() {
-      if (!modal.hidden || opening) {
+      const token = typeof settings.getContextToken === 'function' ? settings.getContextToken() : '';
+      if (!modal.hidden || (pendingOpen && token === openedContextToken)) {
         debug({ phase: 'modal-open-ignored', reason: 'already-open', busy, busyAction });
         return;
       }
@@ -4006,37 +4433,43 @@
       searchResult = null;
       singlePreviewStates.clear();
       clearPresetDiscovery();
-      openedContextToken = typeof settings.getContextToken === 'function' ? settings.getContextToken() : '';
+      // A slow read for the previous chart must not block or populate this dialog.
+      pendingOpen?.abort();
+      pendingOpen = null;
+      openedContextToken = token;
       const targetTitle = typeof settings.getTargetTitle === 'function' ? settings.getTargetTitle() : '';
       title.textContent = defaultTitle + ' → ' + (targetTitle || '未选中波形图');
+      title.scrollTop = 0;
       waveStateKey = openedContextToken && openedContextToken.split('\u0000').every(Boolean)
         ? WAVE_STATE_STORAGE_PREFIX + encodeURIComponent(openedContextToken) : '';
       let state = readRememberedState();
       if ((!hasWaveState || !state) && waveStateKey) {
-        opening = true;
+        const request = new AbortController();
+        pendingOpen = request;
         try {
-          const remembered = await postRememberedUse('read-use');
+          const remembered = await postRememberedUse('read-use', {}, request);
+          if (pendingOpen !== request) return;
           const serverState = normalizeRememberedState(remembered.state);
           if (serverState) {
             state = serverState;
             hasWaveState = !!remembered.scoped;
           }
         } catch (error) {
+          if (pendingOpen !== request) return;
           debug({ phase: 'server-state-read-error', message: error.message || String(error) });
         } finally {
-          opening = false;
+          if (pendingOpen === request) pendingOpen = null;
         }
       }
       if (typeof settings.getContextToken === 'function' && settings.getContextToken() !== openedContextToken) return;
       const restored = restoreRememberedState(state);
       if (!restored) {
-        originalPresetPath = '';
+        setLoadedPresetPath('');
         selectedBrowserPresetFile = null;
         selectedDiscoveredPreset = null;
         variableValues.clear();
         rootPathInput.value = '';
         presetSearchPathInput.value = DEFAULT_PRESET_SEARCH_PATH;
-        presetPathInput.value = '';
         setPresetEditorValue(JSON.stringify(EMPTY_PRESET, null, 2));
       }
       presetState.textContent = restored ? '正在恢复上次预设' : '尚未读取预设';
@@ -4060,12 +4493,28 @@
 
     function close() {
       if (busy) return;
-      rememberState('modal-close');
+      // Escape can precede the change event and the debounced column update.
+      const active = document.activeElement;
       modal.hidden = true;
+      if (resultsHost.contains(active)) active.blur();
+      rememberState('modal-close');
+      observedWaveState = null;
       clearTimeout(editorParseTimer);
       editorParseTimer = 0;
       clearPresetNavigationHighlight();
       stopProgress();
+      // Opening always starts a new search. Do not retain the preview DOM
+      // and its per-file data and event handlers behind the closed modal.
+      searchResult = null;
+      parsedPreset = null;
+      singlePreviewStates.clear();
+      clearPendingPreviews();
+      resultsHost.replaceChildren();
+      clearPresetDiscovery();
+      presetNavigation?.replaceChildren();
+      presetNavigationRanges = [];
+      formulaDiagnostics.clear();
+      multiWaveDiagnostics.clear();
       debug({ phase: 'modal-close' });
       if (typeof settings.onClose === 'function') settings.onClose();
     }
@@ -4083,7 +4532,6 @@
       });
       if (!file) return;
       presetPathInput.value = file.name;
-      rememberState('preset-browser-selected');
       void loadBrowserPreset(file);
     });
     loadPresetButton.addEventListener('click', () => { void loadPreset(presetPathInput.value); });
@@ -4114,10 +4562,9 @@
       void scanPresets();
     });
     presetPathInput.addEventListener('input', () => {
-      selectedBrowserPresetFile = null;
-      selectedDiscoveredPreset = null;
+      if (searchResult) invalidateSearch('preset-path-change');
       updateDiscoveredPresetSelection();
-      scheduleRememberState('preset-path-change');
+      if (!manualSavePathMode) setHint(presetPathPending() ? '路径已修改，请先读取预设' : '', false);
       updateButtons();
     });
     presetPathInput.addEventListener('keydown', (event) => {

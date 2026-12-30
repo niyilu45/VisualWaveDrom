@@ -10,6 +10,7 @@
   font: 13px "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
 }
 .scope-comparison * { box-sizing: border-box; }
+.scope-compare-tools { flex: 0 1 auto; overflow: auto; min-height: 0; }
 .scope-compare-toolbar, .scope-compare-controls, .scope-compare-cursors {
   display: flex;
   align-items: center;
@@ -24,9 +25,20 @@
 .scope-compare-cursors button[aria-pressed="true"] { background: #deedff; border-color: #176ca5; }
 .scope-cursor-decimal { font-size: 1.45em; font-weight: 900; line-height: 0; }
 .scope-compare-condition { width: min(140px, 36vw); }
-.scope-compare-cursor-signal { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.scope-compare-cursor-signal:empty { display: none; }
-.scope-compare-measurements { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.scope-compare-edge { display: flex; gap: inherit; }
+.scope-compare-cursors { font-size: 12px; gap: 6px; font-variant-numeric: tabular-nums; }
+.scope-compare-cursors [data-locate] {
+  width: calc(var(--scope-cycle-width, 9ch) + 6ch + 12px);
+  white-space: nowrap;
+}
+.scope-compare-cursor-signal { width: 15ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scope-compare-measurements {
+  display: grid;
+  width: min(100%, calc(3 * (var(--scope-cycle-width, 9ch) + 11ch)));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px 4px;
+  overflow-wrap: anywhere;
+}
 .scope-comparison label { display: inline-flex; align-items: center; gap: 5px; }
 .scope-comparison button, .scope-comparison input, .scope-comparison select {
   font: inherit;
@@ -48,9 +60,9 @@
   min-width: calc(var(--scope-cycle-width, 5ch) + 38px);
   font-variant-numeric: tabular-nums;
 }
-.scope-compare-source-select { flex: 0 1 260px; min-width: 0; max-width: calc(100% - 40px); }
+.scope-compare-source-select { width: 100%; min-width: 0; }
 .scope-comparison [data-action="close"] { margin-left: auto; }
-.scope-compare-count { color: #9b2534; min-width: 85px; }
+.scope-compare-count { color: #9b2534; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .scope-compare-tags { display: flex; gap: 8px; flex-wrap: wrap; max-height: 84px; overflow: auto; padding: 5px 12px; }
 .scope-compare-tags:empty { display: none; }
 .scope-compare-tag { display: inline-flex; align-items: center; max-width: 100%; }
@@ -62,7 +74,20 @@
 .scope-compare-panes[data-layout="horizontal"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .scope-compare-panes:is([data-layout="overlay"], [data-layout="single"]) { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .scope-compare-pane { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: #fff; border: 1px solid #c8d0d9; }
-.scope-compare-pane > header { min-height: 30px; display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding: 5px 9px; border-bottom: 1px solid #d9dfe6; }
+.scope-compare-pane > header {
+  min-height: 30px;
+  /* A native WebKit select can extend the scrollable area beyond its cell. */
+  overflow: clip;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 260px);
+  align-items: center;
+  gap: 20px;
+  padding: 5px 9px;
+  border-bottom: 1px solid #d9dfe6;
+}
+.scope-compare-panes:is([data-layout="overlay"], [data-layout="single"]) .scope-compare-pane > header {
+  grid-template-columns: repeat(2, max-content minmax(0, 260px));
+}
 .scope-compare-pane > header span { min-width: 0; overflow-wrap: anywhere; }
 .scope-compare-canvas-wrap { position: relative; flex: 1; min-height: 0; min-width: 0; }
 .scope-compare-scroll { position: absolute; inset: 38px 0 0; overflow-y: scroll; overflow-x: hidden; }
@@ -83,6 +108,8 @@
 }
 .scope-compare-name-header button { width: 23px; min-height: 23px; padding: 2px; }
 .scope-compare-name-header svg { width: 13px; height: 13px; }
+.scope-compare-name-header span { flex: 1; min-width: 0; line-height: 1.15; }
+.scope-compare-name-header button { flex: none; }
 .scope-compare-name-header.is-hidden { top: 20px; height: 18px; padding: 0 2px; }
 .scope-compare-name-header.is-hidden button { min-height: 18px; height: 18px; padding: 0; }
 .scope-compare-row-controls[hidden] { display: none; }
@@ -180,13 +207,16 @@
   .scope-compare-pan-thumb { border: 2px solid ButtonText; }
   .scope-compare-pan-thumb[aria-disabled="true"] { border-color: GrayText; }
 }
-.scope-compare-status { padding: 6px 12px; min-height: 30px; max-height: 90px; overflow: auto; border-top: 1px solid #ced5dd; overflow-wrap: anywhere; }
+.scope-compare-status { padding: 5px 12px; flex: none; height: 45px; line-height: 17px; overflow: auto; border-top: 1px solid #ced5dd; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .scope-compare-toolbar, .scope-compare-controls, .scope-compare-cursors { gap: 5px; padding: 6px; }
-  .scope-compare-source-select { flex-basis: 160px; }
   .scope-comparison input[type="number"] { width: 74px; }
-  .scope-compare-panes { padding: 3px; gap: 3px; }
   .scope-compare-pane > header { font-size: 12px; }
+}
+@media (max-width: 415px) {
+  .scope-compare-name-header { gap: 2px; padding-inline: 3px; font-size: 11px; }
+  .scope-compare-measurements { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .scope-compare-measurements span:first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 760px), (max-height: 630px) {
   .scope-comparison { font-size: 12px; }
@@ -197,10 +227,16 @@
     padding: 2px 4px;
   }
   .scope-compare-name-header button:not([data-pair]) { min-height: 18px; padding: 0; }
-  .scope-compare-count { min-width: 0; }
-  .scope-compare-status { min-height: 24px; padding: 4px 6px; }
+  .scope-compare-status { height: 39px; padding: 3px 6px; line-height: 16px; }
   .scope-compare-pane > header { gap: 5px; padding: 3px 5px; }
+  .scope-compare-pane select.scope-compare-source-select { height: 26px; padding-block: 0; }
+  .scope-compare-panes { padding: 3px; gap: 4px; }
   .scope-compare-panes[data-layout="vertical"] { min-height: 244px; }
   .scope-compare-pan { margin: 0 6px 3px; }
   .scope-compare-delay-fields input[type="number"] { width: 100%; }
+}
+@media (max-height: 350px) {
+  .scope-compare-status { height: 23px; }
+  .scope-compare-pane > header { min-height: 28px; padding-block: 1px; }
+  .scope-compare-panes[data-layout="vertical"] { min-height: 240px; }
 }

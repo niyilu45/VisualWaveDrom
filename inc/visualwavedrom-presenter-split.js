@@ -13,6 +13,35 @@
     'frozenLabelNodes', 'frozenLabelView', 'frozenLabelsActive', 'markClipId', 'focusLayer'];
   const position = (value) => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
 
+  function waveReference(source) {
+    const use = source.ownerDocument.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', '#' + source.id);
+    use.setAttributeNS(XLINK_NS, 'xlink:href', '#' + source.id);
+    return use;
+  }
+
+  // A single <use> of the whole SVG rebuilds every lane on each live text edit.
+  // Keep the viewport and group transforms, but reference each lane separately.
+  function laneMirror(source, lanes) {
+    const copy = source.cloneNode(false);
+    copy.removeAttribute('id');
+    for (const child of source.children) {
+      if (child.localName === 'style' || child.localName === 'defs') continue;
+      if (child.contains(lanes)) {
+        const branch = laneMirror(child, lanes);
+        if (!branch) return null;
+        copy.appendChild(branch);
+      } else if (child.id) {
+        copy.appendChild(waveReference(child));
+      } else if (!child.hasChildNodes()) {
+        copy.appendChild(child.cloneNode(false));
+      } else {
+        return null;
+      }
+    }
+    return copy;
+  }
+
   class SplitView {
     constructor(view) {
       this.view = view;
@@ -101,7 +130,6 @@
       this.panes.push(pane);
       this.view.bindStageEvents(pane.viewport, pane.overlay);
       if (this.view.resizeObserver) this.view.resizeObserver.observe(pane.viewport);
-      this.refreshWave();
     }
 
     refreshWave() {
@@ -109,19 +137,19 @@
       if (!view.svg || !view.svgMetrics) return;
       const metrics = view.svgMetrics;
       const secondary = this.panes[1];
-      if (secondary) {
-        const document = secondary.display.ownerDocument;
-        if (!view.svg.id) view.svg.id = 'presenter-split-wave-' + view.renderSequence;
-        const svg = document.createElementNS(SVG_NS, 'svg');
-        svg.setAttribute('width', metrics.width);
-        svg.setAttribute('height', metrics.height);
-        // Reference the rendered source: no second WaveDrom render or full SVG clone on scroll.
-        const use = document.createElementNS(SVG_NS, 'use');
-        use.setAttribute('href', '#' + view.svg.id);
-        use.setAttributeNS(XLINK_NS, 'xlink:href', '#' + view.svg.id);
-        use.setAttribute('width', metrics.width);
-        use.setAttribute('height', metrics.height);
-        svg.appendChild(use);
+      if (secondary && this.mode !== 'none') {
+        const lanes = view.numericCount && view.svg.querySelector('g[id^="lanes_"]');
+        let svg = lanes && laneMirror(view.svg, lanes);
+        if (!svg) {
+          if (!view.svg.id) view.svg.id = 'presenter-split-wave-' + view.renderSequence;
+          svg = secondary.display.ownerDocument.createElementNS(SVG_NS, 'svg');
+          svg.setAttribute('width', metrics.width);
+          svg.setAttribute('height', metrics.height);
+          const use = waveReference(view.svg);
+          use.setAttribute('width', metrics.width);
+          use.setAttribute('height', metrics.height);
+          svg.appendChild(use);
+        }
         secondary.display.replaceChildren(svg);
       }
       this.forEachPane(() => {
@@ -261,6 +289,8 @@
       const view = this.view;
       view.finishGesture(false);
       view.finishTextEdit(true, false);
+      // Resolve the wheel anchor before the source pane moves or disappears.
+      view.flushWheelZoom();
       const previous = this.mode;
       const saved = { left: view.viewport.scrollLeft, top: view.viewport.scrollTop };
       if (mode !== 'none') this.createSecondary();
@@ -268,9 +298,20 @@
       this.mode = mode;
       this.container.classList.toggle('split-rows', mode === 'rows');
       this.container.classList.toggle('split-columns', mode === 'columns');
-      if (this.panes[1]) this.panes[1].element.hidden = mode === 'none';
+      const mirror = this.panes[1];
+      if (mirror) mirror.element.hidden = mode === 'none';
       if (!restore) view.fitMode = false;
-      this.refreshWave();
+      if (mode === 'none' && previous !== 'none') {
+        mirror.display.replaceChildren();
+        mirror.overlay.replaceChildren();
+        mirror.focusLayer = null;
+        mirror.frozenLabels.replaceChildren();
+        mirror.frozenLabelNodes = [];
+        mirror.frozenLabelView = null;
+      } else if (previous === 'none' && mode !== 'none') {
+        this.refreshWave();
+      }
+      if (previous !== mode) this.panes.forEach(pane => { pane.zoomOffset = null; });
       view.setScale(view.scale, false);
       if (mode === 'none' || previous === 'none') {
         this.visiblePanes().forEach(pane => {

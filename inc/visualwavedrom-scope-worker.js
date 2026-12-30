@@ -4,7 +4,7 @@
 if (typeof document === 'undefined' && typeof global.importScripts === 'function'
     && !global.VisualWaveDromFormula) {
   try {
-    global.importScripts('visualwavedrom-formula.js?v=signal-references-v3');
+    global.importScripts('visualwavedrom-formula.js?v=stream-formula-v1');
   } catch (_error) { /* surfaced when a formula is configured */ }
 }
 
@@ -22,6 +22,7 @@ let comparisonGeneration = 0;
 let comparisonProgress = null;
 
 let activeSession = null;
+let retainedNavigation = null;
 let sessionGeneration = 0;
 let latestWindowGeneration = 0;
 const DEFAULT_ROW_HEIGHT = 42;
@@ -234,6 +235,21 @@ function getAnalogSamples(source, row, rowIndex, hasOtherData) {
 
 function busSample(row, index) {
   return row.exactSamples?.[index] ?? row.samples[index];
+}
+
+// Index held numeric levels without allocating a second trace. Abandon the
+// index early on busy signals. The sample array remains the source of truth.
+function sparseSampleStarts(samples, step) {
+  if (samples.length < 4096) return null;
+  const limit = Math.min(4096, samples.length >>> 5);
+  const starts = [0];
+  for (let i = 1; i < samples.length; i++) {
+    const value = samples[i], previous = samples[i - 1];
+    if (value === previous || (Number.isNaN(value) && Number.isNaN(previous))) continue;
+    if (starts.length >= limit) return null;
+    starts.push(i * step);
+  }
+  return starts;
 }
 
 function getScopeValues(source, row, rowIndex) {
@@ -1030,7 +1046,7 @@ function busLabelText(value) {
   return value.slice(start).map(busLabelText).join('');
 }
 
-function parseWaveSegments(signal, valueSegments) {
+function parseWaveSegments(signal, valueSegments, timing) {
   const wave = String(signal.wave || '');
   const labels = Array.isArray(signal.data) ? signal.data.map(busLabelText)
     : typeof signal.data === 'string' ? signal.data.match(/\S+/g) || [] : [];
@@ -1048,8 +1064,10 @@ function parseWaveSegments(signal, valueSegments) {
   let current = { kind: 'digital', state: 'x', value: 'x' };
   let clockMode = '';
 
-  function emit(start, end, next, continuation) {
+  let skipInitial = false;
+  function append(start, end, next, continuation) {
     if (compact) {
+      if (!segments.length) skipInitial = !!continuation;
       if (!segments.length || current.state !== next.state) {
         segments.push(digitalStates.indexOf(next.state));
         transitions.push(start);
@@ -1073,6 +1091,17 @@ function parseWaveSegments(signal, valueSegments) {
     });
   }
 
+  function emit(start, end, next, continuation) {
+    if (timing) {
+      start = start * timing.period - timing.phase;
+      end = end * timing.period - timing.phase;
+      // Clipped symbols still set the state for a leading continuation.
+      if (end <= 0) { current = next; return; }
+      if (start < 0) { start = 0; continuation = true; }
+    }
+    append(start, end, next, continuation);
+  }
+
   function emitClock(column, symbol) {
     const positive = symbol === 'p' || symbol === 'P';
     emit(column, column + 0.5, positive ? high : low);
@@ -1082,10 +1111,14 @@ function parseWaveSegments(signal, valueSegments) {
 
   const high = { kind: 'digital', state: '1', value: '1' };
   const low = { kind: 'digital', state: '0', value: '0' };
+  if (timing?.phase < 0) append(0, -timing.phase, current, true);
   for (let column = 0; column < wave.length; column += 1) {
     const character = wave[column];
     const lower = character.toLowerCase();
-    if (character === '|') gaps.push(column + 0.5);
+    if (character === '|') {
+      const center = timing ? (column + 0.5) * timing.period - timing.phase : column + 0.5;
+      if (center >= 0) gaps.push(center);
+    }
     if ((character === '.' || character === '|') && clockMode) {
       emitClock(column, clockMode);
       continue;
@@ -1110,14 +1143,21 @@ function parseWaveSegments(signal, valueSegments) {
     emit(column, column + 1, { kind: 'digital', state, value: state });
   }
 
+  if (timing) {
+    for (const range of clockRanges) {
+      range.start = range.start * timing.period - timing.phase;
+      range.end = range.end * timing.period - timing.phase;
+      range.period = timing.period;
+    }
+  }
+  const runs = compact && segments.length ? new DigitalRuns(transitions, segments, timing?.end ?? wave.length) : null;
   if (!segments.length) {
     segments.push({ start: 0, end: 1, kind: 'digital', state: 'x', value: 'x' });
   }
-  const runs = compact ? new DigitalRuns(transitions, segments, wave.length) : null;
   return {
     wave,
     segments: runs || segments,
-    transitions: runs ? runs.starts.subarray(/^[. |]/.test(wave) ? 1 : 0, runs.length) : transitions,
+    transitions: runs ? runs.starts.subarray(skipInitial ? 1 : 0, runs.length) : transitions,
     clockRanges,
     gaps,
     valueTable: inferredValueTable(labels)
@@ -1163,8 +1203,9 @@ function segmentsFromScopeValues(values, sampleStep) {
   return { segments, transitions };
 }
 
-function segmentsFromChangePoints(value) {
-  const changePoints = FormulaEngine.normalizeChangePoints(value);
+// Imported points are normalized in getScopeChangePoints; derived points
+// already come from the same normalizer or the formula compressor.
+function segmentsFromChangePoints(changePoints) {
   const step = normalizeSampleStep(changePoints.sampleStep, 0.5);
   const segments = [];
   const transitions = [];
@@ -1193,9 +1234,7 @@ function segmentsFromChangePoints(value) {
   return { segments, transitions };
 }
 
-function numericSamplesFromChangePoints(value, format) {
-  if (!FormulaEngine || typeof FormulaEngine.normalizeChangePoints !== 'function') return null;
-  const changePoints = FormulaEngine.normalizeChangePoints(value);
+function numericSamplesFromChangePoints(changePoints, format) {
   const length = Math.max(0, Math.floor(Number(changePoints.totalSamples) || 0));
   if (!length) return null;
   const samples = new Float64Array(length);
@@ -1216,6 +1255,7 @@ function numericSamplesFromChangePoints(value, format) {
 
 function setFormulaOutput(row, values, changePoints, sampleStep) {
   // Bus, comparison and formula dependencies need raw values, not the current analog decoding.
+  row.waveTiming = null;
   row.sampleStep = sampleStep;
   row.changePoints = changePoints || null;
   row.scopeValues = changePoints ? null : values;
@@ -1281,7 +1321,7 @@ function analogRange(samples) {
 }
 
 const BASE_ROW_CACHE_FIELDS = [
-  'mode', 'detectedMode', 'wave', 'segments', 'transitions',
+  'mode', 'detectedMode', 'wave', 'waveTiming', 'segments', 'transitions',
   'clockRanges', 'gaps', 'samples', 'exactSamples', 'scopeValues', 'changePoints', 'sampleStep',
   'initialTransition', 'analogLevels', 'range', 'busFormat', 'valueTable',
   'analogFormat', 'rowHeight', 'unit', 'sampleTransitionCache',
@@ -1294,6 +1334,12 @@ function cacheBaseRow(row) {
   return cached;
 }
 
+// Display order can differ from source order, including when a row is hidden.
+function fallbackSignalName(rowId, displayIndex) {
+  const source = /^source:(\d+)$/.exec(rowId);
+  return 'signal_' + ((source ? Number(source[1]) : displayIndex) + 1);
+}
+
 function restoreCachedBaseRow(flatRow, rowIndex, configuredName, cached) {
   const rowId = flatRow.rowId || ('source:' + rowIndex);
   const restored = {
@@ -1304,7 +1350,7 @@ function restoreCachedBaseRow(flatRow, rowIndex, configuredName, cached) {
     path: flatRow.path,
     groups: flatRow.groups,
     sourceName: flatRow.name,
-    name: configuredName || ('signal_' + (rowIndex + 1)),
+    name: configuredName || fallbackSignalName(rowId, rowIndex),
     sampleTransitionCache: new Map(),
     analogCache: new Map(),
     conditionTransitionCache: new Map()
@@ -1315,7 +1361,7 @@ function restoreCachedBaseRow(flatRow, rowIndex, configuredName, cached) {
 
 function baseRowColumnCount(row) {
   return Math.max(
-    row.wave ? row.wave.length : 0,
+    row.waveTiming?.end ?? row.wave.length,
     row.samples ? row.samples.length * row.sampleStep : 0,
     row.scopeValues ? row.scopeValues.length * row.sampleStep : 0,
     row.changePoints
@@ -1427,6 +1473,94 @@ function restoreFormulaDerivedRow(row, cachedRow, values) {
   row.scopeValues = values;
 }
 
+// A display sort or packed array can change row.index without changing the
+// source document. Resolve duplicate names in source order, also within presets.
+function scopeReferenceIndex(rows) {
+  const first = new Map(), overrides = new Map();
+  const duplicates = [];
+  const position = row => row.rowId?.startsWith('source:') ? Number(row.rowId.slice(7)) : Infinity;
+  const presetOf = row => row.importPreset ?? row.source?.scope?.importPreset;
+  rows.forEach(row => {
+    const name = row.name;
+    const prior = first.get(name);
+    if (!prior || position(row) < position(prior)) {
+      first.set(name, row);
+      if (prior) duplicates.push(prior);
+    } else duplicates.push(row);
+  });
+  duplicates.forEach(row => {
+    const name = row.name;
+    const preset = presetOf(row);
+    if (!preset || preset === presetOf(first.get(name))) return;
+    if (!overrides.has(preset)) overrides.set(preset, new Map());
+    const owned = overrides.get(preset);
+    if (!owned.has(name) || position(row) < position(owned.get(name))) owned.set(name, row);
+  });
+  return { first, overrides };
+}
+
+// Decide which original row owns a reference before applying any renames.
+// A later, preset-owned row may intentionally keep the old name.
+function scopeRenamePlan(rows) {
+  const { first, overrides } = scopeReferenceIndex(rows);
+  const common = new Map(), plans = new Map();
+  for (const [name, row] of first) {
+    if (row.nextName != null && row.nextName !== name) common.set(name, row.nextName);
+  }
+  for (const [preset, owned] of overrides) {
+    const changes = new Map(common);
+    for (const [name, row] of owned) {
+      if (row.nextName != null && row.nextName !== name) changes.set(name, row.nextName);
+      else changes.delete(name);
+    }
+    plans.set(preset, changes);
+  }
+  return preset => plans.get(preset) || common;
+}
+
+function scopeRowRenames(plan, state, id) {
+  if (typeof plan !== 'function') return plan;
+  const binding = id.startsWith('source:') && state.sourceBindings?.[Number(id.slice(7))];
+  return plan(binding?.importPreset);
+}
+
+// The array engine keys input vectors by name. Qualify only ambiguous raw
+// inputs in its private plan, never the user's expression or derived outputs.
+function bindPresetFormulaInputs(rows, definitions, sources, analysis) {
+  if (!sources.overrides.size) return definitions;
+  const byId = new Map(rows.map(row => [row.rowId, row]));
+  const primary = new Map(), aliases = new Map();
+  let bound;
+  analysis.items.forEach((item, i) => {
+    if (!item.valid) return;
+    const consumer = byId.get(item.id);
+    const owned = sources.overrides.get(consumer.source.scope?.importPreset);
+    const renames = new Map();
+    for (const name of item.references) {
+      if (item.dependencies.includes(name)) continue;
+      const row = name === item.name ? consumer : owned?.get(name) || sources.first.get(name);
+      if (!row) continue;
+      // Keep the original cache key when all readers agree, even if their
+      // input moved below an unrelated copy of the same name.
+      if (!primary.has(name)) primary.set(name, row);
+      if (primary.get(name) === row) continue;
+      if (!aliases.has(row)) {
+        // Moving a group must not change unchanged formulas' cache keys.
+        let key = '__vwd_input_' + name;
+        while (sources.first.has(key) || analysis.items.some(entry => entry.error.includes(key))) key += '_';
+        aliases.set(row, key);
+        sources.first.set(key, row);
+      }
+      renames.set(name, aliases.get(row));
+    }
+    if (!renames.size) return;
+    bound ||= definitions.slice();
+    bound[i] = { ...definitions[i], formula: FormulaEngine.renameFormulaReferences(item.formula, renames) };
+  });
+  for (const [name, row] of primary) sources.first.set(name, row);
+  return bound || definitions;
+}
+
 function configureMultiWaveRows(rows, transient, totalColumns) {
   const definitions = new Map();
   rows.forEach((row) => {
@@ -1444,22 +1578,19 @@ function configureMultiWaveRows(rows, transient, totalColumns) {
   });
   if (!definitions.size) return;
 
-  const sourceRowsByName = new Map();
-  rows.forEach((row) => {
-    if (definitions.has(String(row.rowId)) || sourceRowsByName.has(row.name)) return;
-    sourceRowsByName.set(row.name, row);
-  });
+  const { first, overrides } = scopeReferenceIndex(rows.filter(row => !definitions.has(String(row.rowId))));
 
   rows.forEach((row) => {
     const definition = definitions.get(String(row.rowId));
     if (!definition) return;
     const { signals, scales } = definition;
+    const owned = overrides.get(row.source?.scope?.importPreset);
     const sources = [];
     let sampleStep = 1;
     let sampleCount = 0;
     const units = new Set();
     signals.forEach((name) => {
-      const sourceRow = sourceRowsByName.get(name);
+      const sourceRow = owned?.get(name) ?? first.get(name);
       const scale = own(scales, name) ? scales[name] : 1;
       if (!sourceRow) {
         sources.push({ name, rowId: '', rowIndex: -1, scale });
@@ -1499,6 +1630,7 @@ function scopeSourceBindings(signals) {
   return signals.map(signal => {
     const scope = signal.scope;
     const entry = { name: String(signal.name ?? '') };
+    if (typeof scope?.importPreset === 'string' && scope.importPreset) entry.importPreset = scope.importPreset;
     if (scope?.formula) entry.formula = JSON.stringify(scope.formula);
     if (scope?.multiWave) entry.multi = JSON.stringify([scope.multiWave, scope.multiWaveScales]);
     if (scope?.commDly || scope?.dly) entry.delay = [scope.commDly || 0, scope.dly || 0].join(':');
@@ -1507,27 +1639,48 @@ function scopeSourceBindings(signals) {
 }
 
 function matchScopeSourceRows(previous, bindings) {
-  // Match equal names in source order, not by their current on-screen position.
+  // A copied row can keep the imported name but not its preset. Reserve exact
+  // matches first so retiring the original cannot transfer its draft to the copy.
   const positions = new Map();
-  bindings.forEach(({ name }, index) => {
-    if (!positions.has(name)) positions.set(name, { indices: [], next: 0 });
-    positions.get(name).indices.push(index);
+  function enqueue(map, name, index) {
+    if (!map.has(name)) map.set(name, { indices: [], next: 0 });
+    map.get(name).indices.push(index);
+  }
+  bindings.forEach(({ name, importPreset }, index) => {
+    if (!positions.has(importPreset)) positions.set(importPreset, new Map());
+    enqueue(positions.get(importPreset), name, index);
   });
   const replacements = new Map();
+  const pending = new Map();
   (previous || []).forEach((old, index) => {
-    const queue = positions.get(old?.name);
+    const queue = positions.get(old?.importPreset)?.get(old?.name);
     const next = queue && queue.indices[queue.next++];
     if (next != null) replacements.set(index, next);
+    else enqueue(pending, old?.name, index);
   });
+  // A different preset can intentionally overwrite a signal. Preserve the
+  // original name-order fallback for those rows and older untagged sessions.
+  if (pending.size && replacements.size < bindings.length) {
+    const claimed = new Set(replacements.values());
+    bindings.forEach(({ name }, next) => {
+      if (claimed.has(next)) return;
+      const queue = pending.get(name);
+      const index = queue && queue.indices[queue.next++];
+      if (index != null) replacements.set(index, next);
+    });
+  }
   return replacements;
 }
 
 function bindScopeSourceRows(state, signals) {
+  bindScopeRows(state, scopeSourceBindings(signals));
+}
+
+function bindScopeRows(state, bindings) {
   const previous = state.sourceBindings;
-  const bindings = scopeSourceBindings(signals);
   state.sourceBindings = bindings;
   if (!Array.isArray(previous) || (previous.length === bindings.length && bindings.every((row, i) =>
-    row.name === previous[i]?.name && row.formula === previous[i].formula &&
+    row.name === previous[i]?.name && row.importPreset === previous[i].importPreset && row.formula === previous[i].formula &&
     row.multi === previous[i].multi && row.delay === previous[i].delay))) return;
 
   const replacements = new Map();
@@ -1547,6 +1700,10 @@ function bindScopeSourceRows(state, signals) {
       });
     }
   });
+  reindexScopeRows(state, replacements, invalid);
+}
+
+function reindexScopeRows(state, replacements, invalid = new Map()) {
   const moved = id => String(id).startsWith('source:') ? replacements.get(id) : id;
   for (const key of ['formulas', 'multiWaves', 'multiWaveScales', 'multiWaveHidden', 'signalNames', 'delays']) {
     const updated = {};
@@ -1666,6 +1823,9 @@ async function createSession(content, transientState, previousSession, parameter
       changePoints?.sampleStep ?? localScope?.sampleStep ?? row.source.sampleStep ?? globalScope?.sampleStep,
       1
     );
+    const sampleData = getAnalogSamples(source, row, sourceIndex, !!(row.source.wave || scopeValues || changePoints));
+    const timing = !scopeValues && !changePoints && !sampleData
+      ? FormulaEngine?.nativeWaveTiming?.(row.source) : null;
     let parsedWave;
     if (scopeValues || changePoints) {
       const valueSegments = changePoints
@@ -1673,37 +1833,55 @@ async function createSession(content, transientState, previousSession, parameter
         : segmentsFromScopeValues(scopeValues, sampleStep);
       parsedWave = parseWaveSegments(row.source, valueSegments);
     } else if (row.source.data?.length) {
-      parsedWave = parseWaveSegments(row.source);
+      parsedWave = parseWaveSegments(row.source, null, timing);
     } else {
       const wave = String(row.source.wave || '');
-      parsedWave = waveGeometry.get(wave);
+      const geometryKey = timing ? timing.period + ':' + timing.phase + ':' + wave : wave;
+      parsedWave = waveGeometry.get(geometryKey);
       if (!parsedWave) {
-        parsedWave = parseWaveSegments(row.source);
-        waveGeometry.set(wave, parsedWave);
+        parsedWave = parseWaveSegments(row.source, null, timing);
+        waveGeometry.set(geometryKey, parsedWave);
       }
     }
-    const sampleData = getAnalogSamples(source, row, sourceIndex, !!(parsedWave.wave || scopeValues || changePoints));
     const analogSamples = sampleData?.samples || null;
     const requestedMode = String(
       (localScope && localScope.mode) || (globalScope && globalScope.mode) || ''
     );
     const detectedMode = 'bus';
     const mode = requestedMode === 'analog' ? 'analog' : detectedMode;
-    const dataRow = { samples: analogSamples, exactSamples: sampleData?.exactSamples,
+    const plainSamples = analogSamples && !sampleData.exactSamples && !scopeValues && !changePoints;
+    const runs = plainSamples ? sparseSampleStarts(analogSamples, sampleStep) : null;
+    const rangeSamples = runs ? Float64Array.from(runs, start => analogSamples[start / sampleStep]) : analogSamples;
+    const sampleRange = rangeSamples ? analogRange(rangeSamples) : null;
+    const dataRow = { samples: rangeSamples, exactSamples: sampleData?.exactSamples,
       scopeValues, changePoints, segments: parsedWave.segments };
-    const range = analogSamples || scopeValues || changePoints
-      ? numericRange(dataRow)
-      : (parsedWave.numericRange ||= numericRange(dataRow));
+    // Raw samples already default to float. If they fit either 32-bit bus
+    // setting we only need their sign; wide and exact tokens still need decoding.
+    let range;
+    if (plainSamples && sampleRange && sampleRange.min >= -2147483648 && sampleRange.max <= 2147483647) {
+      range = { ...sampleRange, negative: sampleRange.min < 0 };
+    } else {
+      range = analogSamples || scopeValues || changePoints
+        ? numericRange(dataRow)
+        : (parsedWave.numericRange ||= numericRange(dataRow));
+    }
     const analogFormat = getAnalogFormat(source, row, sourceIndex, dataRow, range);
     // Keep raw values for the bus. Decode them only for the requested analog format.
     const rowColumns = Math.max(
-      parsedWave.wave.length,
+      timing?.end ?? parsedWave.wave.length,
       analogSamples ? analogSamples.length * sampleStep : 0,
       scopeValues ? scopeValues.length * sampleStep : 0,
       changePoints ? changePoints.totalSamples * sampleStep : 0,
       1
     );
     totalColumns = Math.max(totalColumns, rowColumns);
+    const initialTransition = !parsedWave.wave.length || parsedWave.transitions[0] === 0;
+    const sampleTransitionCache = new Map();
+    if (analogSamples && scopeValues) sampleTransitionCache.set('numeric', parsedWave.transitions);
+    if (runs) {
+      sampleTransitionCache.set('runs', runs);
+      sampleTransitionCache.set('numeric', initialTransition ? runs : runs.slice(1));
+    }
     return {
       index: rowIndex,
       rowId,
@@ -1712,10 +1890,11 @@ async function createSession(content, transientState, previousSession, parameter
       path: row.path,
       groups: row.groups,
       sourceName: row.name,
-      name: configuredName || ('signal_' + (rowIndex + 1)),
+      name: configuredName || fallbackSignalName(rowId, rowIndex),
       mode,
       detectedMode,
       wave: parsedWave.wave,
+      waveTiming: timing,
       segments: parsedWave.segments,
       transitions: parsedWave.transitions,
       clockRanges: parsedWave.clockRanges,
@@ -1724,15 +1903,13 @@ async function createSession(content, transientState, previousSession, parameter
       exactSamples: sampleData?.exactSamples,
       scopeValues,
       changePoints,
-      sampleStep,
-      initialTransition: !parsedWave.wave.length
-        || parsedWave.transitions[0] === 0,
-      sampleTransitionCache: analogSamples && scopeValues
-        ? new Map([['numeric', parsedWave.transitions]])
-        : new Map(),
+      sampleStep: timing ? (Number.isInteger(timing.period) && Number.isInteger(timing.phase)
+        && !parsedWave.clockRanges.length ? 1 : 0.5) : sampleStep,
+      initialTransition,
+      sampleTransitionCache,
       conditionTransitionCache: new Map(),
       analogLevels: [],
-      range: analogSamples ? analogRange(analogSamples) : null,
+      range: sampleRange,
       busFormat: getBusFormat(source, row, sourceIndex, range),
       valueTable: getValueTable(source, row, sourceIndex, parsedWave.valueTable),
       analogFormat,
@@ -1766,15 +1943,15 @@ async function createSession(content, transientState, previousSession, parameter
     if (!FormulaEngine) throw new Error('Scope formula engine is unavailable');
     const signalNames = rows.map((row) => row.name);
     formulaAnalysis = FormulaEngine.analyzeDefinitions(formulaDefinitions, signalNames);
-    const sourceRows = new Map();
+    const sources = scopeReferenceIndex(rows);
+    const sourceRows = sources.first;
+    const inputs = bindPresetFormulaInputs(rows, formulaDefinitions, sources, formulaAnalysis);
+    const inputNames = inputs === formulaDefinitions ? signalNames : Array.from(sourceRows.keys());
+    const analysis = inputs === formulaDefinitions ? formulaAnalysis : FormulaEngine.analyzeDefinitions(inputs, inputNames);
     const sourceVersions = Object.create(null);
-    rows.forEach((row) => {
-      if (sourceRows.has(row.name)) return;
-      sourceRows.set(row.name, row);
-    });
     const halfCount = Math.max(2, Math.ceil(totalColumns) * 2);
     const requiredSources = new Set();
-    formulaAnalysis.items.forEach((item) => {
+    analysis.items.forEach((item) => {
       if (!item.valid) return;
       const formulaDependencies = new Set(item.dependencies || []);
       item.references.forEach((name) => {
@@ -1796,11 +1973,11 @@ async function createSession(content, transientState, previousSession, parameter
       }
       sourceVersions[name] = String(sourceRow.sourceVersion || '');
     });
-    const resolveSourceSamples = (name) => {
+    const resolveSourceSamples = (name, length = halfCount) => {
       const sourceRow = sourceRows.get(name);
       if (!sourceRow) return null;
-      const values = new Array(halfCount);
-      for (let halfIndex = 0; halfIndex < halfCount; halfIndex += 1) {
+      const values = new Array(length);
+      for (let halfIndex = 0; halfIndex < length; halfIndex += 1) {
         const value = sourceValueAtHalfIndex(sourceRow, halfIndex);
         values[halfIndex] = FormulaEngine.isUnknown(value) ? 'x' : value;
       }
@@ -1820,24 +1997,33 @@ async function createSession(content, transientState, previousSession, parameter
       if (restored) cacheEntries[row.name] = restored;
     });
     const evaluationOptions = {
-      analysis: formulaAnalysis,
+      analysis,
       resolveSourceSamples,
+      resolveSourcePoints(name, limit) {
+        const row = sourceRows.get(name);
+        if (row?.scopeValues) return FormulaEngine.compressChangePoints(row.scopeValues, rowSampleStep(row), limit);
+        if (row?.changePoints) return row.changePoints;
+        if (row?.samples?.length) {
+          return FormulaEngine.compressChangePoints(row.samples, rowSampleStep(row), limit, row.exactSamples);
+        }
+        return FormulaEngine.nativeWavePoints(row?.source, limit);
+      },
       sourceVersions,
       cacheEntries,
       totalColumns,
       sampleStep: 0.5,
       parallel: true,
-      workerUrl: 'visualwavedrom-formula-eval-worker.js?v=formula-samples-v3'
+      workerUrl: 'visualwavedrom-formula-eval-worker.js?v=stream-formula-v1'
     };
     formulaEvaluation = typeof FormulaEngine.evaluateDefinitionsLayeredAsync === 'function'
       ? await FormulaEngine.evaluateDefinitionsLayeredAsync(
-        formulaDefinitions,
-        signalNames,
+        inputs,
+        inputNames,
         evaluationOptions
       )
       : FormulaEngine.evaluateDerivedDefinitions(
-        formulaDefinitions,
-        signalNames,
+        inputs,
+        inputNames,
         evaluationOptions
       );
     const analysisById = new Map(formulaAnalysis.items.map((item) => [item.id, item]));
@@ -1864,7 +2050,10 @@ async function createSession(content, transientState, previousSession, parameter
         cachedKnownCount: entry && entry.cacheHit ? knownCount : 0,
         outputKnownCount: knownCount,
         cacheVersion: entry ? entry.version : '',
-        dependencyVersions: entry ? entry.dependencyVersions : {}
+        dependencyVersions: entry && inputs !== formulaDefinitions
+          ? Object.fromEntries(Object.entries(entry.dependencyVersions).map(([name, version]) =>
+            [sourceRows.get(name)?.name ?? name, version]))
+          : entry ? entry.dependencyVersions : {}
       };
       if (!item.valid || !entry) return;
       setFormulaOutput(row, entry.values, entry.changePoints, Number(entry.sampleStep || 0.5));
@@ -2027,6 +2216,9 @@ function multiWaveDelay(session, parent, member) {
 }
 
 function applySessionDelays(session, overrides, base) {
+  const previousDelays = session.delays;
+  const previousBoundaries = session.arrayBoundaries;
+  const previousTotal = session.totalColumns;
   session.delays = session.rows.map((row) => own(overrides, row.rowId)
     ? scopeDelayPair(overrides[row.rowId])
     : base?.[row.index] || scopeDelayPair(row.source.scope));
@@ -2041,6 +2233,15 @@ function applySessionDelays(session, overrides, base) {
   session.totalColumns = Math.ceil(session.rows.reduce(
     (total, row) => Math.max(total, comparisonLength(row, session)), 1
   ));
+  // A delay edit reuses the same groups and samples. The boundary list also
+  // includes the viewport extent, so reuse it only on the same time axis.
+  if (previousBoundaries?.size && previousTotal === session.totalColumns) {
+    previousBoundaries.forEach((times, group) => {
+      if (group.members.every(row => previousDelays[row.index].offset === rowDelay(session, row))) {
+        session.arrayBoundaries.set(group, times);
+      }
+    });
+  }
   return session;
 }
 
@@ -2110,18 +2311,44 @@ function scopeArraySample(row, column, session) {
 
 function scopeArrayBoundaries(group, total, session) {
   if (session.arrayBoundaries.has(group)) return session.arrayBoundaries.get(group);
-  const boundaries = new Set([0, total]);
+  // Dense members repeatedly mark the same half cycles. Limit scratch space
+  // to 8 MiB and never size it by the leading gap of a sparse capture.
+  const dense = total <= 4 * 1024 * 1024 && group.members.every(row => !row.waveTiming)
+    && group.members.some(row => (row.sampleTransitionCache.get('runs')?.length
+      || row.samples?.length || row.segments.length) * 2 >= total);
+  const marked = dense ? new Uint8Array(total * 2) : null;
+  // Integer and half-cycle slots fill independently when members are shifted.
+  const missing = [total - 1, total];
+  const boundaries = dense ? null : new Set([0, total]);
   // A tuple changes precisely when any component changes. Cache only those
   // times, not another full copy of the imported samples or tuple strings.
   group.members.forEach((row) => {
     const delay = rowDelay(session, row);
+    if (marked && !missing[delay % 1 ? 1 : 0]
+        && (rowCursorStep(row) === 1 || (!missing[0] && !missing[1]))) return;
     const add = (column) => {
       const shifted = column + delay;
-      if (shifted > 0 && shifted < total) boundaries.add(shifted);
+      if (shifted <= 0 || shifted >= total) return;
+      if (!marked) {
+        boundaries.add(shifted);
+        return;
+      }
+      const slot = shifted * 2;
+      if (!marked[slot]) {
+        marked[slot] = 1;
+        missing[slot & 1]--;
+      }
     };
     if (row.samples && !row.changePoints && !row.scopeValues) {
       let previous = null;
       const step = rowSampleStep(row);
+      const runs = row.sampleTransitionCache.get('runs');
+      if (runs) {
+        if (Number.isFinite(row.samples[0])) add(0);
+        for (let i = 1; i < runs.length; i++) add(runs[i]);
+        if (Number.isFinite(row.samples[row.samples.length - 1])) add(row.samples.length * step);
+        return;
+      }
       for (let index = 0; index < row.samples.length; index += 1) {
         const sample = Number.isFinite(row.samples[index]) ? busSample(row, index) : null;
         if (sample !== previous) add(index * step);
@@ -2138,7 +2365,11 @@ function scopeArrayBoundaries(group, total, session) {
     }
     if (previous !== 'x' && row.segments.length) add(row.segments.at(-1).end);
   });
-  const sorted = Array.from(boundaries).sort((a, b) => a - b);
+  const sorted = marked ? [0] : Array.from(boundaries).sort((a, b) => a - b);
+  if (marked) {
+    for (let i = 1; i < marked.length; i++) if (marked[i]) sorted.push(i / 2);
+    sorted.push(total);
+  }
   session.arrayBoundaries.set(group, sorted);
   return sorted;
 }
@@ -2289,7 +2520,9 @@ function clockEdgesInWindow(ranges, start, end, width) {
   if (!ranges?.length) return [];
   let index = findFirstSegment(ranges, start);
   if (index === ranges.length) return [];
-  const ordinal = (range, column) => range.offset + clamp(Math.ceil(column) - range.start, 0, range.end - range.start);
+  const ordinal = (range, column) => range.offset + Math.ceil(
+    clamp(column - range.start, 0, range.end - range.start) / (range.period || 1)
+  );
   const first = ordinal(ranges[index], start);
   const last = ranges[Math.min(ranges.length - 1, findFirstSegment(ranges, end))];
   const count = ordinal(last, end) - first;
@@ -2300,7 +2533,7 @@ function clockEdgesInWindow(ranges, start, end, width) {
     while (index + 1 < ranges.length && ranges[index + 1].offset <= edge) index++;
     const range = ranges[index];
     result.push({
-      column: range.start + (edge - range.offset),
+      column: range.start + (edge - range.offset) * (range.period || 1),
       edge: range.symbol.toLowerCase() === 'p' ? 'rising' : 'falling',
       marked: range.symbol === range.symbol.toUpperCase()
     });
@@ -2389,11 +2622,38 @@ function sampledSegmentsInWindow(row, start, end, mode, formatBus) {
   return selected;
 }
 
-function sampledBucketsInWindow(row, start, end, width, mode, formatBus) {
+// Four numbers per pixel. Send each distinct formatted label only once per
+// row, keeping wide integers and mapped text intact across the worker boundary.
+function busPixelBuffer(count, start, end) {
+  return { numbers: new Float64Array(count * 4), busLabels: ['', '*'], sampled: true, start, end, delay: 0 };
+}
+
+function writeBusPixel(buffer, indices, pixel, flags, changes, first, last, value) {
+  let label = !value ? 0 : value === '*' ? 1 : indices.get(value);
+  if (label === undefined) {
+    label = buffer.busLabels.push(value) - 1;
+    indices.set(value, label);
+  }
+  const p = pixel * 4;
+  const numbers = buffer.numbers;
+  numbers[p] = changes * 32 + flags;
+  numbers[p + 1] = first;
+  numbers[p + 2] = last;
+  numbers[p + 3] = label;
+}
+
+function sampledBucketsInWindow(row, start, end, width, mode, formatBus, busFormat, compact) {
   const bucketCount = Math.max(1, Math.floor(width));
   const span = end - start;
   const sampleCount = row.samples ? row.samples.length : 0;
   const step = rowSampleStep(row);
+  const coveredEnd = sampleCount * step;
+  // Compare unmapped numbers by displayed bits before formatting. Mixed
+  // pixels don't need individual labels. Keep exact tokens for wide buses.
+  const format = mode === 'bus' && normalizeBusFormat(busFormat);
+  const numeric = format && format.bitWidth <= 32 && !row.exactSamples
+    && row.range?.min >= Number.MIN_SAFE_INTEGER && row.range.max <= Number.MAX_SAFE_INTEGER
+    && !Object.keys(row.valueTable || {}).length;
   const transitions = transitionColumnsForMode(row, mode);
   const epsilon = 1e-7;
   let transitionLow = 0;
@@ -2407,41 +2667,44 @@ function sampledBucketsInWindow(row, start, end, width, mode, formatBus) {
     }
   }
   let transitionIndex = transitionLow;
-  const buckets = [];
+  while (transitionIndex < transitions.length && transitions[transitionIndex] <= epsilon) transitionIndex++;
+  const labelIndices = compact && format ? new Map() : null;
+  const buckets = labelIndices ? busPixelBuffer(bucketCount, start, end) : [];
   for (let pixel = 0; pixel < bucketCount; pixel += 1) {
     const bucketStart = start + span * pixel / bucketCount;
     const bucketEnd = start + span * (pixel + 1) / bucketCount;
-    const firstIndex = Math.max(0, Math.floor(bucketStart / step));
+    let sampleIndex = Math.max(0, Math.floor(bucketStart / step));
     let high = false;
     let low = false;
-    let unknown = false;
+    // A shorter row can end inside a pixel without an explicit X sample.
+    let unknown = bucketEnd > coveredEnd;
     let bus = false;
     let value = '';
-    let valueSet = false;
-    let binary = true;
-    let finiteSeen = false;
+    let firstValue, firstKey;
+    let binary = !unknown;
     let changes = 0;
     let eventStart = null;
     let eventEnd = null;
 
-    function observeSample(sampleIndex) {
+    for (;;) {
       const sample = sampleIndex < sampleCount ? row.samples[sampleIndex] : Number.NaN;
       if (!Number.isFinite(sample)) {
         unknown = true;
         binary = false;
       } else if (mode === 'bus') {
-        bus = true;
-        finiteSeen = true;
         if (sample === 1) high = true;
         else if (sample === 0) low = true;
         else binary = false;
-        if (value !== '*' || !valueSet) {
-          const formatted = formatBus(String(busSample(row, sampleIndex)));
-          if (!valueSet) {
-            value = formatted;
-            valueSet = true;
-          } else if (value !== formatted) value = '*';
+        if (value !== '*') {
+          const key = numeric
+            ? (Number.isInteger(sample) ? interpretLowBits(sample, format.bitWidth, format.signed) : sample)
+            : formatBus(String(busSample(row, sampleIndex)));
+          if (!bus) {
+            firstKey = key;
+            firstValue = sample;
+          } else if (key !== firstKey) value = '*';
         }
+        bus = true;
       } else if (sample === 1) {
         high = true;
       } else if (sample === 0) {
@@ -2449,26 +2712,19 @@ function sampledBucketsInWindow(row, start, end, width, mode, formatBus) {
       } else {
         unknown = true;
       }
+      if (transitionIndex >= transitions.length || transitions[transitionIndex] >= bucketEnd - epsilon) break;
+      const transition = transitions[transitionIndex++];
+      changes++;
+      if (eventStart == null) eventStart = transition;
+      eventEnd = transition;
+      sampleIndex = Math.floor((transition + epsilon) / step);
     }
-
-    observeSample(firstIndex);
-    while (transitionIndex < transitions.length
-        && transitions[transitionIndex] < bucketStart - epsilon) {
-      transitionIndex += 1;
+    if (bus && value !== '*') value = numeric ? formatBus(String(firstValue)) : firstKey;
+    if (labelIndices) {
+      const flags = (high ? 1 : 0) | (low ? 2 : 0) | (unknown ? 4 : 0) | (bus ? 8 : 0) | (bus && binary ? 16 : 0);
+      writeBusPixel(buckets, labelIndices, pixel, flags, changes, eventStart, eventEnd, value);
+      continue;
     }
-    let bucketTransitionIndex = transitionIndex;
-    while (bucketTransitionIndex < transitions.length
-        && transitions[bucketTransitionIndex] < bucketEnd - epsilon) {
-      const transition = transitions[bucketTransitionIndex];
-      if (transition > epsilon && transition >= bucketStart - epsilon) {
-        changes += 1;
-        if (eventStart == null) eventStart = transition;
-        eventEnd = transition;
-        observeSample(Math.floor((transition + epsilon) / step));
-      }
-      bucketTransitionIndex += 1;
-    }
-    transitionIndex = bucketTransitionIndex;
     buckets.push({
       start: bucketStart,
       end: bucketEnd,
@@ -2477,7 +2733,7 @@ function sampledBucketsInWindow(row, start, end, width, mode, formatBus) {
       unknown,
       bus,
       value,
-      binary: bus && finiteSeen && binary,
+      binary: bus && binary,
       changes,
       eventStart,
       eventEnd
@@ -2487,19 +2743,34 @@ function sampledBucketsInWindow(row, start, end, width, mode, formatBus) {
 }
 
 function busLabelFormatter(row, busFormat) {
+  const format = normalizeBusFormat(busFormat);
+  const table = row.valueTable && Object.keys(row.valueTable).length ? row.valueTable : null;
+  const decimal = !table && format.radix === 10 && format.bitWidth <= 32;
   const labels = new Map();
   return (raw) => {
     const cached = labels.get(raw);
     if (cached !== undefined) return cached;
-    const label = formatMappedBusValue(raw, busFormat, row.valueTable);
+    // Decimal runs are often all distinct. Up to 15 digits are exactly
+    // representable; reuse the same low-bit interpretation as the pixel path.
+    if (decimal && /^[+-]?\d{1,15}$/.test(raw)) {
+      const label = String(interpretLowBits(Number(raw), format.bitWidth, format.signed));
+      if (labels.size < 64) labels.set(raw, label);
+      return label;
+    }
+    const label = table ? formatMappedBusValue(raw, format, table) : formatBusValue(raw, format);
     if (labels.size < 2048) labels.set(raw, label);
     return label;
   };
 }
 
+function busMaskValue(known, labels) {
+  return !known ? '' : known === 1 ? labels[0] : known === 2 ? labels[1] : known === 8 ? labels[2] : '*';
+}
+
 // At overview scale, aggregate the four digital states without allocating
 // a display object for every half cycle. Keep the first/last edge per pixel.
-function digitalBuckets(runs, first, start, end, width, formatBus) {
+function digitalBuckets(row, first, start, end, width, formatBus, compact) {
+  const runs = row.segments;
   const { starts, codes } = runs;
   const pixels = windowPixelBudget(width);
   let limit = firstEvent(starts, end);
@@ -2508,12 +2779,32 @@ function digitalBuckets(runs, first, start, end, width, formatBus) {
   if (limit - first <= pixels) return null;
   const labels = formatBus && ['0', '1', 'z'].map(formatBus);
   if (labels && (labels.some(label => !label) || new Set(labels).size < 3)) return null;
-  const result = [];
+  // The bus renderer only needs the state mask and the outermost events.
+  // Keep coordinates at double precision and send formatted labels once per row.
+  const numbers = compact && labels ? new Float64Array(pixels * 3) : null;
+  const result = numbers ? { numbers, busLabels: labels, start, end, delay: 0 } : [];
   const span = end - start;
+  const period = row.waveTiming?.period || 1;
+  const clocks = numbers && span >= 4 * pixels * period && row.clockRanges;
+  let clockIndex = clocks?.length ? findFirstSegment(clocks, start) : 0;
+  let clock = clocks && clocks[clockIndex];
   let index = first;
   for (let x = 0; x < pixels; x++) {
     const left = start + span * x / pixels;
     const right = start + span * (x + 1) / pixels;
+    // Inside one clock burst every half cycle is an edge. At a burst
+    // boundary resume the exact run scan (including any gaps and X states).
+    while (clock && left >= clock.end) clock = clocks[++clockIndex];
+    if (clock && left >= clock.start && right <= clock.end) {
+      const firstHalf = Math.floor((left - clock.start + 1e-7) * 2 / period) + 1;
+      const lastHalf = Math.ceil((right - clock.start - 1e-7) * 2 / period) - 1;
+      numbers[x * 3] = (lastHalf - firstHalf + 1) * 16 + 3;
+      numbers[x * 3 + 1] = clock.start + firstHalf * period / 2;
+      numbers[x * 3 + 2] = clock.start + lastHalf * period / 2;
+      index = -1;
+      continue;
+    }
+    if (index < 0) index = runs.indexAt(left);
     while (index + 1 < limit && starts[index + 1] <= left) index++;
     let mask = 1 << (codes[index] ?? 2);
     let from = index + 1;
@@ -2524,9 +2815,17 @@ function digitalBuckets(runs, first, start, end, width, formatBus) {
     if (starts[from] <= left + 1e-7) from++;
     if (starts[to] >= right - 1e-7) to--;
     const changes = Math.max(0, to - from + 1);
+    if (numbers) {
+      numbers[x * 3] = changes * 16 + mask;
+      if (changes) {
+        numbers[x * 3 + 1] = starts[from];
+        numbers[x * 3 + 2] = starts[to];
+      }
+      continue;
+    }
     // Bits 0..3 represent 0, 1, X and Z respectively. Only X is unknown on a bus.
     const known = labels ? mask & 11 : 0;
-    const value = !known ? '' : known === 1 ? labels[0] : known === 2 ? labels[1] : known === 8 ? labels[2] : '*';
+    const value = busMaskValue(known, labels);
     result.push({
       start: left, end: right, high: !labels && !!(mask & 2), low: !labels && !!(mask & 1),
       unknown: !!(mask & (labels ? 4 : 12)), bus: !!known, value, changes,
@@ -2536,8 +2835,59 @@ function digitalBuckets(runs, first, start, end, width, formatBus) {
   return result;
 }
 
-function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDecorations) {
-  const decorations = mode === 'bus' && omitBusDecorations ? {} : {
+// The visitor consumes the bucket immediately. Reuse one object instead of
+// allocating one per pixel, and coalesce consecutive quiet pixels of a run.
+function visitBusPixels(items, visit) {
+  const { numbers, busLabels: labels, sampled, start, end, delay, leading, trailing } = items;
+  const stride = sampled ? 4 : 3;
+  const flagCount = sampled ? 32 : 16;
+  const pixels = numbers.length / stride;
+  const span = end - start;
+  const bucket = { high: false, low: false };
+  let left = start + delay;
+  // An unchanging X (mask 4, zero edges) continues the delay padding.
+  // A separate stroke would restart the hatch pattern at the seam.
+  const joinLeft = leading && numbers[0] === 4;
+  const joinRight = trailing && numbers[numbers.length - stride] === 4;
+  if (leading && !joinLeft) visit(leading);
+  for (let x = 0; x < pixels; x++) {
+    const p = x * stride, code = numbers[p];
+    const mask = code & (flagCount - 1);
+    const changes = (code - mask) / flagCount;
+    if (!changes) {
+      while (x + 1 < pixels && numbers[(x + 1) * stride] === code
+          && (!sampled || numbers[(x + 1) * stride + 3] === numbers[p + 3])) x++;
+    }
+    bucket.start = left;
+    bucket.end = start + span * (x + 1) / pixels + delay;
+    if (joinRight && x === pixels - 1) bucket.end = trailing.end;
+    if (joinLeft && p === 0) {
+      visit({ start: leading.start, end: bucket.end, unknown: true });
+      left = bucket.end;
+      continue;
+    }
+    bucket.unknown = !!(mask & 4);
+    if (sampled) {
+      bucket.high = !!(mask & 1);
+      bucket.low = !!(mask & 2);
+      bucket.bus = !!(mask & 8);
+      bucket.binary = !!(mask & 16);
+      bucket.value = labels[numbers[p + 3]];
+    } else {
+      bucket.bus = !!(mask & 11);
+      bucket.value = busMaskValue(mask & 11, labels);
+    }
+    bucket.changes = changes;
+    bucket.eventStart = changes ? numbers[p + 1] + delay : null;
+    bucket.eventEnd = changes ? numbers[p + 2] + delay : null;
+    visit(bucket);
+    left = bucket.end;
+  }
+  if (trailing && !joinRight) visit(trailing);
+}
+
+function rowSegmentsInWindow(row, start, end, width, mode, busFormat, options) {
+  const decorations = mode === 'bus' && options.omitBusDecorations ? {} : {
     clockEdges: clockEdgesInWindow(row.clockRanges, start, end, width),
     gaps: pointEventsInWindow(row.gaps, start, end, width)
   };
@@ -2552,7 +2902,8 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDec
     if (visibleSampleCount > windowPixelBudget(width)) {
       return Object.assign({
         kind: 'buckets',
-        items: sampledBucketsInWindow(row, start, end, width, mode, formatBus)
+        items: sampledBucketsInWindow(row, start, end, width, mode, formatBus, busFormat,
+          options.omitBusDecorations && options.compactBusPixels)
       }, decorations);
     }
     selected = sampledSegmentsInWindow(row, start, end, mode, formatBus);
@@ -2560,7 +2911,8 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDec
     selected = [];
     const first = findFirstSegment(row.segments, start);
     if (row.segments instanceof DigitalRuns) {
-      const buckets = digitalBuckets(row.segments, first, start, end, width, formatBus);
+      const buckets = digitalBuckets(row, first, start, end, width, formatBus,
+        options.omitBusDecorations && options.compactBusPixels);
       if (buckets) return { kind: 'buckets', items: buckets, ...decorations };
     }
     for (let index = first; index < row.segments.length; index += 1) {
@@ -2600,7 +2952,8 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDec
 
   const bucketCount = Math.max(1, Math.floor(width));
   const span = end - start;
-  const buckets = [];
+  const labelIndices = formatBus && options.omitBusDecorations && options.compactBusPixels ? new Map() : null;
+  const buckets = labelIndices ? busPixelBuffer(bucketCount, start, end) : [];
   let segmentIndex = 0;
   for (let pixel = 0; pixel < bucketCount; pixel += 1) {
     const bucketStart = start + span * pixel / bucketCount;
@@ -2632,6 +2985,11 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat, omitBusDec
         eventEnd = segment.start;
       }
       cursor += 1;
+    }
+    if (labelIndices) {
+      const flags = (high ? 1 : 0) | (low ? 2 : 0) | (unknown ? 4 : 0) | (bus ? 8 : 0);
+      writeBusPixel(buckets, labelIndices, pixel, flags, changes, eventStart, eventEnd, value);
+      continue;
     }
     buckets.push({
       start: bucketStart,
@@ -2858,7 +3216,7 @@ function analogWindow(row, start, end, width, totalColumns, pack) {
 function sparseAnalogValueAt(row, column) {
   if (column < 0) return Number.NaN;
   const index = findFirstSegment(row.segments, column);
-  return column >= (row.segments[index]?.start ?? Infinity) ? row.sparseAnalog[index] : Number.NaN;
+  return column >= (row.segments.at(index)?.start ?? Infinity) ? row.sparseAnalog[index] : Number.NaN;
 }
 
 function sparseAnalogWindow(row, start, end, width) {
@@ -2867,23 +3225,23 @@ function sparseAnalogWindow(row, start, end, width) {
   // Rendering uses exact half-open intervals, unlike cursor edge snapping.
   function stopBefore(time) {
     const index = findFirstSegment(runs, time);
-    return runs[index]?.start < time ? index + 1 : index;
+    return runs.at(index)?.start < time ? index + 1 : index;
   }
   const stop = stopBefore(end);
   const pixels = windowPixelBudget(width);
   const decimated = stop - first > pixels;
   const step = rowSampleStep(row);
   function unknown(i, next) {
-    const from = Math.max(start, runs[i].start);
+    const from = Math.max(start, runs.at(i).start);
     items.push([from, null]);
-    appendAnalogUnknownRange(unknowns, from, Math.min(end, runs[next - 1].end));
+    appendAnalogUnknownRange(unknowns, from, Math.min(end, runs.at(next - 1).end));
   }
   function point(i) {
-    const run = runs[i], value = row.sparseAnalog[i];
+    const run = runs.at(i), value = row.sparseAnalog[i];
     if (!Number.isFinite(value)) return unknown(i, i + 1);
     const from = Math.max(start, run.start), to = Math.min(end, run.end);
     const next = row.sparseAnalog[i + 1];
-    const ramp = !row.stepInterpolation && Number.isFinite(next) && runs[i + 1].start === run.end;
+    const ramp = !row.stepInterpolation && Number.isFinite(next) && runs.at(i + 1).start === run.end;
     const holdEnd = ramp ? run.end - step : run.end;
     const at = x => ramp && x > holdEnd ? value + (next - value) * (x - holdEnd) / step : value;
     items.push([from, at(from)]);
@@ -2897,7 +3255,7 @@ function sparseAnalogWindow(row, start, end, width) {
     ensureAnalogLevels(index);
     const span = end - start;
     for (let i = first; i < stop;) {
-      const pixel = Math.max(0, Math.floor((runs[i].start - start) / span * pixels));
+      const pixel = Math.max(0, Math.floor((runs.at(i).start - start) / span * pixels));
       const boundary = start + (pixel + 1) / pixels * span;
       const next = clamp(stopBefore(boundary), i + 1, stop);
       visitAnalogBucket(index, i, next, point, unknown);
@@ -2906,7 +3264,7 @@ function sparseAnalogWindow(row, start, end, width) {
   } else {
     for (let i = first; i < stop; i++) point(i);
   }
-  const covered = stop > first ? Math.min(end, runs[stop - 1].end) : start;
+  const covered = stop > first ? Math.min(end, runs.at(stop - 1).end) : start;
   appendAnalogUnknownRange(unknowns, covered, end);
   return { kind: 'points', interpolation: 'linear', items, unknowns, range: row.range, sampleEnd: covered };
 }
@@ -2916,7 +3274,7 @@ function delayedRowWindow(row, start, end, width, mode, total, busFormat, delay,
   const render = (from, to, pixels) => row.sparseAnalog && mode === 'analog'
     ? sparseAnalogWindow(row, from, to, pixels)
     : analog ? analogWindow(row, from, to, pixels, Math.max(1, total - delay), options.packWindow)
-      : rowSegmentsInWindow(row, from, to, pixels, mode, busFormat, options.omitBusDecorations);
+      : rowSegmentsInWindow(row, from, to, pixels, mode, busFormat, options);
   if (!delay) return render(start, end, width);
   const first = Math.max(start, delay);
   const last = Math.min(end, sourceLength + delay);
@@ -2941,6 +3299,12 @@ function delayedRowWindow(row, start, end, width, mode, total, busFormat, delay,
       data.sampleEnd += delay;
     }
     data.unknowns = unknowns;
+    return data;
+  }
+  if (data.items.busLabels) {
+    data.items.delay = delay;
+    if (first > start) data.items.leading = { start, end: first, unknown: true };
+    if (delay > 0 && last < end) data.items.trailing = { start: last, end, unknown: true };
     return data;
   }
   for (const item of data.items) {
@@ -3111,25 +3475,50 @@ function analogRowForFormat(row, requestedFormat) {
   }
   const key = format.type + ':' + format.bitWidth + ':' + format.fractionalBits + ':' + format.interpolation;
   if (row.analogCache && row.analogCache.has(key)) return row.analogCache.get(key);
-  // Older libraries may have change points without the import marker.
-  // A large leading index must not allocate a sample for every absent cycle.
-  if (row.changePoints && !row.formula && (row.source.scope?.sparseImport
-      || (!sourceValues && row.changePoints.totalSamples > 4 * row.segments.length))) {
-    const sparseAnalog = Float64Array.from(row.segments, (run) => parseAnalogValueNormalized(run.value, format));
-    const derived = { ...row, sparseAnalog, stepInterpolation, range: analogRange(sparseAnalog), analogFormat: format };
+  // Long periods and leading offsets must not allocate a sample per absent cycle.
+  const sparseWave = row.waveTiming && row.waveTiming.end > 4 * row.segments.length * rowSampleStep(row);
+  const sparsePoints = row.changePoints && (row.source.scope?.sparseImport
+    || (!sourceValues && row.changePoints.totalSamples > 4 * row.segments.length));
+  if ((!row.formula && (sparseWave || sparsePoints))
+      || (row.formula && sparsePoints && row.changePoints.totalSamples >= 262144)) {
+    let segments = row.segments;
+    let sparseAnalog = Float64Array.from(segments, (run) => parseAnalogValueNormalized(run.value, format));
+    if (singleFormulaPhase && !stepInterpolation) {
+      // The missing half-sample differs from a held bus only immediately
+      // before a change. Split that half-cycle, not the entire duration.
+      const runs = [], values = [];
+      for (let i = 0; i < segments.length; i++) {
+        const run = segments[i], left = sparseAnalog[i], right = sparseAnalog[i + 1];
+        if (i + 1 < segments.length && Number.isFinite(left) && left !== right) {
+          const middle = run.end - 0.5;
+          if (middle > run.start) {
+            runs.push({ start: run.start, end: middle });
+            values.push(left);
+          }
+          runs.push({ start: middle, end: run.end });
+          values.push(left / 2 + right / 2);
+        } else {
+          runs.push(run);
+          values.push(left);
+        }
+      }
+      segments = runs;
+      sparseAnalog = Float64Array.from(values);
+    }
+    const derived = { ...row, segments, sparseAnalog, stepInterpolation, range: analogRange(sparseAnalog), analogFormat: format };
     return cacheAnalogRow(row, key, derived);
   }
   const changePointSamples = !sourceValues && row.changePoints
     ? numericSamplesFromChangePoints(row.changePoints, format)
     : null;
   const values = sourceValues || rawSamples;
-  const clockSamples = !values && !changePointSamples && hasClockRanges(row);
-  const sampleStep = values || changePointSamples
+  const waveEnd = row.waveTiming?.end ?? row.wave.length;
+  const sampleStep = values || changePointSamples || row.waveTiming
     ? rowSampleStep(row)
-    : (clockSamples ? 0.5 : 1);
+    : (hasClockRanges(row) ? 0.5 : 1);
   const samples = changePointSamples || new Float64Array(values
     ? Math.max(1, values.length)
-    : Math.max(1, Math.ceil(row.wave.length / sampleStep)));
+    : Math.max(1, Math.ceil(waveEnd / sampleStep)));
   if (values) {
     const exact = rawSamples && format.type !== 'float' ? row.exactSamples : null;
     for (let index = 0; index < values.length; index++) {
@@ -3151,7 +3540,7 @@ function analogRowForFormat(row, requestedFormat) {
     samples.fill(Number.NaN);
     const sourceLength = Math.min(
       samples.length,
-      Math.ceil(row.wave.length / sampleStep)
+      Math.ceil(waveEnd / sampleStep)
     );
     let segmentIndex = 0;
     for (let sampleIndex = 0; sampleIndex < sourceLength; sampleIndex += 1) {
@@ -3252,7 +3641,7 @@ function gapAtColumn(row, column) {
   return false;
 }
 
-function lttbIndexes(samples, threshold) {
+function lttbIndexes(samples, threshold, timeAt) {
   const length = samples ? samples.length : 0;
   if (!length) return [];
   if (threshold >= length) return Array.from({ length }, (_, i) => i);
@@ -3270,12 +3659,12 @@ function lttbIndexes(samples, threshold) {
     let avgCount = 0;
     for (let index = avgStart; index < avgEnd; index += 1) {
       if (!Number.isFinite(samples[index])) continue;
-      avgX += index;
+      avgX += timeAt ? timeAt(index) : index;
       avgY += samples[index];
       avgCount += 1;
     }
     if (!avgCount) {
-      avgX = (avgStart + avgEnd - 1) / 2;
+      avgX = timeAt ? (timeAt(avgStart) + timeAt(avgEnd - 1)) / 2 : (avgStart + avgEnd - 1) / 2;
       avgY = Number.isFinite(samples[a]) ? samples[a] : 0;
       avgCount = 1;
     }
@@ -3284,7 +3673,7 @@ function lttbIndexes(samples, threshold) {
 
     const rangeStart = Math.floor(bucket * every) + 1;
     const rangeEnd = Math.min(length - 1, Math.floor((bucket + 1) * every) + 1);
-    const pointAX = a;
+    const pointAX = timeAt ? timeAt(a) : a;
     const pointAY = Number.isFinite(samples[a]) ? samples[a] : 0;
     let maxArea = -1;
     let nextA = rangeStart;
@@ -3292,7 +3681,7 @@ function lttbIndexes(samples, threshold) {
       const pointY = Number.isFinite(samples[index]) ? samples[index] : pointAY;
       const area = Math.abs(
         (pointAX - avgX) * (pointY - pointAY)
-        - (pointAX - index) * (avgY - pointAY)
+        - (pointAX - (timeAt ? timeAt(index) : index)) * (avgY - pointAY)
       );
       if (area > maxArea) {
         maxArea = area;
@@ -3342,143 +3731,171 @@ function distributedCandidateColumns(entries, target, rangeStart, rangeEnd) {
   return buckets.filter(Boolean).map((entry) => entry.column);
 }
 
-function chooseColumns(
-  targetPoints,
-  lockedColumns,
-  method,
-  requestedStart,
-  requestedEnd,
-  modes,
-  analogFormats
-) {
-  const total = activeSession.totalColumns;
-  const rangeStart = clamp(Math.floor(finiteNumber(requestedStart) || 0), 0, Math.max(0, total - 1));
-  const rangeEnd = clamp(
-    Math.ceil(finiteNumber(requestedEnd) || total),
-    rangeStart + 1,
-    total
-  );
-  const rangeLength = rangeEnd - rangeStart;
-  const target = clamp(Math.floor(targetPoints || 100), 2, Math.max(2, rangeLength));
-  if (target >= rangeLength) {
-    return Array.from({ length: rangeLength }, (_value, index) => rangeStart + index);
+function transitionRange(row, mode, start, end) {
+  const events = transitionColumnsForMode(row, mode);
+  return { events, first: firstEvent(events, start), stop: firstEvent(events, end) };
+}
+
+function addTransitionCandidates(row, mode, start, end, delay, budget, add, format) {
+  const { events, first, stop } = transitionRange(row, mode, start - delay, end - delay);
+  const count = stop - first;
+  const limit = Math.max(32, budget * 2);
+  if (count <= limit) {
+    const continuous = mode === 'analog' && !useStepInterpolation(row, format || row.analogFormat);
+    const step = rowSampleStep(row);
+    for (let i = first; i < stop; i++) {
+      add(events[i] + delay, 12000);
+      if (continuous) add(events[i] + delay - step, 1100);
+    }
+  } else {
+    // Sample adjacent edges in dense bursts so a regular clock cannot alias to one level.
+    const pairs = Math.floor(limit / 2);
+    for (let i = 0; i < pairs; i++) {
+      const index = first + Math.floor(i * (count - 2) / (pairs - 1));
+      add(events[index] + delay, 1000);
+      add(events[index + 1] + delay, 1000);
+    }
   }
-  const selectedMethod = String(method || 'event-preserving');
-  const includeTransitions = selectedMethod === 'event-preserving' || selectedMethod === 'transitions';
-  const includeAnalog = selectedMethod === 'event-preserving' || selectedMethod === 'lttb';
+}
+
+// Sparse inputs carry one value per run, not per cycle. Keep real timestamps
+// when computing the triangle areas, including the run crossing the left edge.
+function analogSlice(row, start, end, delay) {
+  const step = rowSampleStep(row);
+  if (row.sparseAnalog) {
+    const runs = row.segments;
+    const first = findFirstSegment(runs, start - delay);
+    let stop = findFirstSegment(runs, end - delay);
+    if (runs.at(stop)?.start < end - delay) stop++;
+    return {
+      values: row.sparseAnalog.subarray(first, stop),
+      column: i => Math.max(start, runs.at(first + i).start + delay),
+      last: i => Math.min(end, runs.at(first + i).end + delay) - step
+    };
+  }
+  const first = clamp(Math.ceil((start - delay) / step), 0, row.samples.length);
+  const stop = clamp(Math.ceil((end - delay) / step), first, row.samples.length);
+  return { values: row.samples.subarray(first, stop), column: i => (first + i) * step + delay };
+}
+
+function addAnalogCandidates(row, start, end, delay, budget, add) {
+  const { values, column, last } = analogSlice(row, start, end, delay);
+  if (!values.length) return;
+  const changes = [];
+  const limit = Math.max(32, budget * 2);
+  let low = -1, high = -1;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (changes.length <= limit && (!i || !Object.is(value, values[i - 1]))) changes.push(i);
+    if (!Number.isFinite(value)) continue;
+    if (low < 0 || value < values[low]) low = i;
+    if (high < 0 || value > values[high]) high = i;
+  }
+  if (low < 0) return;
+  const step = rowSampleStep(row);
+  if (changes.length <= limit) {
+    for (const index of changes) {
+      const x = column(index);
+      add(x, 11000);
+      // Hold the previous level up to the sample preceding a narrow pulse.
+      if (!row.stepInterpolation) add(x - step, 1100);
+    }
+  } else {
+    for (const i of lttbIndexes(values, Math.min(values.length, budget), last ? column : null)) {
+      add(column(i), 700);
+    }
+  }
+  // LTTB can pick only one candidate in a bucket containing both extremes.
+  for (const i of [low, high]) {
+    const x = column(i);
+    add(x, 14000);
+    if (low !== high) {
+      add(x - step, 1100);
+      add(x + step, 1100);
+    }
+  }
+}
+
+function simplifyStep(session, method) {
+  if (method === 'uniform') return 1;
+  return session.rows.some(row => comparisonStep(row, session) === 0.5) ? 0.5 : 1;
+}
+
+function chooseColumns(payload, rangeStart, rangeEnd, step) {
+  const { targetPoints, lockedColumns, modes, analogFormats } = payload;
+  const method = payload.method || 'event-preserving';
+  const length = (rangeEnd - rangeStart) / step;
+  const target = Math.min(length, Math.max(2, Math.floor(finiteNumber(targetPoints) || 100)));
+  // Every retained point expands into values, labels, decorations and an editable
+  // snapshot for each row. Reject oversized requests before allocating any of it.
+  const limit = Math.min(1000000, Math.floor(2000000 / Math.max(1, activeSession.rows.length)));
+  if (target > limit) throw new Error('简化数据量过大，请缩小范围或将目标点数设为 ' + limit + ' 以内');
+  const locked = new Set((lockedColumns || []).filter(column =>
+    Number.isFinite(column) && column >= rangeStart && column < rangeEnd));
+  if (locked.size > target) throw new Error('所选范围有 ' + locked.size + ' 个保留关键点，请增加目标点数或取消部分关键点');
+  if (target === length && Array.from(locked).every(column => Number.isInteger(column / step))) {
+    return Array.from({ length }, (_, i) => rangeStart + i * step);
+  }
+
+  const includeTransitions = method === 'event-preserving' || method === 'transitions';
+  const includeAnalog = method === 'event-preserving' || method === 'lttb';
   const scores = new Map();
   function add(column, score) {
-    const value = clamp(Math.round(column), rangeStart, rangeEnd - 1);
-    scores.set(value, Math.max(scores.get(value) || 0, score));
+    if (column >= rangeStart && column < rangeEnd && !locked.has(column)) {
+      scores.set(column, Math.max(scores.get(column) || 0, score));
+    }
   }
-  add(rangeStart, 10000);
-  add(rangeEnd - 1, 10000);
-  (lockedColumns || []).forEach((column) => {
-    if (column >= rangeStart && column < rangeEnd) add(column, 20000);
+  add(rangeStart, 16000);
+  add(rangeEnd - step, 16000);
+
+  const budget = Math.max(8, Math.floor(target / Math.max(1, activeSession.rows.length)));
+  activeSession.rows.forEach(row => {
+    const mode = modes?.[row.index] || row.mode;
+    const delay = rowDelay(activeSession, row);
+    if (row.multiWave) return; // Its components already participate on their own rows.
+    if (includeAnalog && mode === 'analog') {
+      const analog = analogRowForFormat(row, analogFormats?.[row.index]);
+      addAnalogCandidates(analog, rangeStart, rangeEnd, delay, budget, add);
+    } else if (includeTransitions) {
+      addTransitionCandidates(row, mode, rangeStart, rangeEnd, delay, budget, add, analogFormats?.[row.index]);
+    } else return;
+    // A shorter signal becomes unknown before the end of this snapshot.
+    const end = comparisonLength(row, activeSession);
+    if (end > rangeStart && end < rangeEnd) add(end, 11000);
   });
 
-  const rowBudget = Math.max(8, Math.floor(target / Math.max(1, activeSession.rows.length)));
-  activeSession.rows.forEach((row) => {
-    const mode = modes && modes[row.index] || row.mode;
-    const delay = rowDelay(activeSession, row);
-    const analogRow = includeAnalog && mode === 'analog'
-      ? analogRowForFormat(row, analogFormats && analogFormats[row.index])
-      : null;
-    if (includeTransitions && mode !== 'analog') {
-      const rowTransitions = transitionColumnsForMode(row, mode).filter((column) => (
-        column + delay >= rangeStart && column + delay < rangeEnd
-      ));
-      const sparseTransitionLimit = Math.max(32, Math.floor(rowBudget * 0.5));
-      const preserveAllTransitions = rowTransitions.length <= sparseTransitionLimit;
-      rowTransitions.forEach((column) => {
-        const segment = segmentAt(row, column + 1e-7);
-        const transitionScore = preserveAllTransitions
-          ? 12000
-          : (segment && segment.kind === 'bus' ? 850 : 1000);
-        add(column + delay, transitionScore);
-      });
+  for (let i = 0; i < target; i++) {
+    add(rangeStart + Math.round(i * (length - 1) / (target - 1)) * step, 300);
+  }
+  const entries = Array.from(scores).sort((a, b) => a[0] - b[0]);
+  const selected = new Set(locked);
+  // Allocate the strongest candidates first. Spread ties over time, never
+  // displace a locked point with an end point or another signal's events.
+  const tiers = new Map();
+  for (const [column, score] of entries) {
+    if (score < 10000) continue;
+    if (!tiers.has(score)) tiers.set(score, []);
+    tiers.get(score).push(column);
+  }
+  for (const score of [...tiers.keys()].sort((a, b) => b - a)) {
+    if (selected.size === target) break;
+    for (const col of evenlyReducedColumns(tiers.get(score), target - selected.size)) selected.add(col);
+  }
+  if (selected.size < target) {
+    const candidates = entries.filter(([, score]) => score < 10000);
+    for (const col of distributedCandidateColumns(candidates, target - selected.size, rangeStart, rangeEnd)) {
+      selected.add(col);
     }
-    if (analogRow?.samples) {
-      const step = rowSampleStep(analogRow);
-      const sampleStart = clamp(Math.ceil((rangeStart - delay) / step), 0, analogRow.samples.length);
-      const sampleEnd = clamp(Math.ceil((rangeEnd - delay) / step), sampleStart, analogRow.samples.length);
-      const rangeSamples = analogRow.samples.subarray(sampleStart, sampleEnd);
-      let min = Infinity, max = -Infinity, minColumn, maxColumn;
-      lttbIndexes(
-        rangeSamples,
-        Math.min(rangeSamples.length, rowBudget)
-      ).forEach((rangeSampleIndex) => {
-        const sampleIndex = sampleStart + rangeSampleIndex;
-        const column = sampleColumn(analogRow, sampleIndex) + delay;
-        if (column < rangeStart || column >= rangeEnd) return;
-        add(column, 700);
-        const value = analogRow.samples[sampleIndex];
-        if (value < min) { min = value; minColumn = column; }
-        if (value > max) { max = value; maxColumn = column; }
-      });
-      // Do not discard a peak when multiple candidates land in the same display bucket.
-      if (min < max) {
-        add(minColumn, 900);
-        add(maxColumn, 900);
+    // Several important points can share one bucket. Fill remaining slots
+    // by score before considering additional uniform samples.
+    if (selected.size < target) {
+      for (const [col] of candidates.sort((a, b) => b[1] - a[1])) {
+        selected.add(col);
+        if (selected.size === target) break;
       }
     }
-  });
-
-  const uniformCount = Math.max(2, target);
-  for (let index = 0; index < uniformCount; index += 1) {
-    add(rangeStart + index * (rangeLength - 1) / Math.max(1, uniformCount - 1), 300);
   }
-
-  const entries = Array.from(scores.entries()).sort((left, right) => left[0] - right[0]);
-  const mandatoryColumns = entries
-    .filter((entry) => entry[1] >= 10000)
-    .map((entry) => entry[0]);
-  let selected = evenlyReducedColumns(mandatoryColumns, target);
-  const selectedSet = new Set(selected);
-
-  let remaining = target - selected.length;
-  const priorityEntries = entries.filter((entry) => (
-    entry[1] >= 700 && entry[1] < 10000 && !selectedSet.has(entry[0])
-  ));
-  if (priorityEntries.length <= Math.floor(remaining * 0.5)) {
-    priorityEntries.forEach((entry) => {
-      if (selected.length >= target || selectedSet.has(entry[0])) return;
-      selectedSet.add(entry[0]);
-      selected.push(entry[0]);
-    });
-  }
-
-  remaining = target - selected.length;
-  if (remaining > 0) {
-    const candidates = entries.filter((entry) => !selectedSet.has(entry[0]));
-    distributedCandidateColumns(candidates, remaining, rangeStart, rangeEnd)
-      .forEach((column) => {
-        if (selected.length >= target || selectedSet.has(column)) return;
-        selectedSet.add(column);
-        selected.push(column);
-      });
-  }
-
-  for (let index = 0; selected.length < target && index < target * 8; index += 1) {
-    const column = Math.round(
-      rangeStart + index * (rangeLength - 1) / Math.max(1, target * 8 - 1)
-    );
-    if (selectedSet.has(column)) continue;
-    selectedSet.add(column);
-    selected.push(column);
-  }
-  if (selected.length < target) {
-    entries
-      .slice()
-      .sort((left, right) => right[1] - left[1] || left[0] - right[0])
-      .forEach((entry) => {
-        if (selected.length >= target || selectedSet.has(entry[0])) return;
-        selectedSet.add(entry[0]);
-        selected.push(entry[0]);
-      });
-  }
-  selected = Array.from(new Set(selected)).sort((left, right) => left - right);
-  return selected.slice(0, target);
+  return Array.from(selected).sort((a, b) => a - b);
 }
 
 function displayStateAtColumn(row, column, mode, analogFormat, session = activeSession, delay = rowDelay(session, row), hidden, formats) {
@@ -3762,12 +4179,25 @@ function snapCursor(payload) {
 // The displayed bus may come from samples alone, with no corresponding WaveDrom
 // cells. Keep compressed rows as runs, even for very large leading x regions.
 function conditionSeries(row, mode, analogFormat, packed = false) {
+  if (row.retainedSeries) return { ...row.retainedSeries };
   const analog = mode === 'analog' ? analogRowForFormat(row, analogFormat) : null;
   // Match scopeArraySample's preference for the source over decoded samples.
   const rawSegments = packed && (row.scopeValues || row.changePoints);
   const samples = analog ? analog.samples : rawSegments ? null : row.samples;
   if (samples?.length && !analog?.sparseAnalog) {
     const step = rowSampleStep(analog || row);
+    const runs = row.sampleTransitionCache.get('runs');
+    if (runs && (mode === 'bus' || (analog && samples === row.samples))) {
+      return {
+        count: runs.length, step, end: samples.length * step, runs,
+        indexAt: column => retainedPointIndex(runs, column),
+        columnAt: index => runs[index],
+        valueAt(index) {
+          const value = samples[runs[index] / step];
+          return analog || Number.isFinite(value) ? value : 'x';
+        }
+      };
+    }
     return {
       count: samples.length, step, end: samples.length * step,
       indexAt: column => Math.floor(column / step),
@@ -3780,7 +4210,7 @@ function conditionSeries(row, mode, analogFormat, packed = false) {
       }
     };
   }
-  const segments = row.segments;
+  const segments = analog?.segments || row.segments;
   const packedDigital = segments instanceof DigitalRuns;
   return {
     count: segments.length, segments,
@@ -3788,8 +4218,8 @@ function conditionSeries(row, mode, analogFormat, packed = false) {
     end: segments.at(-1)?.end || 0,
     indexAt: column => findFirstSegment(segments, column),
     columnAt: index => packedDigital ? segments.starts[index] : segments[index].start,
-    valueAt: index => packedDigital ? digitalStates[segments.codes[index]]
-      : analog ? analog.sparseAnalog[index] : segmentConditionValue(segments[index], mode)
+    valueAt: index => analog ? analog.sparseAnalog[index]
+      : packedDigital ? digitalStates[segments.codes[index]] : segmentConditionValue(segments[index], mode)
   };
 }
 
@@ -3831,9 +4261,14 @@ function conditionSequenceColumn(series, column, direction, sequence, phase, end
       if (sequence[offset](series.valueAt(index))) continue;
       // This same offset will keep failing until it leaves the current run.
       const run = series.segments?.at(index);
-      if (!run) start += direction;
-      else if (direction > 0) start = Math.ceil((run.end - origin) / step) - offset;
-      else start = Math.ceil((run.start - origin) / step) - offset - 1;
+      if (!run && !series.runs) start += direction;
+      else if (direction > 0) {
+        const right = run ? run.end : series.runs[index + 1] ?? series.end;
+        start = Math.ceil((right - origin) / step) - offset;
+      } else {
+        const left = run ? run.start : series.runs[index];
+        start = Math.ceil((left - origin) / step) - offset - 1;
+      }
       break;
     }
     if (offset === sequence.length) return origin + start * step;
@@ -3937,7 +4372,54 @@ function findSignalCondition(row, options, delay, analogFormat, scale) {
     && conditionMatchesAt(series, rawColumn, end, test)};
 }
 
+function retainedPointIndex(columns, column) {
+  let low = 0, high = columns.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (columns[middle] <= column) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+function navigateRetainedPoints(payload) {
+  // Search consecutive retained samples, not consecutive original cycles.
+  // A cursor between two retained points must be able to reach either one.
+  const startedAt = Date.now();
+  const {columns, values, mode} = payload.retained;
+  const count = columns.length;
+  const index = retainedPointIndex(columns, payload.column);
+  const series = {
+    count, end: count, step: 1, indexAt: Math.floor, columnAt: i => i,
+    valueAt: i => mode === 'analog' ? finiteNumber(values[i])
+      : values[i] == null || values[i] === '' ? 'x' : values[i]
+  };
+  const row = {retainedSeries: series, transitions: [0]};
+  const bus = mode === 'bus' ? normalizeBusFormat(payload.busFormat) : null;
+  const expression = payload.condition;
+  const options = {
+    session: {totalColumns: count}, mode, bus, expression,
+    direction: payload.direction < 0 ? -1 : 1, includeStart: payload.includeStart,
+    column: columns[index] === payload.column ? index : index + 0.5,
+    test: expression ? compileCondition(expression, mode, bus, row) : null
+  };
+  let result;
+  const steps = clamp(Math.floor(payload.count || 1), 1, 32);
+  for (let i = 0; i < steps; i++) {
+    const hit = findSignalCondition(row, options, 0);
+    if (hit.column == null) {
+      if (!result) result = {found: false, currentMatches: hit.currentMatches};
+      break;
+    }
+    result = {found: true, column: columns[hit.column], value: series.valueAt(hit.column)};
+    options.column = hit.column;
+    options.includeStart = false;
+  }
+  return {...result, source: 'simplified', rowIndex: payload.rowIndex, lookupMs: Date.now() - startedAt};
+}
+
 function navigateCursor(payload, session = activeSession) {
+  if (payload.retained) return navigateRetainedPoints(payload);
   let result = navigateOneCursorStep(payload, session);
   // Key repeats arriving during a lookup share one round trip. Stop on the
   // last actual hit, even if there are fewer edges than requested.
@@ -4136,13 +4618,14 @@ function scopeReferenceEdits(scope, renames) {
   return Object.keys(edits).length ? edits : null;
 }
 
-function renameTransientReferences(state, renames) {
-  if (!renames.size) return false;
+function renameTransientReferences(state, plan) {
   for (const id of Object.keys(state.formulas || {})) {
+    const renames = scopeRowRenames(plan, state, id);
     state.formulas[id] = FormulaEngine.renameFormulaReferences(state.formulas[id], renames);
   }
   let changed = false;
   for (const id of Object.keys(state.multiWaves || {})) {
+    const renames = scopeRowRenames(plan, state, id);
     const edits = scopeReferenceEdits({
       multiWave: state.multiWaves[id], multiWaveScales: state.multiWaveScales?.[id]
     }, renames);
@@ -4172,18 +4655,14 @@ function applySignalNames(source, payload) {
   });
   restoreSignalConfigs(source, bindings);
   // Resolve against original names once, even for swaps and duplicate signal names.
-  const renames = new Map(), seen = new Set();
-  rows.forEach((row, index) => {
-    const original = row.name || ('signal_' + (index + 1));
-    if (seen.has(original)) return;
-    seen.add(original);
-    const name = String(row.source.name ?? '') || ('signal_' + (index + 1));
-    if (original !== name) renames.set(original, name);
-  });
-  if (!renames.size) return;
+  const plan = scopeRenamePlan(rows.map((row, index) => ({
+    name: row.name || ('signal_' + (index + 1)),
+    nextName: String(row.source.name ?? '') || ('signal_' + (index + 1)),
+    importPreset: row.source.scope?.importPreset
+  })));
   for (const row of rows) {
     // Only update persisted definitions, never copy temporary oscilloscope formulas.
-    const edits = scopeReferenceEdits(row.source.scope, renames);
+    const edits = scopeReferenceEdits(row.source.scope, plan(row.source.scope?.importPreset));
     if (edits) Object.assign(row.source.scope, edits);
   }
 }
@@ -4441,6 +4920,9 @@ function buildSimplifiedContent(model, options) {
     if (!target || typeof target !== 'object') return;
     byTarget.set(target, rowModel);
     clearSampleData(target);
+    // Each retained point now occupies one cell on the shared snapshot axis.
+    delete target.period;
+    delete target.phase;
     const built = buildWaveFromValues(
       rowModel.mode,
       rowModel.values,
@@ -4533,38 +5015,42 @@ function buildSimplifiedContent(model, options) {
 
 function calculateAnalogMaxError(columns, rows, analogFormats) {
   if (!columns || columns.length < 2) return null;
-  let maximumError = 0;
-  let measured = false;
-  activeSession.rows.forEach((row) => {
-    const modelRow = rows[row.index];
-    if (modelRow.mode !== 'analog' || row.multiWave) return;
-    const analogRow = analogRowForFormat(row, analogFormats && analogFormats[row.index]);
-    if (!analogRow.samples || !analogRow.samples.length) return;
-    const delay = rowDelay(activeSession, row);
-    const selectedValues = modelRow.values;
-    const stride = Math.max(1, Math.floor(analogRow.samples.length / 50000));
-    let selectedIndex = 0;
-    for (let sampleIndex = 0; sampleIndex < analogRow.samples.length; sampleIndex += stride) {
-      const actual = analogRow.samples[sampleIndex];
-      if (!Number.isFinite(actual)) continue;
-      const column = sampleColumn(analogRow, sampleIndex) + delay;
-      if (column < columns[0] || column > columns[columns.length - 1]) continue;
-      while (selectedIndex + 1 < columns.length && columns[selectedIndex + 1] < column) {
-        selectedIndex += 1;
+  let maximumError = 0, measured = false;
+  activeSession.rows.forEach(row => {
+    const model = rows[row.index];
+    if (model.mode !== 'analog' || row.multiWave) return;
+    const analog = analogRowForFormat(row, analogFormats?.[row.index]);
+    const step = rowSampleStep(analog);
+    const final = columns[columns.length - 1];
+    const { values, column, last } = analogSlice(analog, columns[0], final + step, rowDelay(activeSession, row));
+    let left = 0;
+    function measure(x, actual) {
+      if (x > final || !Number.isFinite(actual)) return;
+      while (left + 1 < columns.length && columns[left + 1] <= x) left++;
+      const start = columns[left];
+      let estimate = model.values[left];
+      if (!Number.isFinite(estimate)) return;
+      if (start < x && !analog.stepInterpolation) {
+        const next = model.values[left + 1];
+        if (!Number.isFinite(next)) return;
+        estimate += (next - estimate) * ((x - start) / (columns[left + 1] - start));
       }
-      const rightIndex = Math.min(columns.length - 1, selectedIndex + 1);
-      const leftColumn = columns[selectedIndex];
-      const rightColumn = columns[rightIndex];
-      const leftValue = selectedValues[selectedIndex];
-      const rightValue = selectedValues[rightIndex];
-      if (!Number.isFinite(leftValue) || !Number.isFinite(rightValue)) continue;
-      const ratio = rightColumn > leftColumn
-        ? (column - leftColumn) / (rightColumn - leftColumn)
-        : 0;
-      const estimated = analogRow.stepInterpolation && column < rightColumn
-        ? leftValue : leftValue + (rightValue - leftValue) * ratio;
-      maximumError = Math.max(maximumError, Math.abs(actual - estimated));
+      maximumError = Math.max(maximumError, Math.abs(actual - estimate));
       measured = true;
+    }
+    for (let i = 0; i < values.length; i++) {
+      const from = column(i);
+      measure(from, values[i]);
+      if (!last || !Number.isFinite(values[i])) continue;
+      // Within a held run, the error of a linear or stepped approximation
+      // peaks at the ends or around a retained point, never in the middle.
+      const to = Math.min(final, last(i));
+      while (columns[left + 1] <= to) {
+        const knot = columns[left + 1];
+        if (knot - step > from) measure(knot - step, values[i]);
+        measure(knot, values[i]);
+      }
+      if (to > from) measure(to, values[i]);
     }
   });
   return measured ? Math.round(maximumError * 1000000) / 1000000 : null;
@@ -4582,15 +5068,9 @@ function createSimplifiedModel(payload) {
     activeSession.totalColumns
   );
   const retained = payload.retainedPoints;
-  const columns = retained?.columns?.length ? retained.columns : chooseColumns(
-    payload.targetPoints,
-    payload.lockedColumns,
-    payload.method,
-    rangeStart,
-    rangeEnd,
-    payload.modes,
-    payload.analogFormats
-  );
+  const step = simplifyStep(activeSession, payload.method);
+  const originalPoints = (rangeEnd - rangeStart) / step;
+  const columns = retained?.columns?.length ? retained.columns : chooseColumns(payload, rangeStart, rangeEnd, step);
   const modes = payload.modes || {};
   const analogFormats = payload.analogFormats || {};
   const rows = activeSession.rows.map((row) => {
@@ -4651,21 +5131,17 @@ function createSimplifiedModel(payload) {
     const mode = modes[row.index] || row.mode;
     if (mode === 'analog') return;
     const delay = rowDelay(activeSession, row);
-    transitionColumnsForMode(row, mode).forEach((column) => {
-      if (column + delay < rangeStart || column + delay >= rangeEnd) return;
-      busTransitions += 1;
-    });
+    const { first, stop } = transitionRange(row, mode, rangeStart - delay, rangeEnd - delay);
+    busTransitions += stop - first;
   });
   const analogMaxError = calculateAnalogMaxError(columns, rows, analogFormats);
   return {
     model,
     content,
     metrics: {
-      originalPoints: rangeEnd - rangeStart,
+      originalPoints,
       simplifiedPoints: columns.length,
-      compressionRatio: rangeEnd > rangeStart
-        ? columns.length / (rangeEnd - rangeStart)
-        : 1,
+      compressionRatio: columns.length / originalPoints,
       busTransitions,
       analogMaxError
     }
@@ -4676,6 +5152,7 @@ function prepareResponse(session = activeSession) {
   return {
     title: session.title,
     totalColumns: session.totalColumns,
+    simplifyStep: simplifyStep(session),
     samplePeriod: session.samplePeriod,
     timeUnit: session.timeUnit,
     cursorStep: sessionCursorStep(session),
@@ -4687,6 +5164,7 @@ function prepareResponse(session = activeSession) {
       name: row.name,
       sourceName: row.sourceName,
       delayKey: session.comparisonDelayKeys?.[row.index],
+      importPreset: comparisonPreset(row),
       groups: row.groups,
       mode: row.mode,
       detectedMode: row.detectedMode,
@@ -4718,11 +5196,13 @@ function rawComparisonLength(row) {
   if (row.scopeValues) return row.scopeValues.length * rowSampleStep(row);
   if (row.changePoints) return row.changePoints.totalSamples * rowSampleStep(row);
   if (row.samples) return row.samples.length * rowSampleStep(row);
-  return row.wave.length;
+  return row.waveTiming?.end ?? row.wave.length;
 }
 
 function knownSourceEnd(row, length) {
   if (!row.scopeValues && !row.changePoints && row.samples?.length) {
+    const runs = row.sampleTransitionCache.get('runs');
+    if (runs) return Number.isFinite(row.samples.at(-1)) ? length : runs.at(-1);
     // Skip large padded sample runs using the existing min/max levels.
     const levels = row.analogLevels || [];
     const samples = levels.at(-1)?.maxs || row.samples;
@@ -4772,6 +5252,11 @@ function comparisonValue(row, column, session, delay = rowDelay(session, row)) {
   return raw < 0 || raw >= sourceLengthForDelay(row, session, delay) ? null : sourceValueAtHalfIndex(row, raw * 2);
 }
 
+function comparisonPreset(row) {
+  const preset = row.source?.scope?.importPreset;
+  return typeof preset === 'string' ? preset : '';
+}
+
 function comparisonDelayKeys(rows) {
   // source:N is only a position. Match duplicates in order, independently of
   // suffixes reserved by the other diagram, and retain IDs for temporary rows.
@@ -4779,9 +5264,11 @@ function comparisonDelayKeys(rows) {
   return rows.map(row => {
     if (row.transient || row.arrayGroup?.index === -1) return row.rowId;
     const name = row.sourceName ?? row.name;
-    const occurrence = counts.get(name) || 0;
-    counts.set(name, occurrence + 1);
-    return JSON.stringify([name, occurrence]);
+    const preset = comparisonPreset(row);
+    const group = JSON.stringify([name, preset]);
+    const occurrence = counts.get(group) || 0;
+    counts.set(group, occurrence + 1);
+    return JSON.stringify([name, occurrence, preset]);
   });
 }
 
@@ -4817,7 +5304,8 @@ function comparisonStep(row, session) {
 }
 
 function canSkipComparisonSamples(row) {
-  return !row.multiWave && !row.scopeValues && (!row.samples || !!row.changePoints);
+  return !row.multiWave && !row.scopeValues
+    && (!row.samples || !!row.changePoints || row.sampleTransitionCache.has('runs'));
 }
 
 function useComparisonBoundaries(a, b, left, right) {
@@ -4832,7 +5320,7 @@ function useComparisonBoundaries(a, b, left, right) {
   if (!canSkipComparisonSamples(a) || !canSkipComparisonSamples(b)) return false;
   const step = Math.min(comparisonStep(a, left), comparisonStep(b, right), 1);
   const savings = row => rawComparisonLength(row) >= 4 * step
-    * Math.max(1, row.changePoints?.indices.length ?? row.segments.length);
+    * Math.max(1, row.changePoints?.indices.length ?? row.sampleTransitionCache.get('runs')?.length ?? row.segments.length);
   return savings(a) && savings(b);
 }
 
@@ -4855,6 +5343,9 @@ function comparisonNextBoundary(row, column, session, delay = rowDelay(session, 
   if (raw >= length) return Infinity;
   if (raw < 0) return delay;
   if (!canSkipComparisonSamples(row)) return column;
+  // Cached run starts are in cycles, unlike the sample indices in changePoints.
+  const runs = row.sampleTransitionCache.get('runs');
+  if (runs) return Math.min(length, runs[retainedPointIndex(runs, raw) + 1] ?? length) + delay;
   const indices = row.changePoints?.indices;
   if (!indices) {
     // Ordinary WaveDrom data (including the half-cycles of clocks) already has runs.
@@ -4965,7 +5456,7 @@ async function comparisonWindow(request) {
         const hit = x < width && index < limit && runs.startAt(index) < right;
         if (hit && firstPixel < 0) firstPixel = x;
         if (!hit && firstPixel >= 0) {
-          errors.push({ pair, start: request.start + firstPixel / width * span, end: left });
+          errors.push({ pair, start: request.start + firstPixel / width * span, end: left, bucketWidth: span / width });
           firstPixel = -1;
         }
       }
@@ -5052,8 +5543,21 @@ function inspectComparison(request) {
   const position = Math.floor(Number(request.column) * 2) / 2;
   if (!Number.isFinite(position) || position < 0 || position >= comparison.total) return null;
   const at = pair.intervals.firstEndingAfter(position);
-  if (at >= pair.intervals.length || position < pair.intervals.startAt(at)) return null;
-  return comparisonError(request.pair, at, position);
+  if (at < pair.intervals.length && position >= pair.intervals.startAt(at)) {
+    return comparisonError(request.pair, at, position);
+  }
+  // Dense views merge runs into pixel buckets. A click in a bucket may
+  // land on an equal sample. Only inspect its two neighbouring runs.
+  const marker = request.marker;
+  if (!marker || !(marker.start < marker.end)) return null;
+  const runs = pair.intervals;
+  const before = at > 0 && runs.endAt(at - 1) > marker.start ? runs.endAt(at - 1) - 0.5 : -Infinity;
+  const after = at < runs.length && runs.startAt(at) < marker.end ? runs.startAt(at) : Infinity;
+  const target = marker.column ?? position;
+  if (Number.isFinite(before) && target - before <= after - target) {
+    return comparisonError(request.pair, at - 1, before);
+  }
+  return Number.isFinite(after) ? comparisonError(request.pair, at, after) : null;
 }
 
 function comparisonSignalsAtColumn(request) {
@@ -5075,6 +5579,7 @@ async function handleRequest(message) {
     let result;
     if (request.type === 'dispose') {
       sessionGeneration += 1; comparisonGeneration += 1; latestWindowGeneration += 1;
+      retainedNavigation = null;
       activeSession = retainedComparisonSessions = comparison = comparisonProgress = null;
       result = { cancelled: true };
     } else if (request.type === 'compare-start') {
@@ -5120,6 +5625,7 @@ async function handleRequest(message) {
       );
       result = { cancelled: true, latestGeneration: latestWindowGeneration };
     } else if (request.type === 'prepare') {
+      retainedNavigation = null;
       const generation = ++sessionGeneration;
       latestWindowGeneration = 0;
       const session = await createSession(request.content, request.transient, null, request.parameterData);
@@ -5149,7 +5655,8 @@ async function handleRequest(message) {
       latestWindowGeneration = 0;
       activeSession = applySessionDelays({ ...activeSession,
         transient: { ...activeSession.transient, delays: request.delays } }, request.delays);
-      result = { totalColumns: activeSession.totalColumns, delays: activeSession.delays };
+      result = { totalColumns: activeSession.totalColumns, delays: activeSession.delays,
+        simplifyStep: simplifyStep(activeSession) };
     } else if (request.type === 'label-points') {
       result = labelPoints(request);
     } else if (request.type === 'inspect') {
@@ -5158,7 +5665,14 @@ async function handleRequest(message) {
       result = snapCursor(request);
     } else if (request.type === 'style-source') {
       result = { content: buildStyledSource(request) };
+    } else if (request.type === 'release-retained') {
+      retainedNavigation = null;
     } else if (request.type === 'navigate') {
+      if (request.retained?.id != null) {
+        if (request.retained.columns) retainedNavigation = request.retained;
+        else if (retainedNavigation?.id !== request.retained.id) throw new Error('简化数据已变化，请重新跳转');
+        else request.retained = retainedNavigation;
+      }
       result = navigateCursor(request);
     } else if (request.type === 'simplify') {
       result = createSimplifiedModel(request);
@@ -5189,7 +5703,7 @@ function visitWindowSeries(result, visit) {
       if (row.data.kind === 'multi-analog') {
         for (const series of row.data.series) visit(series.data);
       } else {
-        visit(row.data);
+        visit(row.data, row.mode);
       }
     }
   };
@@ -5200,13 +5714,58 @@ function visitWindowSeries(result, visit) {
   }
 }
 
-function packWindowSeries(data, transfers) {
+// Adjacent runs share each boundary: [start, value, start, value, ..., end].
+// Only encode labels that round-trip exactly. NaN represents a digital X,
+// not a bus label containing "x" or "NaN".
+function packBusSegments(items) {
+  const numbers = new Float64Array(2 * items.length + 1);
+  let start = items[0].start;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.start !== start) return null;
+    let value;
+    if (item.kind === 'bus' && item.state === 'bus') {
+      value = Number(item.value);
+      if (!Number.isFinite(value) || String(value) !== item.value) return null;
+    } else if (item.kind === 'digital' && item.state === 'x' && item.value === 'x') {
+      value = NaN;
+    } else return null;
+    numbers[2 * i] = start;
+    numbers[2 * i + 1] = value;
+    start = item.end;
+  }
+  numbers[2 * items.length] = start;
+  return { numbers, packedBus: true, length: items.length };
+}
+
+function readBusSegment(numbers, index, cell) {
+  const p = index * 2;
+  const value = numbers[p + 1];
+  const unknown = Number.isNaN(value);
+  cell.start = numbers[p];
+  cell.end = numbers[p + 2];
+  cell.kind = unknown ? 'digital' : 'bus';
+  cell.state = unknown ? 'x' : 'bus';
+  // The painter only needs text for cells wide enough to show a label.
+  cell.value = unknown ? 'x' : value;
+  return cell;
+}
+
+function packWindowSeries(data, transfers, compactBus) {
   const { kind, items } = data;
   if (items?.numbers) {
     transfers.push(items.numbers.buffer);
     return;
   }
   if (!items || items.length < 256) return;
+  if (compactBus && kind === 'segments' && !data.packedArray) {
+    const packed = packBusSegments(items);
+    if (packed) {
+      data.items = packed;
+      transfers.push(packed.numbers.buffer);
+      return;
+    }
+  }
   const points = kind === 'points';
   const buckets = kind === 'buckets';
   if (!points && !buckets && kind !== 'segments') return;
@@ -5244,8 +5803,16 @@ function packWindowSeries(data, transfers) {
 
 function unpackWindowSeries(data) {
   const packed = data.items;
-  if (!packed?.numbers) return;
+  if (!packed?.numbers || packed.busLabels) return;
   const { numbers, values, stride } = packed;
+  if (packed.packedBus) {
+    data.items = Array.from({ length: packed.length }, (_, i) => {
+      const cell = readBusSegment(numbers, i, {});
+      cell.value = String(cell.value);
+      return cell;
+    });
+    return;
+  }
   const items = new Array(numbers.length / stride);
   for (let i = 0, p = 0; i < items.length; i++, p += stride) {
     const start = numbers[p], end = numbers[p + 1];
@@ -5276,9 +5843,10 @@ function unpackWindowSeries(data) {
   data.items = items;
 }
 
-function unpackWindowResult(result, keepPointBuffers = false) {
+function unpackWindowResult(result, keepDisplayBuffers = false) {
   visitWindowSeries(result, data => {
-    if (!keepPointBuffers || data.kind !== 'points') unpackWindowSeries(data);
+    if (keepDisplayBuffers && (data.kind === 'points' || data.items?.packedBus)) return;
+    unpackWindowSeries(data);
   });
 }
 
@@ -5289,7 +5857,8 @@ if (typeof document === 'undefined' && global && typeof global.postMessage === '
       const transfers = [];
       if (request.packWindow && (request.type === 'window' || request.type === 'compare-window')
           && response.ok && !response.result.cancelled) {
-        visitWindowSeries(response.result, data => packWindowSeries(data, transfers));
+        visitWindowSeries(response.result, (data, mode) =>
+          packWindowSeries(data, transfers, request.compactBusSegments && mode === 'bus'));
         if (transfers.length) response.packedWindow = true;
       }
       if (!transfers.length) return global.postMessage(response);
@@ -5306,15 +5875,28 @@ if (typeof document === 'undefined' && global && typeof global.postMessage === '
 } else if (global) {
   global.VisualWaveDromScopeWorkerCore = {
     handleRequest,
+    formatBusValue,
+    busLabelFormatter,
+    ensureAnalogLevels,
+    visitAnalogBucket,
+    retainedPointIndex,
     lastCursorColumn,
     unpackWindowResult,
+    readBusSegment,
+    visitBusPixels,
     captureSignalConfigs,
     restoreSignalConfigs,
+    fallbackSignalName,
     scopeReferenceEdits,
     renameTransientReferences,
     scopeSourceBindings,
+    scopeReferenceIndex,
+    scopeRenamePlan,
+    scopeRowRenames,
     matchScopeSourceRows,
     bindScopeSourceRows,
+    bindScopeRows,
+    reindexScopeRows,
     normalizeMultiWaveScales,
     resolveAnalogDisplayRange
   };

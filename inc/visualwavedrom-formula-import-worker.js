@@ -2,7 +2,7 @@
 'use strict';
 
 if (!global.VisualWaveDromFormula && typeof global.importScripts === 'function') {
-  global.importScripts('visualwavedrom-formula.js?v=import-span-v1');
+  global.importScripts('visualwavedrom-formula.js?v=stream-formula-v1');
 }
 
 function analysisSummary(analysis) {
@@ -57,7 +57,7 @@ global.addEventListener('message', async (event) => {
       {
         parallel: true,
         totalColumns: request.totalColumns,
-        workerUrl: 'visualwavedrom-formula-eval-worker.js?v=formula-samples-v3',
+        workerUrl: 'visualwavedrom-formula-eval-worker.js?v=stream-formula-v1',
         onFormulaStart: sendProgress('evaluating'),
         onFormulaComplete: sendProgress('evaluated'),
         onFormulaPackageStart: sendProgress('packaging'),

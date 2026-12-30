@@ -6,6 +6,7 @@
   const DEFAULT_FORMULA_CHUNK_SIZE = 32768;
   const DEFAULT_PARALLEL_THRESHOLD = 16384;
   const COMPACT_DATA_LABEL_THRESHOLD = 2000;
+  const SPARSE_FORMULA_COLUMNS = 131072;
   const MAX_DERIVED_CACHE_SAMPLES = 2000000;
   const derivedResultCache = new Map();
   let derivedResultCacheSamples = 0;
@@ -1697,30 +1698,21 @@
   }
 
   function normalizedResultValue(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : 'x';
+    if (typeof value === 'string') return value === '' || value === 'X' ? 'x' : value;
     return formulaValueIsUnknown(value) ? 'x' : serializableValue(value);
   }
 
-  function resultValueKey(value) {
-    const normalized = normalizedResultValue(value);
-    return typeof normalized + ':' + String(normalized);
-  }
-
-  function compressChangePoints(values, sampleStep) {
+  function compressChangePoints(values, sampleStep, maxPoints = Infinity, exactValues) {
     const source = Array.isArray(values) || ArrayBuffer.isView(values) ? values : [];
     const indices = [];
     const resultValues = [];
-    let previousKey = '';
     for (let index = 0; index < source.length; index += 1) {
-      const value = normalizedResultValue(source[index]);
-      const key = resultValueKey(value);
-      if (index > 0 && key === previousKey) continue;
+      const value = normalizedResultValue(exactValues?.[index] ?? source[index]);
+      if (resultValues.length && value === resultValues[resultValues.length - 1]) continue;
+      if (indices.length >= maxPoints) return null;
       indices.push(index);
       resultValues.push(value);
-      previousKey = key;
-    }
-    if (!indices.length && source.length) {
-      indices.push(0);
-      resultValues.push('x');
     }
     return {
       protocol: 1,
@@ -1740,35 +1732,38 @@
         ? source.starts.map((start) => Math.round(Number(start) / sampleStep))
         : []);
     const rawValues = Array.isArray(source.values) ? source.values : [];
-    const pairs = [];
     const limit = Math.min(rawIndices.length, rawValues.length);
-    for (let index = 0; index < limit; index += 1) {
-      const pointIndex = Math.max(0, Math.floor(Number(rawIndices[index]) || 0));
-      pairs.push({ index: pointIndex, value: normalizedResultValue(rawValues[index]) });
+    const position = i => Math.max(0, Math.floor(Number(rawIndices[i]) || 0));
+    // Imported points already arrive in time order. Allocate a permutation
+    // only for unsorted input; stable sorting keeps the last write at each time.
+    let order;
+    for (let i = 1; i < limit; i++) {
+      if (position(i) < position(i - 1)) {
+        order = Array.from({ length: limit }, (_, index) => index);
+        order.sort((a, b) => position(a) - position(b));
+        break;
+      }
     }
-    pairs.sort((left, right) => left.index - right.index);
     const indices = [];
     const values = [];
-    pairs.forEach((pair) => {
-      if (indices.length && indices[indices.length - 1] === pair.index) {
-        values[values.length - 1] = pair.value;
-        return;
+    let extent = 0;
+    for (let i = 0; i < limit; i++) {
+      const index = order ? order[i] : i;
+      const at = position(index);
+      if (i + 1 < limit && at === position(order ? order[i + 1] : i + 1)) continue;
+      // Even a repeated final value establishes the length of an older trace.
+      extent = at + 1;
+      if (!indices.length && at > 0) {
+        indices.push(0);
+        values.push('x');
       }
-      if (values.length && resultValueKey(values[values.length - 1]) === resultValueKey(pair.value)) {
-        return;
-      }
-      indices.push(pair.index);
-      values.push(pair.value);
-    });
-    if (indices.length && indices[0] > 0) {
-      indices.unshift(0);
-      values.unshift('x');
+      const sample = normalizedResultValue(rawValues[index]);
+      if (values.length && sample === values[values.length - 1]) continue;
+      indices.push(at);
+      values.push(sample);
     }
     const requestedTotal = Math.max(0, Math.floor(Number(source.totalSamples) || 0));
-    const totalSamples = Math.max(
-      requestedTotal,
-      indices.length ? indices[indices.length - 1] + 1 : 0
-    );
+    const totalSamples = Math.max(requestedTotal, extent);
     return { protocol: 1, sampleStep, totalSamples, indices, values };
   }
 
@@ -1780,18 +1775,20 @@
     );
     const result = new Array(length).fill('x');
     for (let point = 0; point < source.indices.length; point += 1) {
-      const start = Math.min(length, source.indices[point]);
-      const end = point + 1 < source.indices.length
-        ? Math.min(length, source.indices[point + 1])
-        : length;
-      for (let index = start; index < end; index += 1) result[index] = source.values[point];
+      const start = source.indices[point];
+      if (start >= length) break;
+      result.fill(source.values[point], start, source.indices[point + 1] ?? source.totalSamples);
     }
     return result;
   }
 
   function changePointValueAt(value, sampleIndex) {
-    const source = normalizeChangePoints(value);
+    return normalizedPointValueAt(normalizeChangePoints(value), sampleIndex);
+  }
+
+  function normalizedPointValueAt(source, sampleIndex) {
     const target = Math.floor(Number(sampleIndex) || 0);
+    if (target < 0 || target >= source.totalSamples) return 'x';
     let low = 0;
     let high = source.indices.length;
     while (low < high) {
@@ -1859,6 +1856,18 @@
     return resolved;
   }
 
+  // Use the same half-cycle grid as timing analysis. Explicit samples have their
+  // own time base; this applies only when the wave string supplies the data.
+  function nativeWaveTiming(signal) {
+    if (!signal?.wave || (signal.period == null && signal.phase == null)) return null;
+    const period = Number(signal.period ?? 1), phase = Number(signal.phase ?? 0);
+    if (period === 1 && phase === 0) return null;
+    const end = Math.max(0, signal.wave.length * period - phase);
+    if (!(period > 0) || !Number.isSafeInteger(period * 2) || !Number.isSafeInteger(phase * 2)
+        || !Number.isSafeInteger(end * 2) || (!Number.isInteger(period) && /[pPnN]/.test(signal.wave))) return null;
+    return { period, phase, end };
+  }
+
   function sourceVersionForSignal(signal) {
     const source = signal && typeof signal === 'object' ? signal : {};
     const scope = source.scope || {};
@@ -1870,10 +1879,15 @@
     if (isSampleSequence(values) && values.length) return stableHash({ step, values });
     const samples = scope.samples ?? source.samples;
     if (hasUsableSamples(samples)) return stableHash({ step, samples });
-    return stableHash({ wave: String(source.wave || ''), data: signalLabels(source.data) });
+    const timing = nativeWaveTiming(source);
+    const native = { wave: String(source.wave || ''), data: signalLabels(source.data) };
+    if (timing) native.timing = timing;
+    return stableHash(native);
   }
 
   function sourceVersionForUpdate(update) {
+    // Match the canonical points stored by the importer, including leading x.
+    if (update?.changePoints) return stableHash({ changePoints: normalizeChangePoints(update.changePoints) });
     return sourceVersionForSignal(update);
   }
 
@@ -1940,6 +1954,9 @@
   function cacheSampleCount(entry) {
     if (!entry) return 0;
     if (Array.isArray(entry.values) || ArrayBuffer.isView(entry.values)) return entry.values.length;
+    if (entry.unknownRuns) {
+      return Math.max(1, entry.changePoints.indices.length * 2 + entry.unknownRuns.length * 2);
+    }
     return entry.changePoints ? Number(entry.changePoints.totalSamples || 0) : 0;
   }
 
@@ -1982,8 +1999,12 @@
     return null;
   }
 
-  function createDerivedEntry(item, values, knownCount, planInfo, evaluationMode) {
+  function createDerivedEntry(item, values, knownCount, planInfo, evaluationMode, sparseLimit = 0) {
     const result = Array.isArray(values) ? values : Array.from(values || []);
+    const changePoints = compressChangePoints(result, planInfo.sampleStep);
+    if (sparseLimit && changePoints.indices.length <= sparseLimit) {
+      return sparseDerivedEntry(item, changePoints, planInfo, evaluationMode);
+    }
     const unknownMask = unknownMaskFromValues(result);
     let numeric = Number(knownCount || 0) > 0;
     let binary = numeric;
@@ -1997,7 +2018,6 @@
       }
       if (number !== 0 && number !== 1) binary = false;
     }
-    const changePoints = compressChangePoints(result, planInfo.sampleStep);
     return {
       protocol: DERIVED_CACHE_PROTOCOL,
       name: item.name,
@@ -2028,9 +2048,10 @@
       totalColumns: Number(entry.totalColumns || 0),
       resultVersion: String(entry.version || ''),
       resultKind: entry.sampleKind === 'analog' ? 'values' : 'change-points',
-      totalSamples: mask.length,
+      ...(entry.unknownRuns ? { sparse: true } : {}),
+      totalSamples: entry.unknownRuns ? entry.changePoints.totalSamples : mask.length,
       knownCount: Number(entry.knownCount || 0),
-      unknownRuns: unknownRunsFromMask(mask)
+      unknownRuns: entry.unknownRuns || unknownRunsFromMask(mask)
     };
   }
 
@@ -2055,7 +2076,9 @@
       version: String(source.resultVersion || ''),
       values,
       changePoints,
-      unknownMask: unknownMaskFromRuns(source.unknownRuns, length),
+      ...(source.sparse && changePoints && !values
+        ? { unknownRuns: source.unknownRuns || [] }
+        : { unknownMask: unknownMaskFromRuns(source.unknownRuns, length) }),
       knownCount: Number(payload.knownCount || source.knownCount || 0),
       sampleKind: source.resultKind === 'values' ? 'analog' : 'bus',
       evaluationMode: 'persistent-cache'
@@ -2068,6 +2091,140 @@
     else if (cacheEntries && typeof cacheEntries === 'object') entry = cacheEntries[name] || cacheEntries[version];
     if (!entry || entry.version !== version) return null;
     return entry;
+  }
+
+  // For long traces a pure expression can only change when one of its shifted
+  // inputs changes. Work in integer half-cycles; a missing phase holds the last
+  // result, but two different phases may still produce a genuinely dense run.
+  function sparseFormulaPoints(item, inputs, columns, limit) {
+    const totalSamples = columns * 2;
+    const lanes = [item.effective0, item.effective05];
+    if (!lanes[0] && !lanes[1]) return null;
+    // Each distinct (signal, half-cycle offset) is already ordered. Merge the
+    // streams in place instead of collecting and sorting a set of all edges.
+    const streams = [];
+    const byName = new Map();
+    for (let lane = 0; lane < 2; lane++) {
+      if (!lanes[lane]) continue;
+      for (const token of lanes[lane].tokens) {
+        if (token.type !== 'reference') continue;
+        const name = token.value === 'self' ? item.name : token.value;
+        const shift = lane + Math.round(token.offset * 2 || 0);
+        if (!byName.has(name)) byName.set(name, new Map());
+        const offsets = byName.get(name);
+        if (offsets.has(shift)) continue;
+        const source = inputs.get(name);
+        const step = Math.round(source.sampleStep * 2);
+        const stream = { source, step, shift, stop: Math.min(source.totalSamples * step, totalSamples),
+          index: 0, next: 0, value: 'x' };
+        offsets.set(shift, stream);
+        streams.push(stream);
+      }
+    }
+    const indices = [0], values = ['x'];
+    function append(index, value) {
+      const last = indices.length - 1;
+      if (values[last] === value) return;
+      if (indices[last] === index) values[last] = value;
+      else { indices.push(index); values.push(value); }
+    }
+    let lane = 0;
+    function read(name, offset) {
+      return byName.get(name).get(lane + Math.round(offset * 2 || 0)).value;
+    }
+    function at(phase) {
+      lane = phase;
+      return normalizedResultValue(evaluateAst(lanes[phase].ast, read));
+    }
+    for (let start = 0, end; start < totalSamples; start = end) {
+      end = totalSamples;
+      for (const stream of streams) {
+        if (stream.next <= start) {
+          const time = start + stream.shift;
+          if (time >= stream.stop) {
+            stream.value = 'x';
+            stream.next = totalSamples;
+          } else {
+            const points = stream.source;
+            while (stream.index < points.indices.length && points.indices[stream.index] * stream.step <= time) {
+              stream.value = points.values[stream.index++];
+            }
+            // Leaving the input is also an edge, even if its last value is held.
+            const next = stream.index < points.indices.length
+              ? Math.min(stream.stop, points.indices[stream.index] * stream.step) : stream.stop;
+            stream.next = 2 * Math.ceil((next - stream.shift) / 2);
+          }
+        }
+        end = Math.min(end, stream.next);
+      }
+      if (!lanes[0]) append(start + 1, at(1));
+      else {
+        const even = at(0);
+        const odd = lanes[1] ? at(1) : even;
+        if (even === odd) append(start, even);
+        else {
+          if (indices.length + end - start > limit) return null;
+          for (let half = start; half < end; half += 2) {
+            append(half, even);
+            append(half + 1, odd);
+          }
+        }
+      }
+      if (indices.length > limit) return null;
+    }
+    return { protocol: 1, sampleStep: 0.5, totalSamples, indices, values };
+  }
+
+  function sparseDerivedEntry(item, points, info, evaluationMode = 'sparse') {
+    let knownCount = 0, numeric = true, binary = true;
+    const unknownRuns = [];
+    points.indices.forEach((start, i) => {
+      const span = (points.indices[i + 1] ?? points.totalSamples) - start;
+      const value = points.values[i];
+      if (formulaValueIsUnknown(value)) unknownRuns.push([start, span]);
+      else {
+        knownCount += span;
+        const number = Number(value);
+        if (!Number.isFinite(number)) numeric = false;
+        if (number !== 0 && number !== 1) binary = false;
+      }
+    });
+    return {
+      protocol: DERIVED_CACHE_PROTOCOL, name: item.name,
+      formulaHash: info.formulaHash, dependencyVersions: info.dependencyVersions,
+      sampleStep: points.sampleStep, totalColumns: info.totalColumns, version: info.version,
+      values: null, changePoints: points, unknownRuns, knownCount,
+      sampleKind: numeric && !binary ? 'analog' : 'bus', evaluationMode
+    };
+  }
+
+  function sparseFormulaEvaluator(settings, totalColumns, entries, limit) {
+    const inputs = new Map();
+
+    function readPoints(name) {
+      const source = settings.resolveSourcePoints(name, limit);
+      if (!source || source.indices.length > limit) return null;
+      let values = source.values;
+      for (let i = 0; i < values.length; i++) {
+        if (typeof values[i] === 'string' && values[i].trim() === '.') {
+          if (values === source.values) values = values.slice();
+          values[i] = i ? values[i - 1] : 'x';
+        }
+      }
+      return values === source.values ? source : { ...source, values };
+    }
+
+    return (item, info) => {
+      for (const name of item.references) {
+        // A previous layer supersedes the original input of a self-referencing row.
+        if (entries[name]) inputs.set(name, entries[name].changePoints);
+        else if (!inputs.has(name)) inputs.set(name, readPoints(name));
+        const source = inputs.get(name);
+        if (!source || source.indices.length > limit) return null;
+      }
+      const points = sparseFormulaPoints(item, inputs, totalColumns, limit);
+      return points ? sparseDerivedEntry(item, points, info) : null;
+    };
   }
 
   function evaluateDerivedDefinitions(definitions, signalNames, options) {
@@ -2092,7 +2249,7 @@
       if (!entry && info && info.cacheable) entry = getDerivedCache(info.version);
       const values = derivedEntryValues(entry, halfCount);
       if (entry && values) {
-        entry.values = values;
+        entry = { ...entry, values };
         reuseOutputs[item.name] = values;
         reuseKnownCounts[item.name] = Number(entry.knownCount || 0);
         cachedByName[item.name] = entry;
@@ -2223,7 +2380,7 @@
     }
   }
 
-  async function evaluateDefinitionsLayeredAsync(definitions, signalNames, options) {
+  function evaluateFormulaLayers(definitions, signalNames, options) {
     const settings = options || {};
     const now = () => (typeof performance !== 'undefined' && performance
       && typeof performance.now === 'function' ? performance.now() : Date.now());
@@ -2241,6 +2398,9 @@
     const availableSources = Object.assign(Object.create(null), settings.sources || {});
     const outputs = Object.create(null);
     const entries = Object.create(null);
+    const sparseLimit = totalColumns >= SPARSE_FORMULA_COLUMNS && settings.resolveSourcePoints && sampleStep === 0.5
+      ? Math.floor(totalColumns / 8) : 0;
+    const evaluateSparse = sparseLimit ? sparseFormulaEvaluator(settings, totalColumns, entries, sparseLimit) : null;
     const knownCounts = Object.create(null);
     const evaluationModes = Object.create(null);
     const reusedNames = [];
@@ -2280,136 +2440,139 @@
       };
     };
 
-    try {
-      for (let layerIndex = 0; layerIndex < plan.layers.length; layerIndex += 1) {
-        const layer = plan.layers[layerIndex];
-        if (typeof settings.onLayerStart === 'function') {
-          settings.onLayerStart({ index: layerIndex + 1, total: plan.layers.length, names: layer.map((item) => item.name) });
-        }
-        const missing = [];
-        layer.forEach((item) => {
-          const info = plan.infoByName[item.name];
-          let entry = info && info.cacheable
-            ? seededCacheEntry(settings.cacheEntries, item.name, info.version)
-            : null;
-          if (!entry && info && info.cacheable) entry = getDerivedCache(info.version);
-          const values = derivedEntryValues(entry, halfCount);
-          if (!entry || !values) {
-            missing.push(item);
-            missNames.push(item.name);
-            return;
-          }
-          entry.values = values;
-          entry.cacheHit = true;
-          entries[item.name] = entry;
-          outputs[item.name] = values;
-          knownCounts[item.name] = Number(entry.knownCount || 0);
-          evaluationModes[item.name] = 'reused';
-          reusedNames.push(item.name);
-          hitNames.push(item.name);
-        });
+    function record(item, entry, progress) {
+      entries[item.name] = entry;
+      outputs[item.name] = entry.values;
+      knownCounts[item.name] = entry.knownCount;
+      evaluationModes[item.name] = entry.cacheHit ? 'reused' : entry.evaluationMode;
+      if (entry.values) availableSources[item.name] = entry.values;
+      else delete availableSources[item.name];
+      if (entry.cacheHit) {
+        reusedNames.push(item.name);
+        hitNames.push(item.name);
+        return;
+      }
+      if (entry.evaluationMode === 'vector') vectorizedNames.push(item.name);
+      else if (entry.evaluationMode !== 'sparse') scalarNames.push(item.name);
+      if (plan.infoByName[item.name].cacheable) putDerivedCache(entry);
+      settings.onFormulaComplete?.({ ...progress, knownCount: entry.knownCount, evaluationMode: entry.evaluationMode });
+    }
 
-        if (typeof settings.resolveSourceSamples === 'function') {
-          for (const item of missing) {
-            for (const name of item.references) {
-              if (own(availableSources, name)) continue;
-              const values = settings.resolveSourceSamples(name);
-              if (values) availableSources[name] = values;
+    function beginLayer(index) {
+      const layer = plan.layers[index];
+      settings.onLayerStart?.({ index: index + 1, total: plan.layers.length, names: layer.map(item => item.name) });
+      const missing = [];
+      for (const item of layer) {
+        const info = plan.infoByName[item.name];
+        const cached = info.cacheable && (seededCacheEntry(settings.cacheEntries, item.name, info.version)
+          || getDerivedCache(info.version));
+        if (cached) {
+          const sparse = evaluateSparse && cached.unknownRuns
+            && cached.changePoints?.totalSamples === halfCount && cached.changePoints.sampleStep === 0.5;
+          const values = sparse ? null : derivedEntryValues(cached, halfCount);
+          if (sparse || values) {
+            record(item, { ...cached, values, cacheHit: true });
+            continue;
+          }
+        }
+        missing.push(item);
+        missNames.push(item.name);
+      }
+
+      const dense = [];
+      missing.forEach((item, itemIndex) => {
+        const progress = { name: item.name, index: itemIndex + 1, total: missing.length,
+          layer: index + 1, layerTotal: plan.layers.length };
+        settings.onFormulaStart?.(progress);
+        const entry = evaluateSparse?.(item, plan.infoByName[item.name]);
+        if (entry) {
+          record(item, entry, progress);
+          return;
+        }
+        // Expand only the inputs actually read by a dense consumer. Its siblings
+        // and their caches keep the change-point representation.
+        for (const name of item.references) {
+          if (own(availableSources, name)) continue;
+          const values = entries[name]
+            ? derivedEntryValues(entries[name], halfCount) : settings.resolveSourceSamples?.(name);
+          if (values) availableSources[name] = values;
+        }
+        dense.push({ item, progress });
+      });
+      return dense;
+    }
+
+    function finishLayer(index, dense, results) {
+      for (const { item, progress } of dense) {
+        const result = results?.[item.name] || evaluateLocal(item);
+        const entry = createDerivedEntry(item, result.values, result.knownCount,
+          plan.infoByName[item.name], result.evaluationMode, sparseLimit);
+        entry.cacheHit = false;
+        record(item, entry, progress);
+      }
+      settings.onLayerComplete?.({ index: index + 1, total: plan.layers.length,
+        names: plan.layers[index].map(item => item.name) });
+    }
+
+    async function runParallel() {
+      try {
+        for (let index = 0; index < plan.layers.length; index++) {
+          const dense = beginLayer(index);
+          let results = null;
+          if (dense.length > 1 && canParallelize) {
+            try {
+              if (!pool) pool = new FormulaWorkerPool(settings.workerUrl, Math.min(workerCount, dense.length));
+              results = await pool.evaluateLayer(dense.map(task => task.item), availableSources, {
+                signalNames: evaluationSignalNames, totalColumns, chunkSize: settings.chunkSize
+              });
+              usedParallelWorkerCount = Math.max(usedParallelWorkerCount, pool.slots.length);
+            } catch (_error) {
+              pool?.close();
+              pool = null;
+              canParallelize = false;
             }
           }
+          finishLayer(index, dense, results);
         }
-        let calculated = Object.create(null);
-        missing.forEach((item, itemIndex) => {
-          if (typeof settings.onFormulaStart !== 'function') return;
-          settings.onFormulaStart({
-            name: item.name,
-            index: itemIndex + 1,
-            total: missing.length,
-            layer: layerIndex + 1,
-            layerTotal: plan.layers.length
-          });
-        });
-        if (missing.length > 1 && canParallelize) {
-          try {
-            if (!pool) pool = new FormulaWorkerPool(settings.workerUrl, Math.min(workerCount, missing.length));
-            calculated = await pool.evaluateLayer(missing, availableSources, {
-              signalNames: evaluationSignalNames,
-              totalColumns,
-              chunkSize: settings.chunkSize
-            });
-            usedParallelWorkerCount = Math.max(usedParallelWorkerCount, pool.slots.length);
-          } catch (_error) {
-            if (pool) pool.close();
-            pool = null;
-            canParallelize = false;
-            missing.forEach((item) => { calculated[item.name] = evaluateLocal(item); });
-          }
-        } else {
-          missing.forEach((item) => { calculated[item.name] = evaluateLocal(item); });
-        }
-
-        missing.forEach((item, itemIndex) => {
-          const result = calculated[item.name] || evaluateLocal(item);
-          const info = plan.infoByName[item.name];
-          const entry = createDerivedEntry(
-            item,
-            result.values,
-            result.knownCount,
-            info,
-            result.evaluationMode
-          );
-          entry.cacheHit = false;
-          entries[item.name] = entry;
-          outputs[item.name] = entry.values;
-          knownCounts[item.name] = entry.knownCount;
-          evaluationModes[item.name] = entry.evaluationMode;
-          if (entry.evaluationMode === 'vector') vectorizedNames.push(item.name);
-          else scalarNames.push(item.name);
-          if (info && info.cacheable) putDerivedCache(entry);
-          if (typeof settings.onFormulaComplete === 'function') {
-            settings.onFormulaComplete({
-              name: item.name,
-              index: itemIndex + 1,
-              total: missing.length,
-              knownCount: entry.knownCount,
-              evaluationMode: entry.evaluationMode,
-              layer: layerIndex + 1
-            });
-          }
-        });
-
-        layer.forEach((item) => {
-          if (!own(outputs, item.name)) return;
-          availableSources[item.name] = outputs[item.name];
-        });
-        if (typeof settings.onLayerComplete === 'function') {
-          settings.onLayerComplete({ index: layerIndex + 1, total: plan.layers.length, names: layer.map((item) => item.name) });
-        }
+      } finally {
+        pool?.close();
       }
-    } finally {
-      if (pool) pool.close();
+      return result();
     }
-    return {
-      analysis,
-      outputs,
-      entries,
-      totalColumns,
-      knownCounts,
-      reusedNames,
-      vectorizedNames,
-      scalarNames,
-      evaluationModes,
-      sourceVersions,
-      layers: plan.layers.map((layer) => layer.map((item) => item.name)),
-      parallelWorkerCount: usedParallelWorkerCount,
-      cacheStats: {
-        hits: hitNames.length,
-        misses: missNames.length,
-        hitNames,
-        missNames
-      },
-      evaluationDurationMs: now() - startedAt
-    };
+
+    if (canParallelize) return runParallel();
+    for (let index = 0; index < plan.layers.length; index++) {
+      finishLayer(index, beginLayer(index));
+    }
+    return result();
+
+    function result() {
+      return {
+        analysis,
+        outputs,
+        entries,
+        totalColumns,
+        knownCounts,
+        reusedNames,
+        vectorizedNames,
+        scalarNames,
+        evaluationModes,
+        sourceVersions,
+        layers: plan.layers.map((layer) => layer.map((item) => item.name)),
+        parallelWorkerCount: usedParallelWorkerCount,
+        cacheStats: {
+          hits: hitNames.length,
+          misses: missNames.length,
+          hitNames,
+          missNames
+        },
+        evaluationDurationMs: now() - startedAt
+      };
+    }
+  }
+
+  async function evaluateDefinitionsLayeredAsync(definitions, signalNames, options) {
+    return evaluateFormulaLayers(definitions, signalNames, options);
   }
 
   function flattenDocumentSignals(signals, result) {
@@ -2445,12 +2608,20 @@
   }
 
   function repeatedChangePointSamples(value, totalColumns) {
-    const changePoints = normalizeChangePoints(value);
-    return repeatedSamples(
-      expandChangePoints(changePoints, changePoints.totalSamples),
-      changePoints.sampleStep,
-      totalColumns
-    );
+    // Fill the formula input directly, without a second normalization or
+    // a temporary full-length expansion of every sparse source.
+    const { indices, values, sampleStep, totalSamples } = normalizeChangePoints(value);
+    const stride = Math.max(1, Math.round(sampleStep * 2));
+    const result = new Array(Math.max(2, totalColumns * 2)).fill('x');
+    let previous = 'x';
+    for (let i = 0; i < indices.length; i++) {
+      const start = indices[i] * stride;
+      if (start >= result.length) break;
+      const sample = values[i];
+      if (typeof sample !== 'string' || sample.trim() !== '.') previous = sample;
+      result.fill(previous, start, (indices[i + 1] ?? totalSamples) * stride);
+    }
+    return result;
   }
 
   function hasUsableSamples(values) {
@@ -2485,13 +2656,34 @@
     if (hasUsableSamples(localScope.samples)) {
       return repeatedSamples(localScope.samples, localScope.sampleStep || 1, totalColumns);
     }
+    return nativeWaveSamples(signal, totalColumns);
+  }
+
+  function nativeWavePoints(signal, limit) {
+    return nativeWaveSamples(signal, null, limit);
+  }
+
+  function nativeWaveSamples(signal, totalColumns, pointLimit) {
     const wave = String(signal && signal.wave || '');
     const labels = signalLabels(signal?.data);
-    const result = new Array(Math.max(2, totalColumns * 2)).fill('x');
+    const timing = nativeWaveTiming(signal);
+    const compact = totalColumns == null;
+    const length = compact ? (timing?.end ?? wave.length) * 2 : Math.max(2, totalColumns * 2);
+    const result = compact ? { protocol: 1, sampleStep: 0.5, totalSamples: length, indices: [], values: [] }
+      : new Array(length).fill('x');
+    function change(index, raw) {
+      const value = normalizedResultValue(raw);
+      if (result.values.length && result.values[result.values.length - 1] === value) return;
+      result.indices.push(index);
+      result.values.push(value);
+    }
     let current = 'x';
     let dataIndex = 0;
     let clock = '';
-    for (let column = 0; column < wave.length && column < totalColumns; column += 1) {
+    const stride = timing ? timing.period * 2 : 2;
+    let start = timing ? -timing.phase * 2 : 0;
+    if (compact && start > 0) change(0, 'x');
+    for (let column = 0; column < wave.length && start < length; column += 1, start += stride) {
       const character = wave[column];
       const lower = character.toLowerCase();
       let left = current;
@@ -2516,13 +2708,24 @@
         left = current;
         right = current;
       }
-      result[column * 2] = left;
-      result[column * 2 + 1] = right;
+      if (compact) {
+        const middle = start + Math.ceil(stride / 2);
+        if (middle > 0) change(Math.max(0, start), left);
+        if (middle < start + stride && start + stride > 0) change(Math.max(0, middle), right);
+        if (result.indices.length > pointLimit) return null;
+      } else if (stride === 2 && start >= 0) {
+        result[start] = left;
+        result[start + 1] = right;
+      } else if (start + stride > 0) {
+        const middle = start + Math.ceil(stride / 2);
+        result.fill(left, Math.max(0, start), Math.max(0, middle));
+        result.fill(right, Math.max(0, middle), start + stride);
+      }
     }
     return result;
   }
 
-  function formulaSourceColumns(scope, wave) {
+  function formulaSourceColumns(scope, signal) {
     const points = scope?.changePoints;
     if (points && typeof points === 'object') {
       // Imported change points already carry their span. Older documents may omit it.
@@ -2534,7 +2737,7 @@
     if (sequence) {
       return Math.ceil(sequence.length * (Number(scope.sampleStep) || 1));
     }
-    return String(wave || '').length;
+    return Math.ceil(nativeWaveTiming(signal)?.end ?? String(signal.wave || '').length);
   }
 
   function formulaImportColumns(signals, updates, analysis, minimumTotalColumns) {
@@ -2543,7 +2746,7 @@
     for (const update of updates) {
       const name = String(update.signal || '').trim();
       if (name) replaced.add(name);
-      total = Math.max(total, formulaSourceColumns(update, update.wave));
+      total = Math.max(total, formulaSourceColumns(update, update));
     }
     // A previous result is not an input to a fresh import, except for self references.
     // Formula-only edits still use the existing chart as their time base.
@@ -2554,7 +2757,7 @@
     }
     for (const signal of signals) {
       if (replaced.has(String(signal.name || ''))) continue;
-      total = Math.max(total, formulaSourceColumns(signal.scope, signal.wave));
+      total = Math.max(total, formulaSourceColumns(signal.scope, signal));
     }
     return total;
   }
@@ -2653,6 +2856,25 @@
       });
       return sources;
     };
+    const resolveSourcePoints = (name, limit) => {
+      const descriptor = descriptors[name];
+      if (!descriptor) return compressChangePoints([], 0.5);
+      const signal = descriptor.value;
+      const scope = descriptor.kind === 'signal' ? signal.scope : signal;
+      if (scope?.changePoints) {
+        if (scope.changePoints.indices?.length > limit) return null;
+        return normalizeChangePoints(scope.changePoints);
+      }
+      // Bound by changes, not half-cycles: a sampled prefix can be tiny relative
+      // to another row's timestamp, even when the prefix contains many samples.
+      const samples = isSampleSequence(scope?.values) && scope.values.length
+        ? scope.values : (hasUsableSamples(scope?.samples) ? scope.samples : null);
+      if (samples) {
+        const step = Math.max(0.5, Math.round((Number(scope.sampleStep) || 1) * 2) / 2);
+        return compressChangePoints(samples, step, limit);
+      }
+      return nativeWavePoints(signal, limit);
+    };
     if (!settings.deferVersions) materializeVersions(null);
     if (!settings.deferSources) materialize(null);
     return {
@@ -2666,6 +2888,7 @@
       analysis,
       totalColumns,
       materializeVersions,
+      resolveSourcePoints,
       materialize
     };
   }
@@ -2690,7 +2913,7 @@
     return { wave, data };
   }
 
-  function prepareFormulaBuild(documentValue, importedUpdates, definitions, options, lazy) {
+  function prepareFormulaBuild(documentValue, importedUpdates, definitions, options) {
     const settings = options || {};
     const sourceData = sourcesFromDocument(documentValue, importedUpdates, {
       definitions: definitions || [],
@@ -2708,8 +2931,7 @@
       });
     });
     sourceData.materializeVersions(requiredSourceNames);
-    if (!lazy) sourceData.materialize(requiredSourceNames);
-    return { sourceData, analysis };
+    return { sourceData, analysis, requiredSourceNames };
   }
 
   function packageFormulaUpdates(sourceData, analysis, evaluated, options) {
@@ -2741,7 +2963,8 @@
         1,
         Math.floor(Number(settings.compactDataThreshold) || COMPACT_DATA_LABEL_THRESHOLD)
       );
-      const built = waveFromHalfValues(
+      const sparse = !!entry?.unknownRuns;
+      const built = sparse ? { wave: '', data: [] } : waveFromHalfValues(
         values,
         sourceData.totalColumns,
         sourceData.totalColumns < compactThreshold
@@ -2756,7 +2979,10 @@
         formula: item.formula,
         derivedCache: entry ? derivedCacheMetadata(entry) : null
       };
-      if (sampleKind === 'analog') update.values = values;
+      if (sparse) {
+        update.sparseImport = { data: false, numeric: sampleKind === 'analog' };
+        update.changePoints = entry.changePoints;
+      } else if (sampleKind === 'analog') update.values = values;
       else update.changePoints = entry ? entry.changePoints : compressChangePoints(values, 0.5);
       updates.push(update);
     });
@@ -2773,60 +2999,52 @@
     };
   }
 
+  function formulaBuildOptions(prepared, settings) {
+    const { sourceData, analysis } = prepared;
+    return {
+      analysis,
+      resolveSourceSamples: name => sourceData.materialize([name])[name],
+      resolveSourcePoints: sourceData.resolveSourcePoints,
+      sourceVersions: sourceData.sourceVersions,
+      cacheEntries: sourceData.cacheEntries,
+      totalColumns: sourceData.totalColumns,
+      sampleStep: 0.5,
+      chunkSize: settings.chunkSize,
+      parallel: settings.parallel,
+      workerUrl: settings.workerUrl,
+      maxWorkers: settings.maxWorkers,
+      parallelThreshold: settings.parallelThreshold,
+      onFormulaStart: settings.onFormulaStart,
+      onFormulaComplete: settings.onFormulaComplete,
+      onFormulaChunk: settings.onFormulaChunk,
+      onLayerStart: settings.onLayerStart,
+      onLayerComplete: settings.onLayerComplete
+    };
+  }
+
   function buildFormulaUpdates(documentValue, importedUpdates, definitions, options) {
     const settings = options || {};
     const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings);
-    const evaluated = evaluateDerivedDefinitions(definitions, prepared.sourceData.names, {
-      analysis: prepared.analysis,
-      sources: prepared.sourceData.sources,
-      sourceVersions: prepared.sourceData.sourceVersions,
-      cacheEntries: prepared.sourceData.cacheEntries,
-      totalColumns: prepared.sourceData.totalColumns,
-      sampleStep: 0.5,
-      chunkSize: settings.chunkSize,
-      onFormulaStart: settings.onFormulaStart,
-      onFormulaComplete: settings.onFormulaComplete,
-      onFormulaChunk: settings.onFormulaChunk
-    });
-    return packageFormulaUpdates(
-      prepared.sourceData,
-      prepared.analysis,
-      evaluated,
-      settings
-    );
+    const { sourceData, analysis } = prepared;
+    const plan = formulaBuildOptions(prepared, settings);
+    plan.parallel = false;
+    let evaluated;
+    if (sourceData.totalColumns >= SPARSE_FORMULA_COLUMNS) {
+      evaluated = evaluateFormulaLayers(definitions, sourceData.names, plan);
+    } else {
+      plan.sources = sourceData.materialize(prepared.requiredSourceNames);
+      evaluated = evaluateDerivedDefinitions(definitions, sourceData.names, plan);
+    }
+    return packageFormulaUpdates(sourceData, analysis, evaluated, settings);
   }
 
   async function buildFormulaUpdatesAsync(documentValue, importedUpdates, definitions, options) {
     const settings = options || {};
-    const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings, true);
-    const evaluated = await evaluateDefinitionsLayeredAsync(
-      definitions,
-      prepared.sourceData.names,
-      {
-        analysis: prepared.analysis,
-        resolveSourceSamples: name => prepared.sourceData.materialize([name])[name],
-        sourceVersions: prepared.sourceData.sourceVersions,
-        cacheEntries: prepared.sourceData.cacheEntries,
-        totalColumns: prepared.sourceData.totalColumns,
-        sampleStep: 0.5,
-        chunkSize: settings.chunkSize,
-        parallel: settings.parallel,
-        workerUrl: settings.workerUrl,
-        maxWorkers: settings.maxWorkers,
-        parallelThreshold: settings.parallelThreshold,
-        onFormulaStart: settings.onFormulaStart,
-        onFormulaComplete: settings.onFormulaComplete,
-        onFormulaChunk: settings.onFormulaChunk,
-        onLayerStart: settings.onLayerStart,
-        onLayerComplete: settings.onLayerComplete
-      }
-    );
-    return packageFormulaUpdates(
-      prepared.sourceData,
-      prepared.analysis,
-      evaluated,
-      settings
-    );
+    const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings);
+    const { sourceData, analysis } = prepared;
+    const evaluated = await evaluateDefinitionsLayeredAsync(definitions, sourceData.names,
+      formulaBuildOptions(prepared, settings));
+    return packageFormulaUpdates(sourceData, analysis, evaluated, settings);
   }
 
   function isReferenceName(name) {
@@ -2912,6 +3130,8 @@
     evaluateDerivedDefinitions,
     evaluateDefinitionsLayeredAsync,
     resolveSignalSource,
+    nativeWaveTiming,
+    nativeWavePoints,
     hasUsableSamples,
     formulaImportColumns,
     sourcesFromDocument,

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -187,6 +189,53 @@ func TestComplexSampleWithoutIndexUsesIQChannels(t *testing.T) {
 	}
 	if complexDetected, _ := analysis["complexDetected"].(bool); !complexDetected {
 		t.Fatal("two data columns must be detected as complex I/Q data")
+	}
+}
+
+func TestParenthesizedComplexImport(t *testing.T) {
+	for _, value := range []string{"(3+4j)", "(-5 - 12i)", "(-6J)", "(+j)", "(1.2e-8-9.0e+3j)", "(1,2)"} {
+		if !looksComplexLiteral(value) {
+			t.Errorf("missed complex sample %q", value)
+		}
+	}
+	for _, value := range []string{"(idle)", "(1)", "(3+4)", "(1+2j", "3+4j)", "()"} {
+		if looksComplexLiteral(value) {
+			t.Errorf("incorrectly split label %q", value)
+		}
+	}
+	lines := []string{"0 11", "1 (3.000e+00+4.000e+00j)", "2 ( -5 -12i )", "3 (-6J)", "4 12"}
+	analysis := analyzeImportSample("rx.txt", lines)
+	if !boolValue(analysis["complexDetected"], false) || !boolValue(analysis["hasIndex"], false) ||
+		intValue(analysis["columnCount"], 0) != 2 {
+		t.Errorf("expected index and one complex column: %v", analysis)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := newImportManager(filepath.Dir(filepath.Dir(wd)))
+	python := manager.pythonRuntime()
+	if !python.Available {
+		t.Skip("Python runtime is not available")
+	}
+	source := filepath.Join(t.TempDir(), "rx.txt")
+	if err = os.WriteFile(source, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mapping := importMapping{SourcePath: source, Parser: "parse_index_data", Options: map[string]any{"hasIndex": true}}
+	result, err := manager.runParser(mapping, python)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates, err := importUpdates(mapping, result, "rx")
+	if err != nil || len(updates) != 2 {
+		t.Fatalf("missing I/Q channels: %v, %v", updates, err)
+	}
+	for i, expected := range []string{"11,3,-5,0,12", "0,4,-12,-6,0"} {
+		data, ok := updates[i]["data"].([]string)
+		if !ok || strings.Join(data, ",") != expected {
+			t.Errorf("channel %d: %v, want %s", i, updates[i]["data"], expected)
+		}
 	}
 }
 
@@ -873,6 +922,15 @@ func TestWaveDocumentTransfer(t *testing.T) {
 		info.Document["name"] != doc["name"] || info.Document["revision"] != float64(9) || info.Document["content"] != nil {
 		t.Fatal("missing metadata or duplicated document body")
 	}
+	request.Header.Set("X-VWD-Binary", "1")
+	binary := httptest.NewRecorder()
+	sendWaveDocument(binary, request, "lib", "库", doc)
+	if binary.Header().Get("Content-Type") != "application/octet-stream" ||
+		binary.Header().Get("X-VWD-Document") != waveDocumentMediaType ||
+		binary.Result().ContentLength != int64(response.Body.Len()) ||
+		!bytes.Equal(binary.Body.Bytes(), response.Body.Bytes()) {
+		t.Fatal("binary transfer must preserve the exact document frame")
+	}
 	for _, item := range []struct {
 		accept string
 		data   map[string]any
@@ -885,7 +943,8 @@ func TestWaveDocumentTransfer(t *testing.T) {
 		response = httptest.NewRecorder()
 		sendWaveDocument(response, request, "lib", "库", item.data)
 		var result struct{ Document map[string]any }
-		if !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") ||
+		if response.Header().Get("X-VWD-Document") != "" ||
+			!strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") ||
 			json.Unmarshal(response.Body.Bytes(), &result) != nil ||
 			result.Document["content"] != item.data["content"] || result.Document["deferred"] != item.data["deferred"] {
 			t.Fatal("legacy, small and summary reads must stay JSON")
@@ -893,6 +952,152 @@ func TestWaveDocumentTransfer(t *testing.T) {
 	}
 	if doc["content"] != body {
 		t.Fatal("sending changed the original document")
+	}
+}
+
+func TestWaveDocumentReadCancellation(t *testing.T) {
+	store := newSQLiteStore()
+	file := filepath.Join(t.TempDir(), "library.sqlite")
+	content := `{"signal":[{"name":"信号","wave":"` + strings.Repeat("10", documentChunkThreshold) + `"}]}`
+	if err := store.writeLibrary(file, testLibrary(content)); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.open(file, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if doc, err := readStoredDocument(ctx, db, "wave-one", false); doc != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read returned a document: %v, error: %v", doc != nil, err)
+	}
+	// Leave a chunk cursor open. Cancellation alone must free the store's
+	// single connection for the next chart, without draining the old one.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	tx, err := db.beginRead(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query("SELECT content_chunk FROM vwd_document_chunks WHERE document_name=? ORDER BY chunk_index", "wave-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatalf("missing first chunk: %v", rows.Err())
+	}
+	cancel()
+	deadline, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	if err := db.PingContext(deadline); err != nil {
+		t.Fatalf("canceled cursor still holds the connection: %v", err)
+	}
+	if rows.Next() || !errors.Is(rows.Err(), context.Canceled) {
+		t.Fatalf("chunk cursor did not stop: %v", rows.Err())
+	}
+	doc, err := readStoredDocument(context.Background(), db, "wave-one", false)
+	if err != nil || doc["content"] != content {
+		t.Fatalf("opening the same document after cancellation: %v", err)
+	}
+}
+
+func TestWaveDocumentFrameValidation(t *testing.T) {
+	for _, sample := range []struct {
+		name, frame string
+	}{
+		{"missing header", "{}"},
+		{"overlong header", strings.Repeat(" ", 64*1024) + "{\"expectedRevision\":1,\"contentBytes\":2,\"document\":{}}\n{}"},
+		{"invalid metadata", "{\"expectedRevision\":1,\"contentBytes\":2,\"document\":{}} {}\n{}"},
+		{"missing document", "{\"expectedRevision\":1,\"contentBytes\":2}\n{}"},
+		{"duplicate content", "{\"expectedRevision\":1,\"contentBytes\":2,\"document\":{\"content\":\"other\"}}\n{}"},
+		{"negative length", "{\"expectedRevision\":1,\"contentBytes\":-1,\"document\":{}}\n{}"},
+		{"excessive length", "{\"expectedRevision\":1,\"contentBytes\":268435456,\"document\":{}}\n{}"},
+		{"missing revision", "{\"contentBytes\":2,\"document\":{}}\n{}"},
+		{"truncated", "{\"expectedRevision\":1,\"contentBytes\":3,\"document\":{}}\n{}"},
+		{"trailing bytes", "{\"expectedRevision\":1,\"contentBytes\":2,\"document\":{}}\n{} "},
+		{"broken UTF-8", "{\"expectedRevision\":1,\"contentBytes\":3,\"document\":{}}\n\"\xff\""},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			for _, length := range []int64{int64(len(sample.frame)), -1} {
+				req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(sample.frame))
+				req.ContentLength = length
+				req.Header.Set("Content-Type", waveDocumentMediaType)
+				if err := decodeWaveDocumentPatch(httptest.NewRecorder(), req, make(map[string]any)); err == nil {
+					t.Fatalf("accepted malformed frame, HTTP length %d", length)
+				}
+			}
+		})
+	}
+}
+
+func TestWaveDocumentFramedPatch(t *testing.T) {
+	cfg := restartTestConfig(t)
+	app, err := newService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.cleanupTemporaryFiles()
+	server := httptest.NewServer(app.routes())
+	defer server.Close()
+	summary := requestJSON(t, http.MethodGet, server.URL+"/api/wave-library?summary=1", nil)
+	id := summary["libraryId"].(string)
+	doc := summary["documents"].([]any)[0].(map[string]any)
+	name := doc["name"].(string)
+	rev := intValue(doc["revision"], 0)
+	url := server.URL + "/api/wave-document"
+	content := " \r\n{\"title\":\"时序\\\"测试\",\"signal\":[],\"description\":\"" +
+		strings.Repeat("0.", documentChunkThreshold) + "汉\U00020000\",\"n\":9007199254740993}\n"
+	header, err := json.Marshal(map[string]any{
+		"libraryId": id, "waveId": name, "expectedRevision": rev, "contentBytes": len(content),
+		"document": map[string]any{"hscale": 1.5, "waveEditMode": "insert"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := string(header) + "\n" + content
+	patch := func(body string, status int, chunked bool) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPatch, url+"?ack=1", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", waveDocumentMediaType)
+		if chunked {
+			req.ContentLength = -1
+		}
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if !strings.Contains(res.Header.Get("Accept-Patch"), waveDocumentMediaType) {
+			t.Fatal("document upload format not advertised")
+		}
+		if res.StatusCode != status {
+			msg, _ := io.ReadAll(io.LimitReader(res.Body, 256))
+			t.Fatalf("PATCH got %d, want %d: %s", res.StatusCode, status, msg)
+		}
+		if status == http.StatusOK {
+			var ack struct {
+				Document map[string]any
+			}
+			if err := json.NewDecoder(res.Body).Decode(&ack); err != nil ||
+				intValue(ack.Document["revision"], -1) != rev+1 || ack.Document["content"] != nil {
+				t.Fatal("invalid framed PATCH acknowledgement", err)
+			}
+		}
+	}
+	patch(frame[:len(frame)-1], 400, false)
+	patch(frame, 200, false)
+	patch(frame, 409, true)
+	got := requestJSON(t, http.MethodGet, url+"?libraryId="+urlQueryEscape(id)+"&waveId="+urlQueryEscape(name), nil)
+	updated := got["document"].(map[string]any)
+	if updated["content"] != content || updated["hscale"] != 1.5 || updated["waveEditMode"] != "insert" ||
+		intValue(updated["revision"], -1) != rev+1 {
+		t.Fatal("framed PATCH changed content, metadata or revision")
 	}
 }
 

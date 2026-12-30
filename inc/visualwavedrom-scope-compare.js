@@ -13,6 +13,9 @@
   const CURSOR_COLORS = { A: '#1f68d5', B: '#d93025', C: '#565e68' };
   const CURSORS = ['A', 'B', 'C'];
   const SIDES = ['left', 'right'];
+  const CAP_SIZE = 4;
+  const capLeft = (x, dpr, first, last) => Math.max(first, Math.min(Math.round(x * dpr), last));
+  const capRight = (x, dpr, left) => Math.max(left + 1, Math.round(x * dpr));
   const icons = {
     prev: '<path d="m15 18-6-6 6-6"/>', next: '<path d="m9 18 6-6-6-6"/>',
     close: '<path d="m18 6-12 12M6 6l12 12"/>', plus: '<path d="M12 5v14M5 12h14"/>',
@@ -43,6 +46,7 @@
       this.layout = 'vertical';
       this.sequence = 0;
       this.pendingChanges = new Map();
+      this.previewIds = new Map();
       this.cursorSequence = 0;
       this.pairKeys = new Map();
       this.busTiles = new Map();
@@ -100,41 +104,45 @@
       this.root.className = 'scope-comparison';
       this.root.setAttribute('aria-label', '示波器比较');
       this.root.innerHTML = `
-        <header class="scope-compare-toolbar">
-          <strong>示波器比较</strong>
-          <label>布局 <select class="scope-compare-layout" aria-label="比较布局">
-            <option value="vertical">上下分屏</option><option value="horizontal">左右分屏</option><option value="overlay">信号重叠</option>
-          </select></label>
-          <button type="button" data-action="swap" title="交换比较图 A 和 B">${icon('swap')}交换</button>
-          ${button('expand-all', '全部展开')}
-          <div class="scope-compare-signal-filters">
-            <button type="button" data-action="filter-signals" aria-haspopup="dialog">信号筛选</button>
-            <button type="button" data-action="filter-current-differences" title="按当前选中的游标筛选">隐藏当前无差异信号</button>
+        <div class="scope-compare-tools">
+          <header class="scope-compare-toolbar">
+            <strong>示波器比较</strong>
+            <label>布局 <select class="scope-compare-layout" aria-label="比较布局">
+              <option value="vertical">上下分屏</option><option value="horizontal">左右分屏</option><option value="overlay">信号重叠</option>
+            </select></label>
+            <button type="button" data-action="swap" title="交换比较图 A 和 B">${icon('swap')}交换</button>
+            ${button('expand-all', '全部展开')}
+            <div class="scope-compare-signal-filters">
+              <button type="button" data-action="filter-signals" aria-haspopup="dialog">信号筛选</button>
+              <button type="button" data-action="filter-current-differences" title="按当前选中的游标筛选">隐藏当前无差异信号</button>
+            </div>
+            ${button('close', '退出比较', 'close')}
+          </header>
+          <div class="scope-compare-controls">
+            ${button('prev', '上一个错误', 'prev')}${button('next', '下一个错误', 'next')}
+            <span class="scope-compare-count"></span>
+            ${button('tag', '添加错误标签')}
+            <label>起始 cycle <input class="scope-compare-start" type="number" min="0" step="0.5" value="0"></label>
+            <label>显示 cycle <input class="scope-compare-span" type="number" min="0.5" step="0.5" value="1"></label>
+            ${button('zoom-in', '放大', 'plus')}${button('zoom-out', '缩小', 'minus')}${button('fit', '适应窗口')}
+            <button type="button" data-action="fit-cursors" title="显示 A、B 游标之间的区域">适应游标</button>
+            <button type="button" data-action="fit-selection" title="显示当前框选区域（Z）" aria-keyshortcuts="z">适应选区</button>
           </div>
-          ${button('close', '退出比较', 'close')}
-        </header>
-        <div class="scope-compare-controls">
-          ${button('prev', '上一个错误', 'prev')}${button('next', '下一个错误', 'next')}
-          <span class="scope-compare-count"></span>
-          ${button('tag', '添加错误标签')}
-          <label>起始 cycle <input class="scope-compare-start" type="number" min="0" step="0.5" value="0"></label>
-          <label>显示 cycle <input class="scope-compare-span" type="number" min="0.5" step="0.5" value="1"></label>
-          ${button('zoom-in', '放大', 'plus')}${button('zoom-out', '缩小', 'minus')}${button('fit', '适应窗口')}
-          <button type="button" data-action="fit-cursors" title="显示 A、B 游标之间的区域">适应游标</button>
-          <button type="button" data-action="fit-selection" title="显示当前框选区域（Z）" aria-keyshortcuts="z">适应选区</button>
+          <div class="scope-compare-cursors">
+            <span>选择游标</span>
+            ${CURSORS.map(name => `<button type="button" data-cursor="${name}" title="选择游标 ${name}（${name.toLowerCase()}）" aria-keyshortcuts="${name}" aria-pressed="false">${name}</button>`).join('')}
+            <span>跳转到游标</span>
+            ${CURSORS.map(name => `<button type="button" data-locate="${name}" aria-keyshortcuts="Shift+${name}"><span></span></button>`).join('')}
+            <span class="scope-compare-cursor-signal"></span>
+            <div class="scope-compare-edge">
+              <label>跳转 <input type="text" class="scope-compare-condition" aria-label="游标跳转值或条件" placeholder="1,2 或 &gt;=1"></label>
+              ${button('edge-prev', '跳到上一个匹配边沿（左方向键 / 鼠标上侧键）', 'prev')}
+              ${button('edge-next', '跳到下一个匹配边沿（右方向键 / 鼠标下侧键）', 'next')}
+            </div>
+            <output class="scope-compare-measurements"><span></span> <span></span> <span></span></output>
+          </div>
+          <div class="scope-compare-tags" aria-label="错误位置标签"></div>
         </div>
-        <div class="scope-compare-cursors">
-          <span>选择游标</span>
-          ${CURSORS.map(name => `<button type="button" data-cursor="${name}" title="选择游标 ${name}（${name.toLowerCase()}）" aria-keyshortcuts="${name}" aria-pressed="false">${name}</button>`).join('')}
-          <span>跳转到游标</span>
-          ${CURSORS.map(name => `<button type="button" data-locate="${name}" aria-keyshortcuts="Shift+${name}"><span></span></button>`).join('')}
-          <span class="scope-compare-cursor-signal"></span>
-          <label>跳转 <input type="text" class="scope-compare-condition" aria-label="游标跳转值或条件" placeholder="1,2 或 &gt;=1"></label>
-          ${button('edge-prev', '跳到上一个匹配边沿（左方向键 / 鼠标上侧键）', 'prev')}
-          ${button('edge-next', '跳到下一个匹配边沿（右方向键 / 鼠标下侧键）', 'next')}
-          <output class="scope-compare-measurements"></output>
-        </div>
-        <div class="scope-compare-tags" aria-label="错误位置标签"></div>
         <div id="scope-compare-panes" class="scope-compare-panes" data-layout="vertical"></div>
         <div class="scope-compare-pan"><div class="scope-compare-pan-thumb" role="scrollbar" tabindex="-1"
           aria-controls="scope-compare-panes" aria-orientation="horizontal" aria-label="横向滚动比较波形"
@@ -242,7 +250,7 @@
       this.shortcutEvents = new this.popup.AbortController();
       const { signal } = this.shortcutEvents;
       doc.addEventListener('keydown', (event) => {
-        if (!this.active || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+        if (!this.active || this.signalFilterDialog || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') {
           if (!this.delayCard.hidden) { event.preventDefault(); this.closeDelayCard(); }
           else this.close();
@@ -300,6 +308,8 @@
           || (action === 'swap' && (!this.loadedNames.right || this.loadedNames.left === this.loadedNames.right)));
       });
       SIDES.forEach(side => { this.selects[side].disabled = busy; });
+      this.delaySide.disabled = busy;
+      this.delayCard.querySelector('[type="submit"]').disabled = busy;
       this.root.querySelector('.scope-compare-layout').disabled = busy || !this.result || !this.loadedNames.right;
       this.startInput.disabled = this.spanInput.disabled = busy || !this.result;
       this.updatePan();
@@ -384,8 +394,19 @@
       return this.active && !!this.loadedNames && Object.values(this.loadedNames).includes(name);
     }
 
-    sourceChanged(name, document) {
+    sourceChanged(name, document, previewId) {
       if (!this.watches(name)) return;
+      const latest = this.previewIds.get(name);
+      if (previewId && latest) {
+        // An older save can finish after the next edit has already been
+        // painted. Sequence numbers are only comparable within one editor.
+        if (latest === previewId) return;
+        const [sender, order] = previewId.split(':');
+        const [previousSender, previousOrder] = latest.split(':');
+        if (sender === previousSender && Number(order) < Number(previousOrder)) return;
+      }
+      if (previewId) this.previewIds.set(name, previewId);
+      else this.previewIds.delete(name);
       this.pendingChanges.set(name, document || null);
       this.scheduleRefresh();
     }
@@ -413,6 +434,7 @@
       try {
         const result = await this.scope.worker.call('compare-swap', { generation });
         if (!this.active || sequence !== this.sequence) return;
+        this.resetWindowRequests();
         this.generation = this.result.generation = result.generation;
         [this.result.left, this.result.right] = [this.result.right, this.result.left];
         [this.leftRenderer, this.rightRenderer] = [this.rightRenderer, this.leftRenderer];
@@ -453,15 +475,19 @@
 
     async load(changes, { followFullExtent = false } = {}) {
       if (!this.selects.left.value || this.busy) return;
-      this.closeDelayCard();
       const refresh = !!changes;
+      const editingSide = this.delaySide.value;
+      const editing = refresh && this.delayPair && this.result?.[editingSide].rows[this.delayPair[editingSide]];
+      if (!editing) this.closeDelayCard();
       const sequence = ++this.sequence;
       if (!refresh) {
         this.refreshAnchor = null;
+        this.hiddenPairAnchor = null;
         this.rangeSelection = null;
         this.loadedNames = Object.fromEntries(SIDES.map(side => [side, this.selects[side].value]));
         this.scope.adapter.watchComparisonDocuments?.(Object.values(this.loadedNames).filter(Boolean));
         this.pendingChanges.clear();
+        this.previewIds.clear();
       }
       const { left: leftName, right: rightName } = this.loadedNames;
       this.differenceFilterRequest = null;
@@ -471,11 +497,9 @@
       const leftDisplay = refresh && !reuseLeft ? this.captureDisplay(this.leftRenderer) : null;
       const rightDisplay = refresh && !reuseRight ? this.captureDisplay(this.rightRenderer) : null;
       if (refresh && this.result) {
-        const topPair = this.pairAtOffset(this.scrollTop);
         this.refreshAnchor = {
           start: this.start, span: this.end - this.start, scroll: this.scrollTop,
-          signal: this.result.pairs[this.cursorPair]?.name,
-          topSignal: this.result.pairs[topPair]?.name, topOffset: this.scrollTop - this.rowOffsets[topPair]
+          ...this.capturePairAnchor()
         };
       }
       const anchor = this.refreshAnchor;
@@ -490,8 +514,12 @@
       this.displayRows = [];
       this.collapsedRuns?.clear();
       this.count.textContent = '';
-      this.releaseCanvasBuffers();
+      this.count.style.minWidth = '';
+      // Keep only the last painted pixels while refreshing the same charts.
+      // The old comparison and its hit targets must no longer be usable.
+      this.releaseCanvasBuffers(refresh);
       if (!refresh) {
+        this.releaseBusTiles();
         this.tags = [];
         this.tagsLocalOnly = false;
         this.renderTags();
@@ -513,9 +541,11 @@
       }, 250);
       try {
         // Keep only the untouched source, not the old difference table or viewport.
+        const pending = [this.windowRequest, this.earlierRequest];
+        this.resetWindowRequests();
         await Promise.all([
           this.scope.worker.call('compare-close', { keepLeft: reuseLeft, keepRight: reuseRight }),
-          this.windowRequest?.catch(() => {})
+          ...pending.map(request => request?.catch(() => {}))
         ]);
         if (!this.active || sequence !== this.sequence) return;
         const ownSource = this.scope.document.name;
@@ -550,6 +580,15 @@
         }
         this.result = result;
         this.generation = result.generation;
+        if (editing && this.delayPair) {
+          // A refresh may renumber duplicates or delete the row being edited.
+          const rows = result[editingSide].rows;
+          const pair = result.pairs.find(item => rows[item[editingSide]]?.delayKey === editing.delayKey);
+          if (pair) {
+            this.delayPair = pair;
+            this.fillDelayCard(editing.delays);
+          } else this.closeDelayCard();
+        }
         this.updatePaneTitles();
         if (!reuseLeft) this.leftRenderer = this.scope.createComparisonRenderer(result.left,
           leftDocument ? leftDocument.display || this.remapDisplay(leftDisplay, result.left)
@@ -564,10 +603,7 @@
         this.rebuildRowOffsets();
         this.selectedError = null;
         if (anchor) {
-          const newTop = result.pairs.findIndex(pair => pair.name === anchor.topSignal);
-          this.cursorPair = Math.max(0, result.pairs.findIndex(pair => pair.name === anchor.signal));
-          this.scrollTop = newTop >= 0
-            ? this.rowOffsets[newTop] + Math.min(anchor.topOffset, this.pairHeight(newTop) - 1) : anchor.scroll;
+          this.restorePairAnchor(anchor);
           for (const name of CURSORS) if (this.cursorPositions[name] != null) {
             this.cursorPositions[name] = Math.min(this.cursorPositions[name], this.snapColumn(result.total));
           }
@@ -593,6 +629,9 @@
           : rightName ? '比较完成 · ' + result.pairs.length + ' 对信号 · ' + result.errorCount + ' 处差异'
             : result.pairs.length + ' 个信号 · 可选择比较图 B');
         this.count.textContent = rightName ? (result.errorCount ? result.errorCount + ' 处差异' : '无差异') : '';
+        // Reserve the full "index / total" width before the first jump.
+        this.count.style.minWidth = rightName && result.errorCount
+          ? 'calc(3em + ' + (String(result.errorCount).length * 2 + 4) + 'ch)' : '';
         this.signalFilterDialog?.refresh(this.filterSignals(), remap);
         this.setView(anchor?.start ?? 0, followFullExtent ? result.total : anchor?.span ?? result.total);
         if (!refresh) this.panes[0]?.canvas.focus({ preventScroll: true });
@@ -601,7 +640,10 @@
           errorCount: result.errorCount, totalColumns: result.total, elapsedMs: Math.round(performance.now() - started) });
       } catch (error) {
         if (this.active && sequence === this.sequence) {
+          this.closeDelayCard();
           this.result = this.cache = this.leftRenderer = this.rightRenderer = null;
+          this.releaseCanvasBuffers();
+          this.previewIds.clear();
           if (!anchor) this.pendingChanges.clear();
           await this.scope.worker.call('compare-close').catch(() => {});
           if (!this.active || sequence !== this.sequence) return;
@@ -626,12 +668,32 @@
       return pair.name + ' (' + sides.join(', ') + ')';
     }
 
+    // Keep both the signal prefix and the distinguishing suffix. Reuse the
+    // measured label for the lifetime of the visible row, not the whole file.
+    fitSignalName(ctx, entry, text, width) {
+      if (entry?.name === text && entry.width === width) return entry.label;
+      let label = text;
+      if (ctx.measureText(text).width > width) {
+        const chars = Array.from(text);
+        let lo = 0, hi = Math.min(chars.length - 1, Math.ceil(width));
+        label = '…';
+        while (lo < hi) {
+          const n = Math.ceil((lo + hi) / 2);
+          const candidate = chars.slice(0, Math.ceil(n / 2)).join('') + '…'
+            + chars.slice(chars.length - Math.floor(n / 2)).join('');
+          if (ctx.measureText(candidate).width > width) hi = n - 1;
+          else { label = candidate; lo = n; }
+        }
+      }
+      if (entry) Object.assign(entry, { name: text, width, label });
+      return label;
+    }
+
     openDelayCard(pair, side, x, y) {
       if (pair.left < 0 && pair.right < 0) return;
       if (side !== 'overlay' && pair[side] < 0) return;
       this.delayPair = pair;
       const chooseSide = side === 'overlay';
-      this.delaySide.closest('label').hidden = !chooseSide || pair.left < 0 || pair.right < 0;
       this.delaySide.value = !chooseSide ? side
         : pair[this.cursorSide] >= 0 ? this.cursorSide : pair.left >= 0 ? 'left' : 'right';
       this.fillDelayCard();
@@ -641,12 +703,18 @@
       this.delayCard.style.top = Math.max(8, Math.min(y + 10, this.popup.innerHeight - rect.height - 8)) + 'px';
     }
 
-    fillDelayCard() {
+    fillDelayCard(previous) {
       const side = this.delaySide.value;
       const row = this.result?.[side].rows[this.delayPair?.[side]];
       if (!row) return;
+      this.delaySide.closest('label').hidden = this.layout !== 'overlay' || this.delayPair.left < 0 || this.delayPair.right < 0;
       this.delayCard.querySelector('strong').textContent = (side === 'left' ? 'A · ' : 'B · ') + this.delayPair.name;
-      for (const key of ['commDly', 'dly']) this.delayCard.elements[key].value = String(row.delays?.[key] || 0);
+      for (const key of ['commDly', 'dly']) {
+        const input = this.delayCard.elements[key];
+        if (previous && input.value !== String(previous[key] || 0)) continue;
+        const value = String(row.delays?.[key] || 0);
+        if (value !== input.value) input.value = value;
+      }
     }
 
     closeDelayCard() {
@@ -675,9 +743,7 @@
       if (!renderer) return null;
       const rows = new Map();
       renderer.meta.rows.forEach(row => {
-        const key = row.sourceName || row.name;
-        if (!rows.has(key)) rows.set(key, { entries: [], next: 0 });
-        rows.get(key).entries.push({
+        rows.set(row.delayKey, {
           sourceBusFormat: row.busFormat,
           sourceAnalogFormat: row.analogFormat,
           modes: renderer.modes[row.index], busFormats: renderer.busFormats[row.index],
@@ -692,8 +758,7 @@
       if (!rows) return null;
       const display = { modes: {}, busFormats: {}, analogFormats: {}, rowStyles: {}, rowHeights: {} };
       meta.rows.forEach(row => {
-        const queue = rows.get(row.sourceName || row.name);
-        const entry = queue && queue.entries[queue.next++];
+        const entry = rows.get(row.delayKey);
         if (!entry) return;
         Object.keys(display).forEach(key => { display[key][row.index] = entry[key]; });
         display.busFormats[row.index] = this.scope.refreshedBusFormat(row.busFormat, entry.busFormats, entry.sourceBusFormat);
@@ -749,21 +814,32 @@
     }
 
     rebindSignals(anchor) {
-      // A new literal "sig_1" can change the second "sig" display name to "sig_2".
-      // Keep only names and occurrences across loads, never the old sampled data.
+      // Switching charts matches display names. Refreshing the same charts must
+      // also distinguish a preset signal from an independent copy with that name.
       const previous = this.pairKeys;
       const counts = new Map(), names = new Map();
+      const match = anchor ? 'binding' : 'byName';
+      const reverse = this.loadedNames.left > this.loadedNames.right;
+      const nextKey = (name, ...sources) => {
+        const group = JSON.stringify([name, ...sources]);
+        const occurrence = counts.get(group) || 0;
+        counts.set(group, occurrence + 1);
+        return JSON.stringify([name, occurrence, ...sources]);
+      };
       this.pairKeys = new Map();
       for (const pair of this.result.pairs) {
-        const row = this.result.left.rows[pair.left] || this.result.right.rows[pair.right];
-        const base = String(row.name || '');
-        const occurrence = counts.get(base) || 0;
-        counts.set(base, occurrence + 1);
-        const key = JSON.stringify([base, occurrence]);
-        this.pairKeys.set(pair.name, key);
-        names.set(key, pair.name);
+        const left = this.result.left.rows[pair.left], right = this.result.right.rows[pair.right];
+        const base = String((left || right).name || '');
+        // Order by document, not pane, so swapping A and B keeps the same binding.
+        const a = left?.importPreset || '', b = right?.importPreset || '';
+        const keys = {
+          byName: nextKey(base),
+          binding: reverse ? nextKey(base, b, a) : nextKey(base, a, b)
+        };
+        this.pairKeys.set(pair.name, keys);
+        names.set(keys[match], pair.name);
       }
-      const renamed = name => names.get(previous.get(name));
+      const renamed = name => names.get(previous.get(name)?.[match]);
       const remap = ids => new Set(Array.from(ids, renamed).filter(name => name != null));
       this.manuallyHiddenPairs = remap(this.manuallyHiddenPairs);
       this.collapsedPairs = remap(this.collapsedPairs);
@@ -802,24 +878,66 @@
       }
     }
 
+    capturePairAnchor() {
+      if (this.hiddenPairAnchor) return this.hiddenPairAnchor;
+      const top = this.pairAtOffset(this.scrollTop);
+      return {
+        signal: this.result.pairs[this.cursorPair]?.name,
+        topSignal: this.result.pairs[top]?.name,
+        topOffset: this.scrollTop - this.rowOffsets[top]
+      };
+    }
+
+    restorePairAnchor({ signal, topSignal, topOffset, scroll = 0 }) {
+      this.hiddenPairAnchor = this.displayRows.length ? null : { signal, topSignal, topOffset };
+      const pairs = this.result.pairs;
+      const top = pairs.findIndex(pair => pair.name === topSignal);
+      this.cursorPair = Math.max(0, pairs.findIndex(pair => pair.name === signal));
+      this.scrollTop = top < 0 ? scroll
+        : this.rowOffsets[top] + Math.min(topOffset, Math.max(0, this.pairHeight(top) - 1));
+    }
+
     syncSignalVisibility() {
       this.updateSignalFilterControls();
       const ids = this.hiddenSignalPairs();
       if (ids.size === this.filteredPairs.size && [...ids].every(id => this.filteredPairs.has(id))) return;
+      const hidden = this.hiddenPairAnchor;
+      const anchor = hidden || (ids.size === this.result.pairs.length ? this.capturePairAnchor() : null);
       this.filteredPairs = ids;
-      this.cache = null;
+      // Filtering changes row positions, not samples. Keep the last bounded
+      // window, keyed by original pair index, until its replacement is ready.
       this.drawnView = null;
+      // A response for the previous filter cannot be painted. Do not make
+      // the new selection wait for its computation or message delivery.
+      if (this.loadingView) this.cancelWindow(this.loadingView);
+      this.resetWindowRequests();
       if (ids.has(this.rangeSelection?.signal)) this.rangeSelection = null;
-      this.ensureVisibleCursorPair();
+      if (!anchor) this.ensureVisibleCursorPair();
       this.cursorSequence++;
-      this.refreshCollapsedLayout();
+      this.refreshCollapsedLayout(anchor);
+      if (!this.displayRows.length) {
+        // Keep the scroll anchor even if the browser reclaims the last screen.
+        if (this.hiddenPairAnchor && this.cache && typeof WeakRef === 'function') {
+          this.hiddenPairAnchor.samples = new WeakRef(this.cache);
+        }
+        this.cache = null;
+        this.releaseBusTiles();
+      } else if (hidden) {
+        const previous = hidden.samples?.deref();
+        // A swap or reload while hidden invalidates both the rows and errors.
+        if (previous?.view.generation === this.generation) this.cache = previous;
+      }
+      if (!this.canPreview(this.cache?.view, this.viewport())) this.releaseCanvasBuffers(true);
     }
 
-    refreshCollapsedLayout() {
+    refreshCollapsedLayout(anchor) {
       const top = this.pairAtOffset(this.scrollTop);
       const offset = this.scrollTop - this.rowOffsets[top];
       this.rebuildRowOffsets();
-      if (top < this.result.pairs.length) {
+      if (anchor) {
+        this.restorePairAnchor(anchor);
+        this.ensureVisibleCursorPair();
+      } else if (top < this.result.pairs.length) {
         this.scrollTop = this.rowOffsets[top] + (this.pairHeight(top) ? Math.min(offset, this.pairHeight(top) - 1) : 0);
       }
       this.syncPaneGeometry();
@@ -930,21 +1048,27 @@
 
     pairContentHeight(index) { return Math.max(0, this.pairHeight(index) - this.pairGap(index)); }
 
-    resizeSignalRows(height) {
+    resizeSignalRows(height, anchor) {
       height = Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, Math.round(height)));
       if (!this.result || this.busy || height === this.signalRowHeight) return;
-      const top = this.pairAtOffset(this.scrollTop);
-      const offset = this.scrollTop - (this.rowOffsets[top] ?? 0);
+      // Resizing all rows also moves every boundary above the handle. Keep
+      // the grabbed row's top fixed so its lower edge tracks the pointer.
+      const index = anchor?.index ?? this.pairAtOffset(this.scrollTop);
+      const top = anchor?.top ?? this.rowOffsets[index] - this.scrollTop;
       this.signalRowHeight = height;
       this.rebuildRowOffsets();
-      if (top < this.result.pairs.length) {
-        this.scrollTop = this.rowOffsets[top] + Math.min(offset, Math.max(0, this.pairHeight(top) - 1));
+      if (index < this.result.pairs.length) {
+        this.scrollTop = this.rowOffsets[index] - top;
       }
       this.syncPaneGeometry();
       this.schedule();
     }
 
     bindRowResize(controls) {
+      const anchorFor = (handle, scrollTop) => {
+        const index = Number(handle.dataset.resizePair);
+        return { index, top: this.rowOffsets[index] - scrollTop };
+      };
       controls.addEventListener('pointerdown', event => {
         const handle = event.target.closest('[data-resize-pair]');
         if (!handle || event.isPrimary === false || event.button !== 0 || this.busy || !this.result || this.rowResize) return;
@@ -952,6 +1076,7 @@
         controls.setPointerCapture(event.pointerId);
         this.rowResize = {
           controls, id: event.pointerId, y: event.clientY,
+          anchor: anchorFor(handle, this.drawnView?.scrollTop ?? this.scrollTop),
           height: this.pairContentHeight(Number(handle.dataset.resizePair))
         };
         controls.classList.add('is-resizing');
@@ -959,7 +1084,7 @@
       controls.addEventListener('pointermove', event => {
         const drag = this.rowResize;
         if (!drag || drag.controls !== controls || drag.id !== event.pointerId) return;
-        this.pendingRowHeight = drag.height + event.clientY - drag.y;
+        this.pendingRowResize = { height: drag.height + event.clientY - drag.y, anchor: drag.anchor };
         this.schedule();
       });
       const finish = event => {
@@ -976,7 +1101,9 @@
         const handle = event.target.closest('[data-resize-pair]');
         if (!handle || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
         event.preventDefault();
-        this.resizeSignalRows(this.pairContentHeight(Number(handle.dataset.resizePair)) + (event.key === 'ArrowDown' ? 4 : -4));
+        // Repeated keys can update the offsets several times before a paint.
+        const anchor = anchorFor(handle, this.scrollTop);
+        this.resizeSignalRows(this.pairContentHeight(anchor.index) + (event.key === 'ArrowDown' ? 4 : -4), anchor);
       });
     }
 
@@ -1039,6 +1166,7 @@
       const span = this.result ? this.end - this.start : total;
       const max = Math.max(0, total - span);
       const enabled = !this.busy && max > 1e-9;
+      if (!enabled) this.finishPanDrag();
       const progress = max > 0 ? Math.min(max, this.start) / max * 100 : 0;
       this.panThumb.style.width = Math.min(100, span / total * 100) + '%';
       // The offset uses the actual thumb width, including the CSS minimum.
@@ -1050,16 +1178,23 @@
       this.panThumb.setAttribute('aria-valuenow', String(Number(Math.min(max, this.start).toFixed(6))));
     }
 
+    finishPanDrag() {
+      const drag = this.panDrag;
+      if (!drag) return;
+      this.panDrag = null;
+      this.pan.classList.remove('dragging');
+      if (this.pan.hasPointerCapture(drag.id)) this.pan.releasePointerCapture(drag.id);
+    }
+
     bindPan() {
       const pan = this.pan, thumb = this.panThumb;
-      let drag = null;
       const move = (event) => {
-        if (drag?.id !== event.pointerId || drag.generation !== this.generation || this.busy || !this.result) return;
-        const start = (event.clientX - drag.left - drag.offset) * drag.scale;
-        this.setView(start, this.end - this.start, true);
+        const drag = this.panDrag;
+        if (!drag || drag.id !== event.pointerId || drag.generation !== this.generation || this.busy || !this.result) return;
+        this.setView(drag.start + (event.clientX - drag.x) * drag.scale, drag.span, true);
       };
       pan.addEventListener('pointerdown', event => {
-        if (event.isPrimary === false || event.button !== 0 || thumb.tabIndex < 0 || drag) return;
+        if (event.isPrimary === false || event.button !== 0 || thumb.tabIndex < 0 || this.panDrag) return;
         const rect = pan.getBoundingClientRect();
         const handle = thumb.getBoundingClientRect();
         const travel = rect.width - handle.width;
@@ -1067,19 +1202,22 @@
         event.preventDefault();
         const span = this.end - this.start;
         const scale = (this.result.total - span) / travel;
-        const offset = event.target === thumb ? event.clientX - handle.left : handle.width / 2;
-        drag = { id: event.pointerId, offset, left: rect.left, scale, generation: this.generation };
+        // A rounded CSS position can be thousands of cycles off on sparse traces.
+        const start = event.target === thumb ? this.start : (event.clientX - rect.left - handle.width / 2) * scale;
         thumb.focus({ preventScroll: true });
         pan.setPointerCapture(event.pointerId);
+        this.panDrag = { id: event.pointerId, x: event.clientX, start, span, scale, generation: this.generation };
         pan.classList.add('dragging');
         if (event.target !== thumb) move(event);
       });
       pan.addEventListener('pointermove', move);
-      pan.addEventListener('lostpointercapture', event => {
-        if (drag?.id !== event.pointerId) return;
-        drag = null;
-        pan.classList.remove('dragging');
-      });
+      const finish = event => {
+        if (this.panDrag?.id === event.pointerId) this.finishPanDrag();
+      };
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) pan.addEventListener(type, finish);
+      for (const type of ['blur', 'resize']) {
+        this.popup.addEventListener(type, () => this.finishPanDrag(), { signal: this.shortcutEvents.signal });
+      }
       thumb.addEventListener('keydown', event => {
         if (thumb.tabIndex < 0) return;
         const span = this.end - this.start;
@@ -1093,13 +1231,30 @@
       });
     }
 
-    releaseCanvasBuffers() {
+    releasePanePan(pane) {
+      const drag = pane.drag;
+      if (!drag) return;
+      pane.drag = null;
+      drag.events.abort();
+      if (drag.id != null && pane.canvas.hasPointerCapture(drag.id)) {
+        pane.canvas.releasePointerCapture(drag.id);
+      }
+    }
+
+    releaseBusTiles() {
+      this.busTiles.forEach(tile => { tile.width = tile.height = 0; });
+      this.busTiles.clear();
+    }
+
+    releaseCanvasBuffers(keepFrame = false) {
+      this.finishPanDrag();
       this.drawnView = null;
       this.rowResize = null;
-      this.pendingRowHeight = null;
+      this.pendingRowResize = null;
       this.panes?.forEach(pane => {
-        pane.canvas.width = pane.canvas.height = pane.cursorCanvas.width = pane.cursorCanvas.height = 0;
-        pane.drag = pane.rangeDrag = pane.cursorDrag = null;
+        if (!keepFrame) pane.canvas.width = pane.canvas.height = pane.cursorCanvas.width = pane.cursorCanvas.height = 0;
+        this.releasePanePan(pane);
+        pane.rangeDrag = pane.cursorDrag = null;
         pane.rowControls.replaceChildren();
         pane.rowControls.classList.remove('is-resizing');
         pane.rowButtons.clear();
@@ -1189,7 +1344,10 @@
           const changed = next !== this.scrollTop;
           this.scrollTop = next;
           this.panes.forEach(other => { if (other.viewport.scrollTop !== this.scrollTop) other.viewport.scrollTop = this.scrollTop; });
-          if (changed) this.schedule();
+          if (changed) {
+            this.schedule();
+            this.scheduleScrollStop();
+          }
         };
         viewport.addEventListener('scroll', syncScroll);
         body.addEventListener('wheel', (event) => {
@@ -1220,27 +1378,52 @@
           if (performance.now() < (item.suppressClickUntil || 0)) return;
           void this.selectAt(event, item);
         });
-        canvas.addEventListener('pointerdown', (event) => {
+        const startDrag = event => {
           if (event.isPrimary === false || item.drag || item.cursorDrag || item.rangeDrag) return;
+          if (!this.result || this.busy) return;
           // Suppress the click from the previous gesture, not a new press.
           item.suppressClickUntil = 0;
           const touch = event.pointerType === 'touch';
-          if (this.result && !this.busy && (event.button === 0 || event.button === 1)) {
+          if (event.button === 0 || event.button === 1) {
             canvas.focus({ preventScroll: true });
           }
           if (event.button === 0 && this.startCursorDrag(event, item)) return;
           if (event.button === 0 && !touch && this.startRangeDrag(event, item)) return;
           if (event.button !== 1 && !touch) return;
           event.preventDefault();
-          canvas.setPointerCapture(event.pointerId);
-          item.drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+          if (event.pointerId != null) canvas.setPointerCapture(event.pointerId);
+          const events = new this.popup.AbortController();
+          item.drag = { id: event.pointerId, events, x: event.clientX, y: event.clientY,
             lastX: event.clientX, lastY: event.clientY, touch, moved: false };
+          this.popup.addEventListener('blur', () => this.releasePanePan(item), { signal: events.signal });
+          if (event.pointerId == null) {
+            const options = { capture: true, signal: events.signal };
+            this.popup.addEventListener('mousemove', moveDrag, options);
+            this.popup.addEventListener('mouseup', up => {
+              if (up.button === 1) finishDrag(up);
+            }, options);
+          }
+        };
+        canvas.addEventListener('pointerdown', startDrag);
+        // Some Firefox versions report a middle press as pointermove + mousedown.
+        canvas.addEventListener('mousedown', event => {
+          if (event.button === 1 && !(event.buttons & 1)) startDrag(event);
         });
-        canvas.addEventListener('pointermove', (event) => {
+        const moveDrag = event => {
           if (item.cursorDrag) { this.moveCursorDrag(event, item); return; }
           if (item.rangeDrag) { this.moveRangeDrag(event, item); return; }
           const drag = item.drag;
-          if (drag?.id !== event.pointerId) return;
+          if (!drag || drag.id !== event.pointerId) {
+            let title = '';
+            if (this.drawnView && this.result && event.offsetX < item.nameWidth && event.offsetY >= AXIS_HEIGHT) {
+              const y = event.offsetY - AXIS_HEIGHT + this.drawnView.scrollTop;
+              const row = this.pairAtOffset(y);
+              const entry = item.rowButtons.get(row);
+              if (entry?.name && y - this.rowOffsets[row] < this.pairContentHeight(row)) title = entry.name;
+            }
+            if (canvas.title !== title) canvas.title = title;
+            return;
+          }
           const dx = event.clientX - drag.x;
           const dy = event.clientY - drag.y;
           if (!drag.moved && Math.abs(dx) + Math.abs(dy) <= 5) return;
@@ -1256,22 +1439,24 @@
           }
           drag.lastX = event.clientX;
           drag.lastY = event.clientY;
-        });
-        canvas.addEventListener('pointerup', (event) => {
+        };
+        canvas.addEventListener('pointermove', moveDrag);
+        const finishDrag = event => {
           if (item.cursorDrag) { this.finishCursorDrag(event, item); return; }
           if (item.rangeDrag) { this.finishRangeDrag(event, item); return; }
           const drag = item.drag;
-          if (drag?.id !== event.pointerId) return;
-          item.drag = null;
+          if (!drag || drag.id !== event.pointerId) return;
+          this.releasePanePan(item);
           if (drag.moved) item.suppressClickUntil = performance.now() + 400;
           else if (drag.touch) {
             item.suppressClickUntil = performance.now() + 400;
             void this.selectAt(event, item);
           }
-        });
+        };
+        canvas.addEventListener('pointerup', finishDrag);
         const cancelDrag = event => {
           if (item.rangeDrag) this.finishRangeDrag(event, item, true);
-          if (item.drag?.id === event.pointerId) item.drag = null;
+          if (item.drag?.id === event.pointerId) this.releasePanePan(item);
           if (item.cursorDrag?.pointerId === event.pointerId) {
             const drag = item.cursorDrag;
             item.cursorDrag = null;
@@ -1295,7 +1480,10 @@
 
     nameWidth(pane = this.panes[0]) {
       if (pane?.namesHeader && this.namesHidden[pane.side]) return 0;
-      return Math.min(NAME_WIDTH, Math.max(pane?.namesHeader ? 105 : 85, (pane?.canvas.clientWidth || 600) * 0.26));
+      const width = pane?.canvas.clientWidth || 600;
+      const tabSpace = CURSORS.length * (CURSOR_TAB_WIDTH + 2);
+      return Math.min(NAME_WIDTH, Math.max(54, width - tabSpace),
+        Math.max(pane?.namesHeader ? 105 : 85, width * 0.26));
     }
 
     zoomBy(factor, pointerRatio) {
@@ -1319,6 +1507,7 @@
       if (!Number.isFinite(span) || !Number.isFinite(start)) return;
       this.allowPanPreview = panning;
       span = Math.max(0.5, Math.min(this.result.total, span));
+      if (this.panDrag && (!panning || span !== this.panDrag.span)) this.finishPanDrag();
       const nextStart = Math.max(0, Math.min(this.result.total - span, start));
       const nextEnd = nextStart + span;
       const changed = this.start !== nextStart || this.end !== nextEnd;
@@ -1340,10 +1529,10 @@
       if (!this.active || !this.result) return;
       if (this.frame) return;
       this.frame = this.popup.requestAnimationFrame(() => {
-        if (this.pendingRowHeight != null) {
-          const height = this.pendingRowHeight;
-          this.pendingRowHeight = null;
-          this.resizeSignalRows(height);
+        if (this.pendingRowResize) {
+          const { height, anchor } = this.pendingRowResize;
+          this.pendingRowResize = null;
+          this.resizeSignalRows(height, anchor);
         }
         this.frame = 0;
         void this.render();
@@ -1398,15 +1587,21 @@
       return this.covers(coverage, preview) ? preview : null;
     }
 
+    hasPair(coverage, index) {
+      if (index < coverage.rowStart || index >= coverage.rowEnd) return false;
+      const name = this.result.pairs[index].name;
+      return !coverage.filteredPairs.has(name) && !coverage.collapsedPairs.has(name);
+    }
+
     covers(coverage, view, precise = true) {
-      if (!coverage || coverage.generation !== view.generation || coverage.start > view.start + 1e-9
+      if (!coverage || coverage.generation !== view.generation) return false;
+      if (!this.displayRows.length) return true;
+      if (coverage.start > view.start + 1e-9
           || coverage.end < view.end - 1e-9 || coverage.rowStart > view.rowStart || coverage.rowEnd < view.rowEnd) return false;
-      if (coverage.filteredPairs !== this.filteredPairs) return false;
-      // A lower-resolution preview is fine, but a reopened row has no samples.
-      if (coverage.collapsedPairs?.size) {
+      // A previous filter or collapsed group can leave holes inside the range.
+      if (coverage.filteredPairs !== this.filteredPairs || coverage.collapsedPairs.size) {
         for (const index of view.indices) {
-          const name = this.result.pairs[index].name;
-          if (!this.collapsedPairs.has(name) && coverage.collapsedPairs.has(name)) return false;
+          if (!this.collapsedPairs.has(this.result.pairs[index].name) && !this.hasPair(coverage, index)) return false;
         }
       }
       if (!precise) return true;
@@ -1420,31 +1615,18 @@
       return ratio >= 0.5 && ratio <= 2;
     }
 
-    missingRows(view) {
-      const old = this.cache?.view;
-      if (!old || old.generation !== view.generation || old.filteredPairs !== view.filteredPairs
-          || old.start !== view.start || old.end !== view.end || old.width !== view.width) return view;
-      const first = Math.max(old.rowStart, view.rowStart);
-      const end = Math.min(old.rowEnd, view.rowEnd);
-      // A vertical scroll exposes a single strip. Refetch the whole window
-      // when a resize exposes both ends or a previously hidden row reopens.
-      if (first >= end || (first > view.rowStart && end < view.rowEnd)) return view;
-      for (const i of view.indices) {
-        if (i < first || i >= end) continue;
-        const name = this.result.pairs[i].name;
-        if (old.collapsedPairs.has(name) !== view.collapsedPairs.has(name)) return view;
-      }
-      if (first > view.rowStart) return { ...view, rowEnd: first };
-      if (end < view.rowEnd) return { ...view, rowStart: end };
-      return view;
-    }
-
-    windowPayload(strip) {
+    windowPayload(view, reuse, old = this.cache?.view) {
       // Cloning every signal's display settings on each scroll is expensive.
       // Multi-wave rows also need the analog formats of off-screen sources.
-      const { start, end, width, generation, windowToken, rowStart, rowEnd } = strip;
-      const pairIndices = strip.indices.filter(i => i >= rowStart && i < rowEnd
-        && !strip.collapsedPairs.has(this.result.pairs[i].name));
+      const { start, end, width, generation, windowToken, rowStart, rowEnd } = view;
+      const compatible = reuse && old && !old.cancelled && old.generation === generation
+        && old.start === start && old.end === end && old.width === width;
+      const pairIndices = [];
+      for (const i of view.indices) {
+        if (view.collapsedPairs.has(this.result.pairs[i].name)) continue;
+        if (compatible && this.hasPair(old, i)) reuse.push(i);
+        else pairIndices.push(i);
+      }
       const request = { start, end, width, generation, windowToken, rowStart, rowEnd, pairIndices };
       for (const side of SIDES) {
         const renderer = side === 'left' ? this.leftRenderer : this.rightRenderer;
@@ -1455,6 +1637,52 @@
         request[side + 'AnalogFormats'] = formats.analogFormats;
       }
       return request;
+    }
+
+    resetWindowRequests() {
+      clearTimeout(this.scrollStopTimer);
+      this.scrollStopTimer = 0;
+      // The worker cancels through the latest token, but either reply may
+      // already be on its way to this window.
+      if (this.loadingView) this.loadingView.cancelled = true;
+      if (this.earlierView) this.earlierView.cancelled = true;
+      this.earlierView = this.earlierRequest = null;
+      this.loadingView = this.windowRequest = null;
+      this.rendering = this.renderQueued = false;
+    }
+
+    cancelWindow(view) {
+      if (view.cancelled) return;
+      view.cancelled = true;
+      void this.scope.worker.call('compare-cancel-window', {
+        generation: view.generation, token: view.windowToken
+      }).catch(() => {});
+    }
+
+    scheduleScrollStop() {
+      clearTimeout(this.scrollStopTimer);
+      this.scrollStopTimer = 0;
+      if (!this.loadingView) return;
+      const timer = setTimeout(async () => {
+        // A second read may have skipped ahead of a wheel gesture that has
+        // just stopped. Reuse the first available slot for the actual rows.
+        if (this.earlierRequest) await this.earlierRequest.catch(() => {});
+        if (timer !== this.scrollStopTimer) return;
+        this.scrollStopTimer = 0;
+        const loading = this.loadingView;
+        if (!this.active || !this.result || this.busy || !loading || this.earlierView
+            || loading.origin.start !== this.start || loading.origin.end !== this.end) return;
+        const target = this.viewport();
+        if (this.covers(this.cache?.view, target) || (!loading.cancelled && this.covers(loading, target))) return;
+        void this.readAlongside(target, 0);
+      }, 24);
+      this.scrollStopTimer = timer;
+    }
+
+    readAlongside(viewport, step) {
+      this.earlierView = this.loadingView;
+      this.earlierRequest = this.windowRequest;
+      return this.fetchWindow(viewport, step, { parallel: true });
     }
 
     async render() {
@@ -1477,15 +1705,65 @@
       if (this.rendering) {
         this.renderQueued = true;
         const loading = this.loadingView;
-        if (loading?.generation === viewport.generation && !loading.cancelled
-            && !this.canPreview(loading, viewport) && !this.scrollPreview(loading, viewport)) {
-          loading.cancelled = true;
-          void this.scope.worker.call('compare-cancel-window', {
-            generation: loading.generation, token: loading.windowToken
-          }).catch(() => {});
+        if (loading?.generation === viewport.generation && !loading.cancelled) {
+          const origin = loading.origin;
+          const advance = viewport.first - origin.first;
+          const continuing = loading.skip * advance > 0
+            && origin.start === viewport.start && origin.end === viewport.end;
+          const available = !this.earlierView && performance.now() - loading.requestedAt >= 24;
+          // Once the first read has advanced the screen, keep the free slot
+          // busy without waiting for the second window to scroll out entirely.
+          if (available && continuing && loading.priorTravel * advance > 0
+              && Math.abs(advance) > 18 && Math.abs(advance) <= 48) {
+            return this.readAlongside(viewport, advance);
+          }
+          if (!this.canPreview(loading, viewport)) {
+            const preview = this.scrollPreview(loading, viewport);
+            if (!preview) {
+              if (!continuing) this.cancelWindow(loading);
+            } else if (available && preview.scrollTop !== viewport.scrollTop
+                && (viewport.rowStart >= loading.rowEnd || viewport.rowEnd <= loading.rowStart)) {
+              return this.readAlongside(viewport, advance);
+            }
+          }
         }
         return;
       }
+      return this.fetchWindow(viewport, step, { ready });
+    }
+
+    async readWindow(view, parallel) {
+      // On a stop, the outstanding read can already contain part of the final
+      // screen. Fetch only the missing rows while that read finishes.
+      const reuse = [];
+      const payload = this.windowPayload(view, reuse, parallel ? this.earlierView : this.cache?.view);
+      const pending = parallel && reuse.length ? this.earlierRequest : null;
+      const data = payload.pairIndices.length ? await this.scope.worker.call('compare-window', payload)
+        : { errors: [], left: { rows: [] }, right: { rows: [] } };
+      if (view.cancelled || data.cancelled) return null;
+      const previous = pending ? await pending : this.cache;
+      if (view.cancelled || !this.result || view.generation !== this.generation || (reuse.length && !previous)) return null;
+      const errors = new Map();
+      data.errors.forEach(error => {
+        if (!errors.has(error.pair)) errors.set(error.pair, []);
+        errors.get(error.pair).push(error);
+      });
+      const next = { view, errors,
+        left: new Map(data.left.rows.map(row => [row.index, row])),
+        right: new Map(data.right.rows.map(row => [row.index, row])) };
+      // Carry only the intersection forward, never retain scrolled-out rows.
+      for (const i of reuse) {
+        const pair = this.result.pairs[i];
+        for (const side of SIDES) {
+          const row = previous[side].get(pair[side]);
+          if (row) next[side].set(row.index, row);
+        }
+        if (previous.errors.has(i)) errors.set(i, previous.errors.get(i));
+      }
+      return next;
+    }
+
+    async fetchWindow(viewport, step, { ready = false, parallel = false } = {}) {
       this.rendering = true;
       const { generation } = viewport;
       const span = viewport.end - viewport.start;
@@ -1493,68 +1771,85 @@
       const start = Math.max(0, viewport.start - span / 2);
       const end = Math.min(this.result.total, viewport.end + span / 2);
       const margin = Math.min(8, Math.max(2, Math.ceil(viewport.indices.length / 3)));
-      // Cover another wheel step while the worker prepares the incoming rows.
-      const ahead = Math.min(12, Math.max(5, margin + 2, Math.abs(step) * 2 + 1));
-      const view = { start, end, origin: viewport,
-        ...this.displayRange(Math.max(0, viewport.first - (step < 0 ? ahead : margin)),
-          viewport.first + viewport.indices.length + (step > 0 ? ahead : margin)),
+      // A fast wheel step can exceed the normal 12-row lead. Borrow from
+      // the trailing margin instead of increasing the total cache budget.
+      const distance = Math.abs(step);
+      const lead = Math.min(12, Math.max(5, margin + 2, distance * 2 + 1));
+      const extra = Math.min(margin - 1, Math.max(0, distance + 1 - lead));
+      // Project one more measured step for sustained fast scrolling. Only
+      // the speculative read can skip rows; a stop always requests step 0.
+      let skip = 0;
+      if (parallel && distance > 18 && distance <= 48) {
+        // Follow measured row travel, not elapsed time: scrollbar events can
+        // arrive a frame later than wheel input. Leave room for a slowdown.
+        const travel = this.earlierView?.priorTravel || 0;
+        const rows = travel * step > 0 ? Math.min(distance * 2, 48, Math.floor(Math.abs(travel) * 0.75))
+          : Math.min(28, distance);
+        skip = Math.sign(step) * rows;
+      }
+      const first = Math.max(0, Math.min(this.displayRows.length - viewport.indices.length, viewport.first + skip));
+      const ahead = skip ? 2 : lead + extra;
+      const behind = parallel ? 0 : margin - extra;
+      const view = { start, end, origin: viewport, skip,
+        ...this.displayRange(Math.max(0, first - (step < 0 ? ahead : behind)),
+          first + viewport.indices.length + (step > 0 ? ahead : behind)),
         generation, density, width: Math.min(8192, Math.ceil((end - start) * density)),
+        requestedAt: performance.now(),
         windowToken: (this.windowToken = (this.windowToken || 0) + 1),
         collapsedPairs: new Set(this.collapsedPairs),
         filteredPairs: this.filteredPairs };
       this.loadingView = view;
-      let paintedCurrent = false;
+      let paintedCurrent = false, follow = null;
       try {
-        const strip = this.missingRows(view);
-        this.windowRequest = this.scope.worker.call('compare-window', this.windowPayload(strip));
-        const data = await this.windowRequest;
-        if (!view.cancelled && !data.cancelled && this.active && this.result && generation === this.generation
+        this.windowRequest = this.readWindow(view, parallel);
+        const next = await this.windowRequest;
+        if (next && !view.cancelled && this.active && this.result && generation === this.generation
             && view.filteredPairs === this.filteredPairs) {
-          let current = this.viewport();
+          const target = this.viewport();
+          let current = target;
           const exact = this.covers(view, current);
           if (!exact && this.covers(this.cache?.view, current)) return;
           if (!exact && !this.canPreview(view, current)) {
             current = this.scrollPreview(view, current);
-            if (!current) return;
+            if (!current) {
+              if (skip) follow = target;
+              return;
+            }
+            // While a wheel gesture outruns a slow response, request the
+            // remaining rows as soon as this preview has been accepted.
+            if (current.scrollTop !== target.scrollTop && current.start === target.start) follow = target;
             this.renderQueued = true;
           }
-          const errors = new Map();
-          data.errors.forEach(error => {
-            if (!errors.has(error.pair)) errors.set(error.pair, []);
-            errors.get(error.pair).push(error);
-          });
-          const next = { view, errors,
-            left: new Map(data.left.rows.map(row => [row.index, row])),
-            right: new Map(data.right.rows.map(row => [row.index, row])) };
-          if (strip !== view) {
-            // Only carry the intersection forward, never retain scrolled-out rows.
-            for (const i of view.indices) {
-              if (i >= strip.rowStart && i < strip.rowEnd) continue;
-              const pair = this.result.pairs[i];
-              for (const side of SIDES) {
-                const row = this.cache[side].get(pair[side]);
-                if (row) next[side].set(row.index, row);
-              }
-              if (this.cache.errors.has(i)) errors.set(i, this.cache.errors.get(i));
-            }
-          }
           this.cache = next;
-          // A queued frame will paint the updated cache at the latest position.
-          // A prefetch alone changes no visible pixels.
+          // Paint the intermediate frame before the next result can replace
+          // it. A prefetch alone changes no visible pixels.
           const drawn = this.drawnView;
-          if (!this.frame && (!ready || !drawn || current.scrollTop !== drawn.scrollTop
+          if ((!this.frame || this.earlierView === view) && (!ready || !drawn || current.scrollTop !== drawn.scrollTop
               || current.start !== drawn.start || current.end !== drawn.end
               || current.width !== drawn.width || current.height !== drawn.height)) this.draw(current);
+          if (this.earlierView === view && this.loadingView) {
+            this.loadingView.priorTravel = target.first - view.origin.first;
+          }
           paintedCurrent = exact;
         }
-      } catch (error) { if (this.active && !this.busy && generation === this.generation) this.status.textContent = error.message; }
+      } catch (error) {
+        if (this.loadingView === view && !view.cancelled && this.active && !this.busy && generation === this.generation) {
+          if (!this.drawnView) this.releaseCanvasBuffers();
+          this.status.textContent = error.message;
+        }
+      }
       finally {
-        this.windowRequest = null;
-        this.loadingView = null;
-        this.rendering = false;
-        if (this.renderQueued) {
-          this.renderQueued = false;
-          if (!paintedCurrent) this.schedule();
+        if (this.earlierView === view) this.earlierView = this.earlierRequest = null;
+        if (this.loadingView === view) {
+          if (this.earlierView) this.cancelWindow(this.earlierView);
+          this.windowRequest = this.loadingView = null;
+          this.rendering = false;
+          if (this.renderQueued) {
+            this.renderQueued = false;
+            if (follow && this.windowToken === view.windowToken) {
+              void this.fetchWindow(follow, follow.first - viewport.first);
+            } else if (!paintedCurrent) this.schedule();
+          }
         }
       }
     }
@@ -1572,6 +1867,11 @@
       });
       for (const pane of this.panes) {
         const nameWidth = this.nameWidth(pane);
+        if (pane.nameWidth !== nameWidth) {
+          pane.nameWidth = nameWidth;
+          if (pane.namesHeader) pane.namesHeader.style.width = nameWidth ? nameWidth + 'px' : '';
+        }
+        if (pane.canvas.title) pane.canvas.removeAttribute('title');
         const width = pane.canvas.clientWidth;
         const height = pane.canvas.clientHeight;
         const dpr = Math.min(2, this.popup.devicePixelRatio || 1);
@@ -1586,6 +1886,9 @@
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const plotWidth = Math.max(1, width - nameWidth);
         const plotHeight = Math.max(0, height - AXIS_HEIGHT);
+        // A partially clipped device pixel can make an edge marker almost invisible.
+        const lastPixel = Math.max(0, Math.floor(width * dpr) - 1);
+        const firstPixel = Math.min(lastPixel, Math.ceil(nameWidth * dpr));
         const overlay = pane.side === 'overlay';
         const sides = overlay ? SIDES : [pane.side];
         const renderer = renderers[sides[0]];
@@ -1610,28 +1913,31 @@
           if (this.collapsedPairs.has(pair.name)) continue;
           // Keep the tint below the data, but draw borders over dense bus
           // strokes. Batch one row at a time to bound the temporary paths.
-          let borders, caps, selectedBorder;
+          let borders, caps, selectedBorder, activeTint;
+          const selected = this.selectedError;
           for (const error of errors.get(index) || []) {
             if (error.end <= view.start) continue;
             if (error.start >= view.end) break;
             const left = Math.max(0, renderer.xForColumn(error.start, plotWidth));
             const right = Math.min(plotWidth, renderer.xForColumn(error.end, plotWidth));
             if (right <= left) continue;
-            const selected = this.selectedError;
             const active = selected?.pair === index && selected.start < error.end && selected.end > error.start;
-            ctx.fillStyle = active ? 'rgba(189, 38, 56, 0.18)' : 'rgba(189, 38, 56, 0.12)';
+            if (activeTint !== active) {
+              ctx.fillStyle = active ? 'rgba(189, 38, 56, 0.18)' : 'rgba(189, 38, 56, 0.12)';
+              activeTint = active;
+            }
             ctx.fillRect(left, y + 1, right - left, rowHeight - 3);
-            if (active) {
-              selectedBorder = [left + 0.5, y + 1, Math.max(0.5, right - left - 1), rowHeight - 3];
-            } else if (right - left < 4) {
+            if (right - left < CAP_SIZE) {
               // A full outline would obscure a narrow pulse. Keep at least
               // one physical pixel at the top and bottom, even at the edges.
-              const pixel = Math.min(Math.round((nameWidth + left) * dpr), pixelWidth - 1);
+              const pixel = capLeft(nameWidth + left, dpr, firstPixel, lastPixel);
               const x = pixel / dpr - nameWidth;
-              const w = Math.max(1, Math.round((nameWidth + right) * dpr) - pixel) / dpr;
+              const w = (capRight(nameWidth + right, dpr, pixel) - pixel) / dpr;
               caps ??= new Path2D();
-              caps.rect(x, y, w, 4);
-              caps.rect(x, y + rowHeight - 4, w, 4);
+              caps.rect(x, y, w, CAP_SIZE);
+              caps.rect(x, y + rowHeight - CAP_SIZE, w, CAP_SIZE);
+            } else if (active) {
+              selectedBorder = [left + 0.5, y + 1, right - left - 1, rowHeight - 3];
             } else {
               borders ??= new Path2D();
               borders.rect(left + 0.5, y + 1, right - left - 1, rowHeight - 3);
@@ -1646,8 +1952,12 @@
             const padding = overlay ? 0 : 3;
             ctx.save(); ctx.beginPath();
             ctx.rect(0, overlay ? top : y, plotWidth, overlay ? naturalHeight : rowHeight - 1); ctx.clip();
+            // Keep both bus values readable if a single pair exceeds the pane.
+            const visibleTop = Math.max(0, top), visibleBottom = Math.min(plotHeight, top + naturalHeight);
+            const labelY = rowHeight > plotHeight && visibleBottom - visibleTop >= 14
+              ? (visibleTop + visibleBottom) / 2 : undefined;
             source.drawSegments(ctx, row, row.index, top + padding, top + naturalHeight - padding, plotWidth,
-              overlay ? COLORS[layer] : source.rowWaveColor(row.index), overlay);
+              overlay ? COLORS[layer] : source.rowWaveColor(row.index), overlay, labelY);
             ctx.restore();
           });
           ctx.strokeStyle = ctx.fillStyle = '#bd2638';
@@ -1666,6 +1976,7 @@
           ctx.fillStyle = '#42505d'; ctx.fillText('信号 / cycle', 8, AXIS_HEIGHT / 2);
         }
         ctx.save(); ctx.beginPath(); ctx.rect(0, AXIS_HEIGHT, nameWidth, plotHeight); ctx.clip();
+        if (nameWidth) this.drawRowControls(pane, view, plotHeight, nameWidth);
         if (nameWidth) for (const index of view.indices) {
           const pair = this.result.pairs[index], y = AXIS_HEIGHT + this.rowOffsets[index] - scrollTop;
           const h = this.pairContentHeight(index);
@@ -1675,16 +1986,66 @@
           if (collapsed) continue;
           ctx.fillStyle = '#25313e';
           const showStatus = this.loadedNames.right;
-          ctx.fillText(this.pairDelayLabel(pair, pane.side), ROW_NAME_X, y + h / 2 - (showStatus ? 6 : 0), nameWidth - ROW_NAME_X - 8);
+          const label = this.fitSignalName(ctx, pane.rowButtons.get(index),
+            this.pairDelayLabel(pair, pane.side), nameWidth - ROW_NAME_X - 4);
+          ctx.fillText(label, ROW_NAME_X, y + h / 2 - (showStatus ? 6 : 0));
           if (!showStatus) continue;
-          const missing = pair.left < 0 ? 'A 缺少信号' : pair.right < 0 ? 'B 缺少信号' : '';
+          const missing = pair.left < 0 ? 'A' : pair.right < 0 ? 'B' : '';
           ctx.fillStyle = '#626b75';
-          ctx.fillText(missing || (pair.errorCount ? pair.errorCount + ' 处差异' : '一致'), ROW_NAME_X, y + h / 2 + 8);
+          const compact = nameWidth - ROW_NAME_X < 66;
+          const status = missing ? missing + (compact ? ' 缺' : ' 缺少信号')
+            : pair.errorCount ? (compact ? '差 ' + pair.errorCount : pair.errorCount + ' 处差异') : '一致';
+          ctx.fillText(status, ROW_NAME_X, y + h / 2 + 8);
         }
         ctx.restore();
-        if (nameWidth) this.drawRowControls(pane, view, plotHeight, nameWidth);
       }
       this.drawCursorOverlays();
+    }
+
+    // A visible cap can be just one device pixel wide, even when that pixel
+    // represents millions of cycles. Hit-test the same rounded bounds as draw().
+    differenceMarkerAt(event, pane) {
+      const view = this.drawnView;
+      if (!view || view.generation !== this.generation || !this.cache) return null;
+      const rect = pane.canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left, y = event.clientY - rect.top - AXIS_HEIGHT;
+      const names = this.nameWidth(pane), width = pane.canvas.clientWidth;
+      if (y < 0 || x < names || x >= width || width <= names) return null;
+      const row = this.pairAtOffset(y + view.scrollTop);
+      const errors = this.cache.errors.get(row);
+      if (!errors || this.collapsedPairs.has(this.result.pairs[row].name)) return null;
+      const h = this.pairContentHeight(row), offset = y + view.scrollTop - this.rowOffsets[row];
+      if (offset < 0 || offset >= h || (offset >= CAP_SIZE && offset < h - CAP_SIZE)) return null;
+      const dpr = Math.min(2, this.popup.devicePixelRatio || 1);
+      const last = Math.floor(width * dpr) - 1, first = Math.min(last, Math.ceil(names * dpr));
+      // Some engines discard the fractional part of clientX, not of canvas X.
+      const pixel = Math.floor(x * dpr);
+      const pixelEnd = Number.isInteger(event.clientX) ? (x + 1) * dpr : pixel + 1;
+      const step = (view.end - view.start) / (width - names);
+      const column = view.start + (x - names) * step;
+      let hit = null, distance = Infinity;
+      for (const error of errors) {
+        const start = Math.max(error.start, view.start), end = Math.min(error.end, view.end);
+        if (end <= start) continue;
+        if (end - start >= step * CAP_SIZE) {
+          // A merged band contains one or more real differences per bucket.
+          // Limit lookup to the clicked bucket, not the full highlighted band.
+          if (error.bucketWidth && column >= start && column < end) {
+            const slot = Math.floor((column - error.start) / error.bucketWidth);
+            const from = error.start + slot * error.bucketWidth;
+            return { start: Math.max(start, from), end: Math.min(end, from + error.bucketWidth), column };
+          }
+          continue;
+        }
+        const left = capLeft(names + (start - view.start) / step, dpr, first, last);
+        if (pixelEnd <= left || pixel >= capRight(names + (end - view.start) / step, dpr, left)) continue;
+        const gap = Math.max(0, start - column, column - end);
+        if (gap < distance) {
+          hit = { start, end, column };
+          distance = gap;
+        }
+      }
+      return hit;
     }
 
     async selectAt(event, pane) {
@@ -1708,10 +2069,14 @@
       }
       if (!this.activeCursor) this.rangeSelection = null;
       const cursor = this.activeCursor || 'C';
-      this.moveCursor(cursor, this.clickedColumn(event, pane, row));
+      const marker = this.differenceMarkerAt(event, pane);
+      const column = this.clickedColumn(event, pane, row);
+      this.moveCursor(cursor, marker ? Math.max(Math.floor(marker.start * 2) / 2,
+        Math.min(column, (Math.ceil(marker.end * 2) - 1) / 2)) : column);
       const generation = this.generation, sequence = this.cursorSequence;
-      const error = await this.scope.worker.call('compare-inspect', { generation, pair: row, column: this.cursorPositions[cursor] });
+      const error = await this.scope.worker.call('compare-inspect', { generation, pair: row, column: this.cursorPositions[cursor], marker });
       if (this.active && !this.busy && generation === this.generation && sequence === this.cursorSequence && error) {
+        if (marker && error.position !== this.cursorPositions[cursor]) this.moveCursor(cursor, error.position);
         this.chooseError(error);
         this.schedule();
       }
@@ -1908,7 +2273,7 @@
       if (!marker) return false;
       event.preventDefault();
       pane.canvas.setPointerCapture(event.pointerId);
-      pane.cursorDrag = { ...marker, pointerId: event.pointerId, startX: event.clientX, moved: false,
+      pane.cursorDrag = { ...marker, pointerId: event.pointerId, startX: event.clientX, moved: false, onLine: y >= AXIS_HEIGHT,
         grabOffset: marker.inView && y < AXIS_HEIGHT ? x - marker.x : 0,
         previous: this.cursorPositions[marker.name], generation: this.generation };
       return true;
@@ -1927,6 +2292,7 @@
       pane.cursorDrag = null;
       pane.suppressClickUntil = performance.now() + 400;
       if (!drag.moved) {
+        if (drag.onLine && this.differenceMarkerAt(event, pane)) return void this.selectAt(event, pane);
         this.selectCursor(drag.name);
         if (!drag.inView) this.locateCursor(drag.name);
       }
@@ -1947,12 +2313,19 @@
       }
       const { A, B, C } = this.cursorPositions;
       const delta = (x, y) => x == null || y == null ? '--' : (x - y > 0 ? '+' : '') + (x - y) + ' cycle';
-      this.measurements.textContent = 'B-A：' + delta(B, A) + '  Cur-A：' + delta(C, A) + '  Cur-B：' + delta(C, B);
+      const values = ['B-A：' + delta(B, A), 'Cur-A：' + delta(C, A), 'Cur-B：' + delta(C, B)];
+      values.forEach((value, i) => {
+        const field = this.measurements.children[i];
+        if (field.textContent !== value) field.textContent = value;
+      });
       const candidate = this.result?.pairs[this.cursorPair];
       const pair = this.filteredPairs.has(candidate?.name) ? null : candidate;
       const side = pair?.[this.cursorSide] >= 0 ? this.cursorSide : this.cursorSide === 'left' ? 'right' : 'left';
-      this.cursorSignal.textContent = pair ? (side === 'left' ? 'A · ' : 'B · ') + pair.name : '';
-      this.cursorSignal.title = this.cursorSignal.textContent;
+      const signal = pair ? (side === 'left' ? 'A · ' : 'B · ') + pair.name : '';
+      if (this.cursorSignal.textContent !== signal) {
+        this.cursorSignal.textContent = signal;
+        this.cursorSignal.title = signal;
+      }
       const enabled = ready && !!pair;
       this.condition.disabled = !enabled;
       for (const action of ['edge-prev', 'edge-next']) this.root.querySelector('[data-action="' + action + '"]').disabled = !enabled;
@@ -2024,9 +2397,10 @@
       }
       const pair = this.result.pairs[error.pair];
       this.count.textContent = (error.index + 1) + ' / ' + this.result.errorCount + ' 处差异';
-      this.status.textContent = pair.name + ' · cycle ' + error.start + '–' + error.end + ' · ' + error.reason
+      this.status.textContent = 'cycle ' + error.start + '–' + error.end + ' · ' + error.reason
         + ' · cycle ' + (error.position == null ? error.start : error.position)
-        + ' 的值 A: ' + display(error.leftValue) + ' · B: ' + display(error.rightValue);
+        + ' 的值 A: ' + display(error.leftValue) + ' · B: ' + display(error.rightValue) + ' · ' + pair.name;
+      this.status.scrollTop = 0;
     }
 
     updateErrorControls() {
@@ -2046,11 +2420,17 @@
           this.rebuildRowOffsets();
           this.updateExpandAllControl();
         }
-        this.scrollTop = Math.max(0, this.rowOffsets[pair] - 12);
-        this.syncPaneGeometry();
       }
       this.positionCursor(this.activeCursor || 'C', start);
       this.chooseError(error);
+      if (!this.filteredPairs.has(name)) {
+        // Center an oversized row so its name and values are visible.
+        const height = Math.min(...this.panes.map(pane => pane.viewport.clientHeight));
+        const spare = height - this.pairContentHeight(pair);
+        const margin = spare < 0 ? Math.round(spare / 2) : Math.min(12, Math.max(0, spare - 1));
+        this.scrollTop = Math.max(0, this.rowOffsets[pair] - margin);
+        this.syncPaneGeometry();
+      }
       const span = Math.max(8, Math.min(this.end - this.start, Math.max(16, (end - start) * 3)));
       this.setView(start - span / 4, span);
       this.schedule();
@@ -2122,21 +2502,29 @@
       const name = this.popup.prompt('错误标签名称', pair.name + ' @ ' + start);
       if (name == null || !name.trim()) return;
       const id = global.crypto?.randomUUID?.() || Date.now() + '-' + Math.random();
+      const keys = this.pairKeys.get(pair.name);
       return this.changeTag(null, { id, name: name.trim(), signal: pair.name,
-        signalKey: this.pairKeys.get(pair.name), start, end: error.end });
+        signalKey: keys.byName, binding: keys.binding, start, end: error.end });
     }
     renderTags() {
       const host = this.root.querySelector('.scope-compare-tags');
       host.replaceChildren();
       if (!this.tags.length) return;
       const names = new Map();
-      this.pairKeys.forEach((key, name) => names.set(key, name));
+      this.pairKeys.forEach(({ binding, byName }, name) => {
+        names.set(binding, name);
+        names.set(byName, name);
+      });
       this.tags.forEach(tag => {
         const group = document.createElement('span');
         group.className = 'scope-compare-tag';
         const jump = document.createElement('button');
         jump.textContent = tag.name;
-        const signal = tag.signalKey == null ? tag.signal : names.get(tag.signalKey);
+        const key = tag.binding ?? tag.signalKey;
+        const signal = key == null ? tag.signal : names.get(key);
+        // Older tags had only a name and ordinal. Resolve once, before a refresh
+        // can reuse that ordinal for another signal.
+        if (signal != null && !tag.binding) tag.binding = this.pairKeys.get(signal)?.binding;
         jump.title = (signal ?? tag.signal) + ' · cycle ' + tag.start + '–' + tag.end;
         jump.addEventListener('click', async () => {
           if (this.busy) return;
@@ -2174,8 +2562,7 @@
       this.active = false;
       global.removeEventListener('storage', this.onTagStorage);
       this.pairKeys.clear();
-      this.busTiles.forEach(tile => { tile.width = tile.height = 0; });
-      this.busTiles.clear();
+      this.releaseBusTiles();
       this.collapsedPairs.clear();
       this.collapsedRuns?.clear();
       this.manuallyHiddenPairs.clear();
@@ -2189,14 +2576,16 @@
       clearInterval(this.progressTimer); this.progressTimer = 0;
       this.result = null;
       this.cache = null;
-      this.selectedError = this.refreshAnchor = this.rangeSelection = null;
+      this.selectedError = this.refreshAnchor = this.hiddenPairAnchor = this.rangeSelection = null;
       this.tags = this.rowOffsets = this.displayRows = [];
       clearTimeout(this.refreshTimer); this.refreshTimer = 0;
       clearTimeout(this.selectionHintTimer);
       this.pendingChanges.clear();
+      this.previewIds.clear();
       this.scope.adapter.watchComparisonDocuments?.([]);
       if (this.frame) this.popup.cancelAnimationFrame(this.frame);
       this.frame = 0;
+      this.resetWindowRequests();
       if (this.resizeObserver) this.resizeObserver.disconnect();
       this.resizeObserver = null;
       this.releaseCanvasBuffers();

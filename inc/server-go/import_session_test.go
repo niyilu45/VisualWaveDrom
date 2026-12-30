@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +95,124 @@ func TestSharedTextFileDifferentSequenceModes(t *testing.T) {
 	}
 }
 
+func TestSharedBatchWorkerReadsFreshDataAndRecovers(t *testing.T) {
+	manager := sharedImportTestManager(t)
+	python := manager.pythonRuntime()
+	worker := &importBatchWorker{}
+	defer worker.close()
+	ctx := context.WithValue(context.Background(), collectionReadScopeKey{}, &collectionReadScope{worker: worker})
+	path := filepath.Join(t.TempDir(), "采样.txt")
+	mapping := importMapping{SourcePath: path, Parser: "parse_single_column", Options: map[string]any{"hasIndex": false}}
+	check := func(value int) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", value)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := manager.runParserContext(ctx, mapping, python)
+		if err != nil || !reflect.DeepEqual(result["samples"], []any{float64(value)}) {
+			t.Fatalf("sample %d: %v %#v", value, err, result)
+		}
+	}
+	check(12)
+	first := worker.parser
+	check(45)
+	if first == nil || worker.parser != first {
+		t.Fatal("built-in parser process not reused")
+	}
+	missing := mapping
+	missing.SourcePath += ".missing"
+	if _, err := manager.runParserContext(ctx, missing, python); err == nil || worker.parser != nil || first.command.ProcessState == nil {
+		t.Fatal("failed parser process was not retired")
+	}
+	check(77)
+}
+
+func TestSharedBatchIndependentFilesKeepPresetOrder(t *testing.T) {
+	manager := sharedImportTestManager(t)
+	folder := t.TempDir()
+	const count = collectionParserWorkers + 4
+	var paths []any
+	for i := 0; i <= count; i++ {
+		id := i % count
+		if i < count {
+			file := filepath.Join(folder, fmt.Sprintf("case%d.txt", id))
+			if err := os.WriteFile(file, []byte(fmt.Sprintf("%d\n%d\n", id+10, id+20)), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paths = append(paths, map[string]any{"usrGen": map[string]any{
+			"grepKeys": fmt.Sprintf("^case%d[.]txt$", id), "name": fmt.Sprintf("signal%d", i), "hasSeq": false,
+		}})
+	}
+	result := sharedImportRun(t, manager, folder, paths)
+	updates := result["updates"].([]map[string]any)
+	if len(updates) != count+1 || result["uniqueFileCount"] != count || result["reusedFileCount"] != 1 {
+		t.Fatalf("unexpected update count: %d, files: %v", len(updates), result["uniqueFileCount"])
+	}
+	for i, update := range updates {
+		want := []any{float64(i%count + 10), float64(i%count + 20)}
+		if update["signal"] != fmt.Sprintf("signal%d", i) || !reflect.DeepEqual(update["samples"], want) {
+			t.Fatalf("update %d: %#v", i, update)
+		}
+	}
+}
+
+func TestSharedMatchChecksEveryRuleFolder(t *testing.T) {
+	root := canonicalExistingPath(t.TempDir())
+	path := filepath.Join(root, "same.txt")
+	if err := os.WriteFile(path, []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules := []collectionCompiledRule{{entryIndex: 0, searchPath: root}, {entryIndex: 1, searchPath: root}}
+	run := func(request collectionRegexSearchRequest) (collectionRegexSearchResponse, error) {
+		return collectionRegexSearchResponse{VisitedFiles: 1, Matches: []collectionRegexMatchGroup{
+			{EntryIndex: 0, Paths: []string{path}}, {EntryIndex: 1, Paths: []string{path}},
+		}}, nil
+	}
+	result := collectionSearchResult{Entries: make([]collectionSearchEntry, 2)}
+	if err := scanCollectionFiles(root, rules, &result, run); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Entries[1].Matches) != 1 || !reflect.DeepEqual(result.Entries[0].Matches, result.Entries[1].Matches) {
+		t.Fatal("repeated match lost the original metadata")
+	}
+	rules[1].searchPath = filepath.Join(root, "other")
+	if err := scanCollectionFiles(root, rules, &result, run); err == nil {
+		t.Fatal("second rule accepted a cached match from another directory")
+	}
+}
+
+func TestSharedSourceChangedWhileQueued(t *testing.T) {
+	root := canonicalExistingPath(t.TempDir())
+	path := filepath.Join(root, "same.txt")
+	if err := os.WriteFile(path, []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := collectionFileMatch{Path: path, Size: info.Size(), ModifiedAt: info.ModTime().UTC().Format(timeFormatRFC3339Nano)}
+	search := collectionSearchResult{RootPath: root, Ready: true, ResultCount: 2, Entries: []collectionSearchEntry{
+		{Matches: []collectionFileMatch{match}}, {Matches: []collectionFileMatch{match}},
+	}}
+	if err := validateCachedCollectionFiles(search); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("1\n2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	results := make([]collectionImportEntryResult, 2)
+	instance := &service{}
+	instance.parseCollectionImportGroup(context.Background(), importCatalog{}, search, collectionPreset{},
+		search.Entries, []int{0, 1}, results, "", pythonRuntime{}, nil)
+	for _, row := range results {
+		if row.err == nil || !strings.Contains(row.err.Error(), "重新搜索") || len(row.updates) != 0 {
+			t.Fatalf("expected a request to repeat the search, got %+v", row)
+		}
+	}
+}
+
 func TestCollectionFirstArrayLongerThanPreview(t *testing.T) {
 	folder := t.TempDir()
 	path := filepath.Join(folder, "array.txt")
@@ -137,6 +256,82 @@ func TestCollectionRegexSearchUTF8(t *testing.T) {
 	if err != nil || len(result.Matches) != 1 || len(result.Matches[0].Paths) != 1 ||
 		filepath.Base(result.Matches[0].Paths[0]) != name {
 		t.Fatalf("Unicode regex search: %#v, %v", result, err)
+	}
+}
+
+func TestCollectionRegexBucketsPreservePythonMatches(t *testing.T) {
+	manager := sharedImportTestManager(t)
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"ch.txt", "ch1.txt", "ch10.txt", "other.bin", "sub/ch1.txt"} {
+		if err := os.WriteFile(filepath.Join(root, path), []byte("1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct{ dir, pattern, want string }{
+		{root, "^ch1[.]txt$", "ch1.txt"},
+		{root, "^ch10[.]txt$", "ch10.txt"},
+		{root, "^ch1[.]txt$", "ch1.txt"},
+		{sub, "^ch1[.]txt$", "ch1.txt"},
+		{root, "^ch9?[.]txt$", "ch.txt"},
+		{root, "^ch9*[.]txt$", "ch.txt"},
+		{root, "^ch9{0}[.]txt$", "ch.txt"},
+		{root, "^absent$|^other", "other.bin"},
+		{root, "(?i)^CH1[.]TXT$", "ch1.txt"},
+		{root, "(?x)^ch 10", "ch10.txt"},
+		{root, "her[.]bin$", "other.bin"},
+		{root, "^ch(?!1)[.]txt$", "ch.txt"},
+	}
+	req := collectionRegexSearchRequest{
+		RootPath: root, ScanRoots: []string{root, sub},
+		MaxVisitedFiles: 5, MaxMatchesPerRule: 1,
+	}
+	for i, tc := range cases {
+		req.Rules = append(req.Rules, collectionRegexSearchRule{EntryIndex: i, SearchPath: tc.dir, Pattern: tc.pattern})
+	}
+	res, err := manager.runCollectionRegexSearch(req)
+	if err != nil || res.VisitedFiles != 5 || len(res.Matches) != len(cases) {
+		t.Fatalf("regex search: %+v, %v", res, err)
+	}
+	for i, tc := range cases {
+		got := res.Matches[i]
+		if got.EntryIndex != i || len(got.Paths) != 1 || collectionPathKey(got.Paths[0]) != collectionPathKey(filepath.Join(tc.dir, tc.want)) {
+			t.Fatalf("pattern %q in %s: %+v, want %s", tc.pattern, tc.dir, got, tc.want)
+		}
+	}
+}
+
+func TestParallelPreviewKeepsRuleOrderAndErrors(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(root, name+".txt"), []byte("0 1\n1 2\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rules := []any{}
+	for i, name := range []string{"a", "missing", "c", "b", "a", "c"} {
+		cfg := map[string]any{"grepKeys": "^" + name + "[.]txt$", "name": fmt.Sprintf("sig%d", i), "importMode": "single", "hasSeq": i == 0}
+		if i == 2 {
+			cfg["headerRow"], cfg["importMode"] = 99, "table"
+		}
+		rules = append(rules, map[string]any{"usrGen": cfg})
+	}
+	preset, err := normalizeCollectionPreset(map[string]any{"paths": rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := searchCollectionFiles(root, root, preset, nil, runTestCollectionRegexSearch)
+	if err != nil || res.ResultCount != 4 || len(res.Entries) != len(rules) {
+		t.Fatalf("preview: %d matches, %v", res.ResultCount, err)
+	}
+	for i, status := range []string{"matched", "missing", "config-error", "matched", "matched", "matched"} {
+		entry := res.Entries[i]
+		if entry.Index != i || entry.Status != status || entry.HasSeq != (i == 0) || entry.Name != fmt.Sprintf("sig%d", i) {
+			t.Fatalf("preview %d: %+v", i, entry)
+		}
 	}
 }
 

@@ -10,6 +10,13 @@
     });
     visible.forEach((input, index) => { input.style.height = heights[index] + 'px'; });
   }
+  function restoreCellDisplay(input, result) {
+    // Switching windows can fire blur while this is still the active editor.
+    // Replacing the formula then would discard its selection.
+    if (!input.isConnected || document.activeElement === input) return;
+    if (input.dataset.parameterField === 'val' && result && input.value !== result.val) input.value = result.val;
+    resizeTextareas([input]);
+  }
   let formulaTooltip, tooltipOwner, tooltipNativeTitle, tooltipAnchor, stopActiveFormulaEditor;
   function formulaTokenAt(span, x, y) {
     return Array.from(span.getClientRects()).some((rect) =>
@@ -155,13 +162,15 @@
       block.gap.style.height = block.shown.reduce((h, view) => h + (view.height || 48), 0) + 'px';
     }
     function pinned(block) {
-      return block.rows.some(({ line }) => line.contains(document.activeElement)
-        || line.classList.contains('parameter-row-dragging') || line.classList.contains('parameter-append-row'));
+      return block.rows.some(({ line }) => line && (line.contains(document.activeElement)
+        || line.classList.contains('parameter-row-dragging') || line.classList.contains('parameter-append-row')));
     }
     function show(block) {
       if (!block || live.has(block)) return;
       const fragment = document.createDocumentFragment();
-      for (const view of block.shown || block.rows) { mount(view); fragment.append(view.line); }
+      for (const view of block.shown || block.rows) {
+        if (!view.excluded) { mount(view); fragment.append(view.line); }
+      }
       block.gap.hidden = true;
       block.gap.before(fragment);
       live.add(block);
@@ -178,7 +187,7 @@
       view.block = block;
       if (important || blocks.length === 1) show(block);
       block.rows.push(view);
-      if (live.has(block)) { mount(view); block.gap.before(view.line); }
+      if (!view.excluded && live.has(block)) { mount(view); block.gap.before(view.line); }
     }
     function remove(view) {
       const block = view.block;
@@ -189,15 +198,16 @@
         block.gap.remove();
       }
     }
-    function filter() {
+    function filter(slotsChanged = false) {
       visible = [];
       for (const block of blocks) {
         const before = block.shown;
-        block.shown = block.rows.filter(view => !view.line.hidden);
+        block.shown = block.rows.filter(view => !(view.excluded || view.hidden || view.line?.hidden));
         if (block.shown.length) visible.push(block);
-        if (live.has(block) && before && !pinned(block)
-          && (before.length !== block.shown.length || before.some((view, i) => block.shown[i] !== view))) {
-          for (const view of block.rows) if (view.line.parentNode) detach(view);
+        if (before && before.length === block.shown.length && before.every((view, i) => block.shown[i] === view)) continue;
+        // replaceSlot already disposed the affected inputs; leave neighbours in place.
+        if (!slotsChanged && live.has(block) && before && !pinned(block)) {
+          for (const view of block.rows) if (view.line?.parentNode) detach(view);
           live.delete(block);
         }
         if (!live.has(block)) spacer(block);
@@ -205,7 +215,7 @@
           let next = block.gap;
           for (let i = block.shown.length - 1; i >= 0; i--) {
             const view = block.shown[i];
-            if (!view.line.parentNode) { mount(view); next.before(view.line); }
+            if (!view.line?.parentNode) { mount(view); next.before(view.line); }
             next = view.line;
           }
         }
@@ -237,7 +247,7 @@
       }
       for (const block of removing) {
         spacer(block);
-        for (const view of block.rows) if (view.line.parentNode) detach(view);
+        for (const view of block.rows) if (view.line?.parentNode) detach(view);
         live.delete(block);
       }
       for (let i = start; i <= end && i < visible.length; i++) {
@@ -250,6 +260,11 @@
     }
     return {
       add, remove, update, filter,
+      replaceSlot(view, next) {
+        if (view.line) detach(view);
+        next.block = view.block;
+        view.block.rows[view.block.rows.indexOf(view)] = next;
+      },
       prepareTab(target, back) {
         if (!visible.length || body.closest('details:not([open])')) return;
         // Let the browser choose the next focusable control, but ensure
@@ -291,9 +306,11 @@
     const references = element('div', 'parameter-reference-sections'); api.scroller.append(references);
     const expandedUnused = new Set();
     const drafts = new Map();
-    let signature = '', rowViews = [], resizeFrame = 0;
+    let signature = '', rowViews = [], resizeFrame = 0, resolveView = null;
     const windows = new Set();
-    const referenceWindows = [];
+    const referenceWindows = new Set();
+    const groups = [];
+    const windowThreshold = 256;
     function updateWindows(fullResize) {
       const { scroller } = api;
       if (!windows.size) {
@@ -327,7 +344,7 @@
     }
     api.scroller.addEventListener('scroll', scroll, { passive: true });
     const matchesSelection = (view, selection) => selection?.source === view.source && selection.path[0] === view.path[0];
-    const isVisible = (view) => !view.line.hidden && !(view.windowed ? view.windowed.folded() : view.line.closest('details:not([open])'));
+    const isVisible = (view) => !view.hidden && !(view.windowed ? view.windowed.folded() : view.line.closest('details:not([open])'));
     function select(view, event) {
       api.selectReference(view, event, () => rowViews.filter((item) =>
         !item.draft && item.source === view.source && item.path[0] === view.path[0] && isVisible(item)
@@ -359,12 +376,28 @@
     if (observer) observer.observe(api.scroller);
     global.addEventListener('resize', queueResize);
     global.addEventListener('vwd-ui-font-change', queueResize);
+    // Keep revision-specific values outside the long-lived grid handlers.
+    function valueResolver(columns, rowIndex) {
+      const byId = new Map(columns.map((column) => [column.id, column])), contexts = new Map();
+      return (view) => {
+        if (view.result) return view.result;
+        const { origin, muted, sourceId } = view;
+        const target = byId.get(muted ? sourceId : table.id);
+        const row = target?.rows[rowIndex(target, origin, view.row.id)];
+        if (!row) return;
+        if (!contexts.has(target.id)) contexts.set(target.id, { stack: [], values: new Map() });
+        view.result = api.resolve(target, row, contexts.get(target.id));
+        view.sourceName = byId.get(sourceId)?.name || sourceId;
+        return view.result;
+      };
+    }
     function refresh() {
+      resolveView = null;
       const columns = api.tables(), sections = M.referenceSections(api.rawTables(), table.id, columns);
       // Row IDs are unique only within the original table. Index each source
       // once per refresh, including rows reached through nested references.
       const sources = new Map(api.rawTables().map(source => [source.id, source]));
-      const indexes = new Map();
+      const indexes = new WeakMap();
       function rowIndex(target, origin, key) {
         if (!target) return;
         if (!indexes.has(target)) {
@@ -378,17 +411,22 @@
         }
         return indexes.get(target).get(origin)?.get(key);
       }
+      // A local override changes ownership, not the order of the source rows.
+      // Keep the window and its measured heights when only that mask changes.
       const next = JSON.stringify(sections.map((section) => [section.reference, section.source?.name, section.missingRows,
-        section.rows.map((entry) => [entry.row.id, entry.row.referenceSource?.tableId, entry.used, entry.winner?.referencePath]) ]));
-      if (next !== signature) {
-        const focused = document.activeElement;
-        const focus = references.contains(focused) ? api.captureFocus(focused) : null;
-        const top = api.scroller.scrollTop;
+        section.rows.map(({row}) => [row.id, row.referenceSource?.tableId, row.referencePath])]));
+      const focused = document.activeElement;
+      const focus = references.contains(focused) ? api.captureFocus(focused) : null;
+      const top = api.scroller.scrollTop;
+      let regroup = next !== signature;
+      if (regroup) {
         referenceWindows.forEach(rows => windows.delete(rows));
-        referenceWindows.length = 0;
+        referenceWindows.clear(); groups.length = 0;
         signature = next; references.replaceChildren(); rowViews = [];
         sections.forEach((section, index) => {
-          const { source, reference } = section;
+          const { reference } = section;
+          // Button handlers only need the source identity, not the old resolved rows.
+          const source = section.source && { id: section.source.id, name: section.source.name };
           const band = element('section', 'parameter-reference-section'); band.dataset.referenceId = reference.tableId;
           const header = element('header', 'parameter-reference-header'), heading = element('h3');
           const title = button(source ? source.name : reference.name || reference.tableId, () => { api.commit(); api.showSource(reference.tableId); });
@@ -400,6 +438,7 @@
           else {
             if (section.missingRows) band.append(element('p', 'parameter-value-error', section.missingRows + ' 个选定变量已不存在'));
             function buildGrid(entries, muted, appendOnly = false) {
+              const views = [];
               const list = element('table', 'parameter-grid parameter-reference-grid'), head = element('thead'), labels = element('tr');
               if (appendOnly) {
                 const columns = element('colgroup');
@@ -409,34 +448,42 @@
                 ['变量名 name', '变量值 val', '变量说明 description'].forEach((label) => { const th = element('th', '', label); th.scope = 'col'; labels.append(th); }); head.append(labels); list.append(head);
               }
               const body = element('tbody');
-              const windowed = entries.length > 256 && rowWindow(body, mount, view => {
-                view.editors = view.handle = view.jump = null;
+              const windowed = entries.length > windowThreshold && rowWindow(body, mount, view => {
+                view.line = view.editors = view.handle = view.jump = null;
               });
-              if (windowed) { windows.add(windowed); referenceWindows.push(windowed); }
+              if (windowed) { windows.add(windowed); referenceWindows.add(windowed); }
               const selection = api.referenceSelection();
-              entries.forEach((entry) => {
+              function createView(entry) {
+                if (windowed && entry.used === muted) return { excluded: true };
                 const origin = entry.row.referenceSource?.tableId || source.id;
                 const original = sources.get(origin), draft = appendOnly;
                 const position = draft ? original.rows.length : rowIndex(original, origin, entry.row.id);
                 const row = draft ? entry.row : original?.rows[position];
-                if (!original || !row) return;
-                const line = element('tr', draft ? 'parameter-append-row parameter-reference-append-row' : muted ? 'parameter-reference-unused' : '');
-                if (!draft) line.dataset.referenceRowId = entry.row.id;
+                if (!original || !row) return windowed ? { excluded: true } : null;
                 const path = [reference.tableId, ...(entry.row.referencePath || [])];
-                const view = { row, line, source: original, table: original, path, draft, position, origin, sourceId: source.id, muted, windowed };
-                rowViews.push(view);
+                const view = { row, line: null, hidden: false, source: original, table: original, path, draft, position, origin, sourceId: source.id, muted, windowed };
+                if (muted) view.shadowedByReference = !!entry.winner?.referencePath;
+                return view;
+              }
+              entries.forEach((entry) => {
+                const view = createView(entry);
+                if (!view) return;
+                views.push(view);
+                if (windowed) windowed.add(view, !view.excluded && matchesSelection(view, selection) && selection.anchor === view.row);
+                else { mount(view); body.append(view.line); }
+              });
+              if (windowed) windowed.filter();
+              list.append(body); return { list, views, windowed, createView };
+              function mount(view) {
+                const { row, source: original, path, draft, position, origin } = view;
+                const line = element('tr', draft ? 'parameter-append-row parameter-reference-append-row' : muted ? 'parameter-reference-unused' : '');
+                view.line = line;
+                if (!draft) line.dataset.referenceRowId = row.id;
                 line.addEventListener('click', () => select(view));
                 line.addEventListener('focusin', (event) => {
                   if (event.target.matches('[data-parameter-field]')) select(view);
                 });
-                if (muted) line.title = '未使用：' + (entry.winner?.referencePath ? '上方引用表' : '本表') + ' 已定义同名变量';
-                if (windowed) windowed.add(view, matchesSelection(view, selection) && selection.anchor === row);
-                else { mount(view); body.append(line); }
-              });
-              if (windowed) windowed.filter();
-              list.append(body); return list;
-              function mount(view) {
-                const { row, line, source: original, path, draft, position, origin } = view;
+                if (muted) line.title = unusedReason(view);
                 view.editors = [];
                 ['name', 'val', 'description'].forEach((field) => {
                   const td = element('td'), box = element('div', 'parameter-cell' + (field === 'val' ? ' parameter-value-cell' : ''));
@@ -477,7 +524,9 @@
                   input.addEventListener('blur', (event) => {
                     const next = event.relatedTarget;
                     const focus = next?.dataset.referenceSourceId ? api.captureFocus(next) : null;
-                    api.commit(); api.refresh();
+                    // A source edit already refreshes its dependents during commit.
+                    api.commit(input);
+                    restoreCellDisplay(input, view.result);
                     if (focus && !next.isConnected) api.restoreFocus(references, focus);
                   });
                   input.addEventListener('beforeinput', (event) => { if (['historyUndo', 'historyRedo'].includes(event.inputType)) { event.preventDefault(); api.history(event.inputType === 'historyRedo'); } });
@@ -488,16 +537,26 @@
                   if (!draft) view.editors.push({ input, error, field });
                 });
                 paintSelection(view, api.referenceSelection());
-                if (view.result) renderReference(view);
+                if (!draft && resolveView) renderReference(view);
               }
             }
-            const used = section.rows.filter((entry) => entry.used), unused = section.rows.filter((entry) => !entry.used);
-            if (used.length) band.append(buildGrid(used, false));
-            if (unused.length) {
-              const details = element('details', 'parameter-reference-unused-group'); details.open = expandedUnused.has(source.id);
-              details.append(element('summary', '', '未使用变量（' + unused.length + '）'), buildGrid(unused, true));
-              details.addEventListener('toggle', () => {
-                if (!details.isConnected) return;
+            const original = api.sourceTable(source.id);
+            let append;
+            if (original) {
+              let draft = drafts.get(source.id);
+              if (!draft || original.rows.includes(draft)) { draft = api.newRow(); drafts.set(source.id, draft); }
+              append = buildGrid([{ row: draft }], false, true);
+              band.append(append.list);
+            }
+            let active, folded, previousMask, details;
+            function unusedReason(view) {
+              return '未使用：' + (view.shadowedByReference ? '上方引用表' : '本表') + ' 已定义同名变量';
+            }
+            function showUnused() {
+              details = element('details', 'parameter-reference-unused-group'); details.open = expandedUnused.has(source.id);
+              details.append(element('summary'));
+              details.addEventListener('toggle', (event) => {
+                if (event.currentTarget !== details || !details.isConnected) return;
                 if (details.open) expandedUnused.add(source.id);
                 else {
                   expandedUnused.delete(source.id);
@@ -505,37 +564,80 @@
                 }
                 queueResize();
               });
-              band.append(details);
+              band.insertBefore(details, append?.list || null);
             }
-            if (!section.rows.length) band.append(element('p', 'parameter-empty', '暂无可用的引用变量'));
-            const original = api.sourceTable(source.id);
-            if (original) {
-              let draft = drafts.get(source.id);
-              if (!draft || original.rows.includes(draft)) { draft = api.newRow(); drafts.set(source.id, draft); }
-              band.append(buildGrid([{ row: draft }], false, true));
+            function updateGrid(grid, rows, muted, count) {
+              if (count && grid?.windowed) {
+                // Both groups use source order. Keep a slot even for rows in
+                // the other group so a single override never shifts all blocks.
+                grid.views.forEach((view, i) => {
+                  const entry = rows[i];
+                  if (!!view.excluded !== (entry.used === muted)) {
+                    const replacement = grid.createView(entry);
+                    grid.windowed.replaceSlot(view, replacement);
+                    grid.views[i] = replacement;
+                  } else if (muted && !view.excluded) {
+                    view.shadowedByReference = !!entry.winner?.referencePath;
+                    if (view.line) view.line.title = unusedReason(view);
+                  }
+                });
+                grid.windowed.filter(true);
+                return grid;
+              }
+              if (grid) {
+                windows.delete(grid.windowed); referenceWindows.delete(grid.windowed);
+                grid.list.remove();
+              }
+              if (!count) return null;
+              const entries = count > windowThreshold ? rows : rows.filter(entry => entry.used !== muted);
+              const created = buildGrid(entries, muted);
+              if (muted) details.append(created.list);
+              else band.insertBefore(created.list, details || append?.list || null);
+              return created;
             }
+            if (!section.rows.length) band.insertBefore(element('p', 'parameter-empty', '暂无可用的引用变量'), append?.list || null);
+            groups.push({
+              index,
+              update(rows) {
+                const mask = rows.map(entry => entry.used ? 1 : entry.winner?.referencePath ? 2 : 0);
+                if (previousMask && mask.every((value, i) => value === previousMask[i])) return false;
+                previousMask = mask;
+                const unused = rows.reduce((n, entry) => n + Number(!entry.used), 0);
+                active = updateGrid(active, rows, false, rows.length - unused);
+                if (unused && !details) showUnused();
+                folded = updateGrid(folded, rows, true, unused);
+                if (unused) details.firstElementChild.textContent = '未使用变量（' + unused + '）';
+                else if (details) { details.remove(); details = null; }
+                return true;
+              },
+              collect(views) {
+                for (const grid of [active, folded, append]) {
+                  if (grid) for (const view of grid.views) if (!view.excluded) views.push(view);
+                }
+              }
+            });
           }
           references.append(band);
         });
+      }
+      groups.forEach(group => { if (group.update(sections[group.index].rows)) regroup = true; });
+      if (regroup) {
+        rowViews = [];
+        groups.forEach(group => group.collect(rowViews));
         api.scroller.scrollTop = top;
         if (focus && !focused.isConnected) api.restoreFocus(references, focus);
       }
-      const byId = new Map(columns.map((column) => [column.id, column])), contexts = new Map();
+      resolveView = valueResolver(columns, rowIndex);
       rowViews.forEach((view) => {
         if (view.draft) return;
-        const { origin, muted, sourceId } = view;
-        const target = byId.get(muted ? sourceId : table.id);
-        const row = target?.rows[rowIndex(target, origin, view.row.id)];
-        if (!row) return;
-        if (!contexts.has(target.id)) contexts.set(target.id, { stack: [], values: new Map() });
-        view.result = api.resolve(target, row, contexts.get(target.id));
-        view.sourceName = byId.get(sourceId)?.name || sourceId;
+        view.result = null;
         if (view.editors) renderReference(view);
       });
       syncSelection();
       queueResize();
     }
     function renderReference(view) {
+      if (!resolveView(view)) return;
       const { row: original, source, origin } = view;
       view.editors.forEach(({ input, error, field }) => {
         input.setAttribute('aria-label', view.sourceName + ' / ' + original.name + ' / ' + field);
@@ -551,13 +653,15 @@
     function filterReferences(test) {
       let revealed = false;
       const filter = api.filters.name.trim().toLowerCase();
-      rowViews.forEach(({ draft, row, line, result }) => {
-        if (draft) return;
-        const wasHidden = line.hidden;
-        line.hidden = !M.raw(row.name).toLowerCase().includes(filter) || !test(result);
-        if (wasHidden && !line.hidden) revealed = true;
+      const byValue = !!api.filters.val.trim();
+      rowViews.forEach((view) => {
+        if (view.draft) return;
+        const hidden = !M.raw(view.row.name).toLowerCase().includes(filter) || (byValue && !test(resolveView(view)));
+        if (view.hidden && !hidden) revealed = true;
+        view.hidden = hidden;
+        if (view.line) view.line.hidden = hidden;
       });
-      retainSelection((view) => !view.line.hidden);
+      retainSelection((view) => !view.hidden);
       if (revealed) queueResize();
     }
     function retainSelection(visible) {
@@ -577,11 +681,11 @@
         if (current?.windowed) current.windowed.show(current);
         current?.handle.focus({ preventScroll: true });
       },
-      visible: (view, test) => test(view.valueResult), clearFilters() {}, dispose() {
+      clearFilters() {}, dispose() {
       cancelAnimationFrame(resizeFrame); if (observer) observer.disconnect();
       api.scroller.removeEventListener('scroll', scroll);
       global.removeEventListener('resize', queueResize); global.removeEventListener('vwd-ui-font-change', queueResize);
     } };
   }
-  global.VWDParameterMatrixView = Object.freeze({ attach, resizeTextareas, formulaEditor, rowWindow });
+  global.VWDParameterMatrixView = Object.freeze({ attach, resizeTextareas, restoreCellDisplay, formulaEditor, rowWindow });
 })(window);

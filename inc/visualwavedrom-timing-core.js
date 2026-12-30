@@ -125,6 +125,52 @@
     function seriesSample(series, index) {
       return seriesLabel(seriesOffset(series.first, series.step, index), series.style);
     }
+    // A run of data heads and holds shares one time grid. Cross-row nodes
+    // can shift that grid; a same-row delay might stretch only part of it.
+    function isDenseBus(signal, edges) {
+      const wave = signal?.wave;
+      if (typeof wave !== 'string' || wave.length < 256 || signal.scope?.sparseImport
+          || !/^[2-9=][2-9=. ]*$/.test(wave)) return false;
+      const node = String(signal.node || '');
+      if (node && (/[a-zA-Z0-9]/.test(node.slice(wave.length + 1)) || Array.isArray(edges) && edges.some(raw => {
+        const { from, to } = edgeParts(raw);
+        return from && to && node.includes(from) && node.includes(to);
+      }))) return false;
+      // Long, nearly constant holds are cheaper as ordinary runs.
+      let heads = 0;
+      for (let i = 0; i < wave.length; i++) {
+        if (wave[i] !== '.' && wave[i] !== ' ' && ++heads >= 128) return true;
+      }
+      return false;
+    }
+    // After solving a mixed row, transfer the geometry of ordinary bus cells
+    // without cloning their labels. Gaps, inferred values and diagnostics
+    // keep their original records. Slot -1 selects one of those exceptions.
+    function packBusRuns(signal, row, field, ends, buffers, original) {
+      const runs = row[field], n = runs.length;
+      if (!buffers || n < 256 || !Array.isArray(signal.data) || signal.scope?.sparseImport
+          || typeof signal.wave !== 'string') return;
+      let regular = 0;
+      for (const run of runs) if (run.state === 'bus' && !run.gap) regular++;
+      if (regular < n * 0.75) return;
+      const cells = new Float64Array(n * 5), exceptions = new Map();
+      for (let i = 0; i < n; i++) {
+        const run = runs[i], slot = original ? original[i].slot : run.slot;
+        const pos = i * 5;
+        if (run.state !== 'bus' || run.gap || run.unresolvedData || run.series || !(slot >= 0)
+            || signal.wave[run.col] !== run.symbol || String(signal.data[slot] ?? '') !== run.value) {
+          cells[pos] = -1;
+          exceptions.set(i, run);
+          continue;
+        }
+        cells[pos] = slot;
+        cells[pos + 1] = run.col; cells[pos + 2] = run.end;
+        cells[pos + 3] = run.start; cells[pos + 4] = run.finish;
+      }
+      row[field] = { length: n, cells, exceptions };
+      row[ends] = Float64Array.from(row[ends]);
+      buffers.push(cells.buffer, row[ends].buffer);
+    }
     function analyze(source, edgeTimings, parameterConversions, options) {
       if (!source || !Array.isArray(source.signal)) throw new Error('signal 必须是波形数组');
       const config = source.timingCheck || {};
@@ -188,7 +234,11 @@
         while (lastReferencedNode >= 0 && !referencedNodes.has(node[lastReferencedNode])) lastReferencedNode--;
         let lastKnownWave = -1, finalState = 'x';
         const dataEndColumns = new Set();
-        for (let col = 0; col < wave.length; col++) {
+        const denseBus = options?.compact && isDenseBus(signal, source.edge);
+        if (denseBus) {
+          finalState = wave[0];
+          lastKnownWave = lastWave;
+        } else for (let col = 0; col < wave.length; col++) {
           const char = wave[col];
           if (!/[. |]/.test(char)) {
             if (/[2-9=]/.test(finalState)) dataEndColumns.add(col - 1);
@@ -205,7 +255,7 @@
             finalState = value;
           });
         }
-        dataEnds[index] = dataEndColumns;
+        dataEnds[index] = denseBus ? null : dataEndColumns;
         const unknownTailStart = finalState === 'x' && sourceLength ? lastKnownWave + 1
           : lastReferencedNode >= sourceLength ? sourceLength : undefined;
         const length = Math.max(sourceLength, lastReferencedNode);
@@ -255,6 +305,14 @@
             if (nodes.has(id)) { duplicates.add(id); issue('unknown', '端点 ' + id + ' 重复，无法确定连接位置', [index, nodes.get(id).row], [], [], [nodes.get(id), entry]); }
             nodes.set(id, entry);
           }
+        }
+        if (denseBus) {
+          row.denseBus = true;
+          for (const match of node.matchAll(/[a-zA-Z0-9]/g)) addNode(match.index);
+          consume(wave[0], 0, false);
+          addRun(0, length, 0);
+          block.end = length;
+          return;
         }
         if (sparse) {
           for (const match of node.matchAll(/[a-zA-Z0-9]/g)) addNode(match.index);
@@ -332,6 +390,7 @@
             : (blockColumns.get(run.clockBlock) + run.clockOffset / row.period) * original.period - original.phase
         }));
         original.referenceEnds = original.referenceRuns.map((run) => run.finish);
+        packBusRuns(signal, original, 'referenceRuns', 'referenceEnds', options.buffers, row.runs);
         return original;
       }) : null;
       // Equal-valued intervals and omitted continuations can share one elastic
@@ -339,7 +398,7 @@
       const uniformRows = new Map(), ranges = new Map();
       const heldSpans = new Map();
       signals.forEach((signal, index) => {
-        if (!rows[index].supported) return;
+        if (!rows[index].supported || rows[index].denseBus) return;
         const wave = String(signal.wave || ''), spans = [];
         const runStarts = new Map(rows[index].runs.map((run) => [run.col, run]));
         const runIndices = new Map(rows[index].runs.map((run, position) => [run.col, position]));
@@ -605,6 +664,42 @@
           }
         }
       }
+      // A run of private blocks between anchored times (or up to a free
+      // tail) cannot affect other rows. Only its total slack matters until
+      // neighbouring rows start pinning intermediate positions.
+      const boundLimit = 2000000;
+      const privateBlocks = new Array(components.length), closedConflicts = new Map();
+      function fitsSpan(span, minimum, strict, free) {
+        return span === Infinity || (strict ? span > minimum : free ? span >= minimum : span === minimum);
+      }
+      rows.forEach((row) => {
+        const ids = row.gaps;
+        for (let first = 0; first < ids.length; first++) {
+          const gap = gaps[ids[first]];
+          if (gap.ignored || groups[gap.a] !== 0) continue;
+          let end = first, minimum = 0, strict = 0, span = Infinity;
+          while (end < ids.length && !gaps[ids[end]].ignored) {
+            const next = gaps[ids[end++]], group = groups[next.b];
+            minimum += next.offset + minimumDuration(next);
+            if (strictDuration(next)) strict++;
+            if (group === 0) { span = values[next.b] - values[gap.a]; break; }
+            if (components[group].length !== 1) { end = first; break; }
+          }
+          if (end === first) continue;
+          if (!fitsSpan(span, minimum, strict, end - first)) {
+            // Preserve normal conflict ordering for competing short cycles.
+            // Only shortcut a cycle whose repeated relaxation risks the cap.
+            if (end > first + 1 && (end - first) * components.length > boundLimit)
+              closedConflicts.set(gaps[ids[end - 1]], ids.slice(first, end).map((id) => gaps[id]));
+            continue;
+          }
+          const chain = { row, first, end, span, minimum, strict, free: end - first };
+          for (let i = first + 1; i <= end; i++) {
+            const group = groups[row.blocks[i].id];
+            if (group) privateBlocks[group] = { chain, index: i };
+          }
+        }
+      });
       const bounds = [];
       gaps.forEach((gap) => {
         if (gap.ignored) return;
@@ -620,7 +715,9 @@
                 : '不能短于原时长 ' + format(gap.minimum) + ' cycle' : '间隔总时长必须大于0'), [gap.row].concat(related.flatMap((item) => item.rows)),
               related.map((item) => item.edge).filter((id) => id !== undefined), [gap.index]);
           }
-        } else bounds.push({ from: b, to: a, weight: values[gap.b] - values[gap.a] - gap.offset - minimumDuration(gap), strict: strictDuration(gap) ? 1 : 0, gap });
+        } else if (!privateBlocks[b] && !privateBlocks[a]) {
+          bounds.push({ from: b, to: a, weight: values[gap.b] - values[gap.a] - gap.offset - minimumDuration(gap), strict: strictDuration(gap) ? 1 : 0, gap });
+        }
       });
       // Keep a feasible bound system so a lower-priority anchor cannot contradict any connection,
       // including connections separated from it by several still-unknown positive gaps.
@@ -637,7 +734,8 @@
         for (let head = 0; head < queue.length; head++) {
           const current = queue[head]; waiting.delete(current);
           for (const bound of outgoing[current]) {
-            if (++boundWork > 2000000) return failed('limit');
+            if (!trial && closedConflicts.has(bound.gap)) return failed('conflict', closedConflicts.get(bound.gap));
+            if (++boundWork > boundLimit) return failed('limit');
             const candidate = distances[current] + bound.weight;
             const nextStrictness = strictness[current] + bound.strict;
             if (distances[bound.to] > candidate || distances[bound.to] === candidate && strictness[bound.to] < nextStrictness) {
@@ -696,7 +794,45 @@
       edges.filter((edge) => edge.timing.kind === 'unknown' || edge.invalid).forEach((edge) => {
         [edge.fromNode, edge.toNode].forEach((node) => { if (node) blockedGroups.add(groups[node.block]); });
       });
+      function alignPrivateBlock({ chain, index }, group, shift) {
+        // Series durations are final at the first neighbouring inference.
+        // Prefix totals let either side be checked without revisiting every
+        // unpositioned gap between this block and a distant connection.
+        if (!chain.pins) {
+          chain.pins = [];
+          let minimum = 0, strict = 0, free = 0;
+          for (let i = chain.first; i <= chain.end; i++) {
+            const block = chain.row.blocks[i].id, id = groups[block];
+            const point = { index: i, minimum, strict, free };
+            if (shifts[id] !== null) chain.pins.push({ ...point, time: shifts[id] + values[block] });
+            else privateBlocks[id].point = point;
+            if (i === chain.end) break;
+            const gap = gaps[chain.row.gaps[i]], exact = gap.durationSource === 'data-series';
+            minimum += gap.offset + (exact ? gap.duration : minimumDuration(gap));
+            if (!exact) {
+              free++;
+              if (strictDuration(gap)) strict++;
+            }
+          }
+        }
+        const pins = chain.pins, point = privateBlocks[group].point;
+        let lo = 0, hi = pins.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (pins[mid].index < index) lo = mid + 1;
+          else hi = mid;
+        }
+        const fits = (a, b) => fitsSpan(b.time - a.time, b.minimum - a.minimum, b.strict - a.strict, b.free - a.free);
+        point.time = shift;
+        if (!fits(pins[lo - 1], point) || lo < pins.length && !fits(point, pins[lo]))
+          return { ok: false, reason: 'conflict' };
+        pins.splice(lo, 0, point);
+        shifts[group] = shift;
+        return { ok: true };
+      }
       function alignGroup(group, shift) {
+        const local = privateBlocks[group];
+        if (local) return alignPrivateBlock(local, group, shift);
         const additions = [{ from: 0, to: group, weight: shift, strict: 0 }, { from: group, to: 0, weight: -shift, strict: 0 }];
         additions.forEach((bound) => outgoing[bound.from].push(bound));
         const result = relaxBounds([0, group], true);
@@ -704,17 +840,18 @@
         else shifts[group] = shift;
         return result;
       }
+      function resolveGapTime(gap) {
+        gap.start = time(gap.a, gap.offset); gap.end = time(gap.b);
+        if (!gap.ignored && gap.durationSource !== 'connection' && gap.durationSource !== 'data-series' && gap.start !== null && gap.end !== null && gap.end > gap.start) {
+          gap.duration = gap.end - gap.start;
+          const sources = [gap.a, gap.b].map((block) => alignmentSources.get(groups[block])).filter(Boolean);
+          const directions = new Set(sources.map((entry) => entry.direction));
+          gap.durationSource = directions.size > 1 ? directions.has('data-series') ? 'mixed-sources' : 'adjacent-rows' : sources.length ? sources[0].direction : undefined;
+        }
+      }
       function resolveRowTimes(row) {
         row.blocks.forEach((block) => { block.time = time(block.id); });
-        row.gaps.forEach((id) => {
-          const gap = gaps[id]; gap.start = time(gap.a, gap.offset); gap.end = time(gap.b);
-          if (!gap.ignored && gap.durationSource !== 'connection' && gap.durationSource !== 'data-series' && gap.start !== null && gap.end !== null && gap.end > gap.start) {
-            gap.duration = gap.end - gap.start;
-            const sources = [gap.a, gap.b].map((block) => alignmentSources.get(groups[block])).filter(Boolean);
-            const directions = new Set(sources.map((entry) => entry.direction));
-            gap.durationSource = directions.size > 1 ? directions.has('data-series') ? 'mixed-sources' : 'adjacent-rows' : sources.length ? sources[0].direction : undefined;
-          }
-        });
+        row.gaps.forEach((id) => resolveGapTime(gaps[id]));
         row.runs.forEach((run) => {
           run.start = time(run.block, run.offset);
           run.finish = run.gap ? gaps[run.gap - 1].end : run.start === null ? null : run.start + (run.end - run.col) * row.period;
@@ -748,6 +885,17 @@
         if (gap.omissions.length && col > gap.omissions[gap.omissions.length - 1]) return point(gap.b, -(run.end - col) * row.period);
         return null;
       }
+      function endColumns(row, wave) {
+        // Only adjacent rows using a continuation need these boundaries.
+        // Match the insertion order of the ordinary per-cell analysis.
+        if (dataEnds[row.index]) return dataEnds[row.index];
+        const ends = new Set();
+        for (let i = 1; i < wave.length; i++) {
+          if (wave[i] !== '.' && wave[i] !== ' ') ends.add(i - 1);
+        }
+        ends.add(wave.length - 1);
+        return dataEnds[row.index] = ends;
+      }
       function finalCellPoint(row, col, reference) {
         if (col < 0 || col >= row.sourceLength || col > row.checkUntil) return null;
         const wave = String(signals[row.index].wave || '');
@@ -765,6 +913,7 @@
       }
       function alignmentCandidates(row, reference, eligible, visit) {
         if (!reference || !row.supported || !reference.supported || conflictRows.has(row.index) || conflictRows.has(reference.index)) return;
+        if (!row.blocks.some(block => eligible(groups[block.id]))) return;
         const rowWave = String(signals[row.index].wave || '');
         const referenceWave = String(signals[reference.index].wave || '');
         let referenceIndex = 0;
@@ -777,7 +926,7 @@
           if (run.state === 'bus' && !/[2-9=]/.test(rowWave[run.col] || '')) continue;
           const holdStart = run.gap ? gaps[run.gap - 1].holdStart : undefined;
           if (holdStart !== undefined && run.col !== holdStart) continue;
-          const runEnd = run.state === 'bus' || holdStart !== undefined ? run.col + 1 : run.end;
+          const runEnd = (run.state === 'bus' && !row.denseBus) || holdStart !== undefined ? run.col + 1 : run.end;
           while (referenceIndex < reference.runs.length && reference.runs[referenceIndex].end <= run.col) referenceIndex++;
           for (let j = referenceIndex; j < reference.runs.length && reference.runs[j].col < runEnd; j++) {
             const anchor = reference.runs[j];
@@ -786,13 +935,17 @@
             if (anchor.state.toLowerCase() === 'x' || last < first) continue;
             // A data value supplies one anchor at its original symbol, not at
             // continuation columns or fragments split off by an omission/stretch.
-            if (anchor.state === 'bus') {
+            if (anchor.state === 'bus' && !reference.denseBus) {
               if (first !== anchor.col || !/[2-9=]/.test(referenceWave[anchor.col] || '')) continue;
               last = first;
             }
             let stop = false;
-            for (const col of last > first ? [first, last] : [first]) {
+            // Inside a packed span only data heads supply start anchors.
+            const stride = row.denseBus || reference.denseBus ? 1 : Math.max(1, last - first);
+            for (let col = first; col <= last; col += stride) {
               if (rowWave[col] === '|' || referenceWave[col] === '|') continue;
+              if (row.denseBus && !/[2-9=]/.test(rowWave[col])
+                  || reference.denseBus && !/[2-9=]/.test(referenceWave[col])) continue;
               const point = alignmentPoint(row, run, col), referencePoint = alignmentPoint(reference, anchor, col);
               if (!point || !referencePoint) continue;
               const group = groups[point.block];
@@ -811,9 +964,11 @@
         }
         // A held data cell's last column can anchor either neighbouring row;
         // interior data continuations on either side are still not anchors.
-        for (const col of new Set([...dataEnds[row.index], ...dataEnds[reference.index]])) {
-          if (!(dataEnds[row.index].has(col) && /[. ]/.test(rowWave[col] || ''))
-              && !(dataEnds[reference.index].has(col) && /[. ]/.test(referenceWave[col] || ''))) continue;
+        if (!/[. ]/.test(rowWave) && !/[. ]/.test(referenceWave)) return;
+        const ends = endColumns(row, rowWave), anchors = endColumns(reference, referenceWave);
+        for (const col of new Set([...ends, ...anchors])) {
+          if (!(ends.has(col) && /[. ]/.test(rowWave[col] || ''))
+              && !(anchors.has(col) && /[. ]/.test(referenceWave[col] || ''))) continue;
           const point = finalCellPoint(row, col, true), anchor = finalCellPoint(reference, col, true);
           if (!point || !anchor) continue;
           const group = groups[point.block];
@@ -865,11 +1020,15 @@
           if (shifts[group] === null) continue;
           for (const link of seriesLinks[group]) {
             if (shifts[link.to] !== null) continue;
-            const attempt = alignGroup(link.to, shifts[group] + link.delta);
+            // Private series are already checked as one fixed span. Before
+            // neighbour alignment only the chain endpoints can anchor them.
+            const shift = shifts[group] + link.delta;
+            const attempt = privateBlocks[link.to] ? { ok: true } : alignGroup(link.to, shift);
             if (!attempt.ok) {
               issue(attempt.reason === 'limit' ? 'unknown' : 'conflict', '等差补全位置无法满足连接时延或间隔时长要求', [link.gap.row], [], [link.gap.index]);
               continue;
             }
+            if (privateBlocks[link.to]) shifts[link.to] = shift;
             recordAlignment(link.to, { row: link.gap.row, referenceRow: link.gap.row, direction: 'data-series', gap: link.gap.index,
               referenceGroups: [group], referenceBlocks: [link.to === groups[link.gap.b] ? link.gap.a : link.gap.b] });
             queue.push(link.to);
@@ -885,6 +1044,9 @@
       const unusableReferences = new Set();
       const lowerPriorityReferences = new Set();
       let connectionReachability = null;
+      // Alignment references point only to already positioned blocks and never
+      // change. Cache by block, not group: default origins can share group 0.
+      const connectionCache = new Int8Array(groups.length);
       function connectionBacked(block) {
         if (!connectionReachability) {
           // Matching row starts and default origins are fallback positioning,
@@ -904,15 +1066,18 @@
             if (!connectionReachability.has(next)) { connectionReachability.add(next); queue.push(next); }
           }
         }
-        const pending = [block], seen = new Set();
-        while (pending.length) {
-          const current = pending.pop(), group = groups[current];
-          if (connectionReachability.has(connectionOrigins[current])) return true;
-          if (seen.has(group)) continue;
-          seen.add(group);
-          pending.push(...(alignmentSources.get(group)?.referenceBlocks || []));
+        if (connectionCache[block]) return connectionCache[block] > 0;
+        const path = [];
+        let current = block;
+        while (!connectionCache[current]) {
+          if (connectionReachability.has(connectionOrigins[current])) { connectionCache[current] = 1; break; }
+          const reference = alignmentSources.get(groups[current])?.referenceBlocks?.[0];
+          if (reference === undefined) { connectionCache[current] = -1; break; }
+          path.push(current);
+          current = reference;
         }
-        return false;
+        for (const id of path) connectionCache[id] = connectionCache[current];
+        return connectionCache[current] > 0;
       }
       const connectionReference = (candidate) => (candidate.referenceBlocks || []).some((block) => connectionBacked(block));
       let seriesCoordinates;
@@ -966,13 +1131,15 @@
         while (pending.length) {
           const group = pending.pop();
           if (targets.has(group)) return true;
-          if (visited.has(group)) continue;
+          // Targets are neighbouring inferences. A block already positioned
+          // before that phase cannot depend on any of them.
+          if (selfPositioned[group] || visited.has(group)) continue;
           visited.add(group);
           pending.push(...(alignmentSources.get(group)?.referenceGroups || []));
         }
         return false;
       }
-      function alignNeighbours(connectionOnly) { while (feasible.ok && (aboveHead < aboveQueue.length || belowHead < belowQueue.length) && boundWork <= 2000000) {
+      function alignNeighbours(connectionOnly) { while (feasible.ok && (aboveHead < aboveQueue.length || belowHead < belowQueue.length) && boundWork <= boundLimit) {
         const below = aboveHead >= aboveQueue.length;
         const index = below ? belowQueue[belowHead++] : aboveQueue[aboveHead++];
         (below ? belowPending : abovePending).delete(index);
@@ -1330,11 +1497,11 @@
           + (series.filledCount ? '；另有 ' + series.filledCount + ' 个已有空白数据格参与补全' : '');
       }
       function applySeriesCandidate({ gap, duration, series, fills }) {
-        if (!feasible.ok || boundWork > 2000000 || invalidRows.has(gap.row)) {
+        if (!feasible.ok || boundWork > boundLimit || invalidRows.has(gap.row)) {
           gap.seriesReason += invalidRows.has(gap.row) ? '；本行已有时延冲突，未采用该候选' : '；约束检查超出计算上限，未采用该候选';
           return false;
         }
-        resolveRowTimes(rows[gap.row]);
+        resolveGapTime(gap);
         if (gap.duration !== undefined) {
           if (Math.abs(gap.duration - duration) > Math.max(EPS, tolerance)) {
             const origin = gap.durationSource === 'connection' ? '连接时延' : '已确定的时延';
@@ -1349,9 +1516,12 @@
           return !!gap.series;
         }
         const a = groups[gap.a], b = groups[gap.b], delta = duration + values[gap.a] + gap.offset - values[gap.b];
-        const additions = [{ from: a, to: b, weight: delta, strict: 0 }, { from: b, to: a, weight: -delta, strict: 0 }];
+        const chain = (privateBlocks[b] || privateBlocks[a])?.chain;
+        const additions = chain ? [] : [{ from: a, to: b, weight: delta, strict: 0 }, { from: b, to: a, weight: -delta, strict: 0 }];
         additions.forEach((bound) => outgoing[bound.from].push(bound));
-        const attempt = relaxBounds([a, b], true);
+        // Arithmetic completion only applies to positive, non-stretch gaps.
+        const attempt = chain ? { ok: validDuration(gap, duration)
+          && fitsSpan(chain.span, chain.minimum + duration, chain.strict - 1, chain.free - 1) } : relaxBounds([a, b], true);
         if (!attempt.ok) {
           additions.forEach((bound) => outgoing[bound.from].pop());
           gap.seriesReported = true;
@@ -1360,6 +1530,7 @@
             + seriesCandidateText({ duration, series }) + '，但与连接时延或间隔时长要求冲突；未采用该推算', [gap.row], [], [gap.index]);
           invalidRows.add(gap.row); return false;
         }
+        if (chain) { chain.minimum += duration; chain.strict--; chain.free--; }
         gap.duration = duration; gap.durationSource = 'data-series'; gap.series = series; connectionReachability = null; delete gap.seriesReason;
         fills.forEach(({ run, value }) => { run.inferredValue = value; });
         seriesLinks[a].push({ to: b, delta, gap }); seriesLinks[b].push({ to: a, delta: -delta, gap });
@@ -1766,10 +1937,23 @@
           } else problemEnd = Math.max(problemEnd, range.end);
           range.number = problemNumber;
         });
+        // Comparisons and problem ranges are both ordered by original column.
+        let firstProblem = 0;
         row.comparisons.forEach((comparison) => {
           const end = comparison.endCol ?? comparison.col + 1;
-          comparison.problemNumbers = Array.from(new Set(problems.filter((range) => range.col < end && range.end >= comparison.col).map((range) => range.number)));
+          while (firstProblem < problems.length && problems[firstProblem].end < comparison.col) firstProblem++;
+          const numbers = comparison.problemNumbers = [];
+          for (let i = firstProblem; i < problems.length && problems[i].col < end; i++) {
+            const range = problems[i];
+            if (range.end >= comparison.col && numbers[numbers.length - 1] !== range.number) numbers.push(range.number);
+          }
         });
+        if (options?.buffers) {
+          // Mapped reference strips only supply conflict geometry above.
+          // The independent original pane uses originalRows instead.
+          delete row.referenceRuns; delete row.referenceEnds;
+          packBusRuns(signals[row.index], row, 'drawRuns', 'drawEnds', options.buffers);
+        }
         delete row.runs;
       });
       edges.forEach((edge) => {
@@ -1786,7 +1970,7 @@
       if (originalRows) result.originalRows = originalRows;
       return result;
     }
-    return { analyze, parseDelay, edgeParts, format, seriesLabel, seriesSample };
+    return { analyze, isDenseBus, parseDelay, edgeParts, format, seriesLabel, seriesSample };
   }
   global.createVisualWaveDromTimingEngine = createTimingEngine;
   global.VisualWaveDromTimingCore = createTimingEngine();

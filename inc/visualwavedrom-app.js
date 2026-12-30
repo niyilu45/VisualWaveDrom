@@ -137,10 +137,16 @@ if (!window.VWDCodeEditorPairs) {
     const BIG_WAVE_WINDOW_PADDING_PX = 190;
     const JSON_WRAP_DISABLE_COLUMN_THRESHOLD = 200;
     const JSON_LARGE_TEXT_THRESHOLD = 250000;
+    // Chromium 151+ can share a detached Text node's backing string with
+    // the hidden input. Chrome 104, Firefox and WebKit copied it in tests.
+    const USE_NATIVE_EDIT_SPLICE = Number(/Chrom(?:e|ium)\/(\d+)/.exec(window.navigator?.userAgent || '')?.[1]) >= 151;
+    const USE_FIREFOX_COMPACT_JOIN = /Firefox\//.test(window.navigator?.userAgent || '');
     const EDITOR_HISTORY_MEMORY_BYTES = 16 * 1024 * 1024;
     const EDITOR_HISTORY_MIB = 1024 * 1024;
     const EDITOR_HISTORY_LIMIT_KEY = 'visualwavedrom.undo-cache-limit-mib';
     const editorHistoryPatchWeights = new WeakMap();
+    const editorHistorySources = new WeakMap();
+    let historySourcePending = false;
     const editorUndoArchive = window.VisualWaveDromUndoArchive.create();
     let editorHistoryLimit = 1024 * EDITOR_HISTORY_MIB;
     try {
@@ -300,6 +306,7 @@ if (!window.VWDCodeEditorPairs) {
       }
     ];
 
+    let editorMirrorRevision = 0;
     const editor = createJsonEditorMirror(document.getElementById('code-editor'));
     const lineNumbersEl = document.getElementById('line-numbers');
     const waveContainer = document.getElementById('wave-container');
@@ -340,6 +347,7 @@ if (!window.VWDCodeEditorPairs) {
     const saveWaveLibraryBtn = document.getElementById('btn-save-wave-library');
     const saveWaveLibraryLabel = document.getElementById('save-wave-library-label');
     const waveLibrarySaveModal = document.getElementById('wave-library-save-modal');
+    const waveLibrarySaveAsModal = document.getElementById('wave-library-save-as-modal');
     const waveLibraryConflictActions = document.getElementById('wave-library-conflict-actions');
     const waveLibrarySaveDialog = waveLibrarySaveModal
       ? waveLibrarySaveModal.querySelector('.wave-library-save-dialog')
@@ -376,7 +384,7 @@ if (!window.VWDCodeEditorPairs) {
     let editorHistoryContextKey = '';
     let editorHistoryLibraryId = '';
     let editorHistoryContextRevision = 0;
-    let editorHistoryBusy = false;
+    let waveHistoryRun = null;
     let waveLibraryUndoStack = [];
     let waveLibraryRedoStack = [];
     let isApplyingHistory = false;
@@ -387,6 +395,7 @@ if (!window.VWDCodeEditorPairs) {
     let undoBurstCaptured = false;
     let editorHistoryBaseline = lastSavedContent;
     let historyCheckpoints = null;
+    let pendingHistoryCheck = null;
     let directJsonEditDirty = false;
     let directJsonEditMonitorTimer = null;
     let historySequence = 0;
@@ -428,6 +437,8 @@ if (!window.VWDCodeEditorPairs) {
     let jsonDocumentMetrics = null;
     let jsonDocumentSource = null;
     let jsonDocumentSourceText = '';
+    const compactEditorSources = new WeakMap();
+    let compactEditPlan = null;
     let jsonViewDocumentKey = '';
     let jsonViewModeExplicitForDocument = '';
     let jsonWindowView = null;
@@ -453,6 +464,8 @@ if (!window.VWDCodeEditorPairs) {
     let waveClipboardReadRequest = 0;
     const waveSelectionClipboard = window.VisualWaveDromWaveClipboard.create(receiveWaveClipboardSelection);
     let waveSelectionDrag = null;
+    // A horizontal window change can replace the SVG before the release click.
+    let suppressRangeClickUntil = 0;
     let waveDataFillDrag = null;
     let waveClassLastClick = null;
     let waveClassGesture = null;
@@ -484,12 +497,16 @@ if (!window.VWDCodeEditorPairs) {
     let navSortToken = 0;
     let navTitleRefreshTimer = null;
     let pendingWaveDocumentOpenRaf = null;
+    let pendingWaveActivation = null;
     let suspendedWaveEditor = null;
+    // Keep the column bookmark independent of the disposable editor frame.
+    const bigWaveBookmarks = new WeakMap();
     let waveDocumentOpenSequence = 0;
     let lastRenderedWaveText = null;
     let lastRenderedParameterRevision = -1;
     let lastRenderedWaveSource = null;
     let lastRenderedWaveShape = null;
+    let waveTextProbe = -1;
     let bigWaveViewportState = {
       enabled: false,
       documentKey: '',
@@ -513,6 +530,7 @@ if (!window.VWDCodeEditorPairs) {
     let pendingFormatCompletionCallbacks = [];
     let signalSourceMapCacheText = null;
     let signalSourceMapCache = null;
+    const indexedWaveRows = new WeakMap();
     let groupSourceMapCacheText = null;
     let groupSourceMapCache = null;
     let waveInteractionRevision = 0;
@@ -565,6 +583,10 @@ if (!window.VWDCodeEditorPairs) {
     const vwdPerfMarks = [];
     const vwdDebugLogEntries = [];
     const VWD_DEBUG_LOG_MAX = 2000;
+    const VWD_DEBUG_LOG_MAX_CHARS = 1024 * 1024;
+    let debugLogChars = 0;
+    let debugCopyTimer = null;
+    const debugCopyLabel = '复制调试日志';
     const vwdDebugSessionStartedAt = new Date().toISOString();
 
     const VWD_DEBUG_FLAG_KEY = 'vwd-debug';
@@ -695,14 +717,14 @@ if (!window.VWDCodeEditorPairs) {
       btn.type = 'button';
       btn.id = 'btn-copy-debug-log';
       btn.className = 'editor-copy-btn';
-      btn.setAttribute('title', 'Copy Debug Logs');
+      btn.title = debugCopyLabel;
       btn.innerHTML = ''
         + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">'
         + '<rect x="4" y="4" width="16" height="16" rx="2" ry="2"/>'
         + '<path d="M8 10h8M8 14h8M8 18h5"/>'
         + '<path d="M8 4a2 2 0 0 0-2 2v12"/>'
         + '</svg>'
-        + '<span class="btn-copy-label">Copy Debug Logs</span>';
+        + '<span class="btn-copy-label">' + debugCopyLabel + '</span>';
       exportJsonBtn.parentElement.insertBefore(btn, exportJsonBtn.nextSibling);
     }
 
@@ -743,27 +765,46 @@ if (!window.VWDCodeEditorPairs) {
       }
     }
 
+    function debugPayloadText(payload) {
+      if (payload === undefined) return '';
+      // Sample the edit, not the entire signal, before serializing or logging to DevTools.
+      if (typeof payload?.oldWave === 'string' && typeof payload.newWave === 'string'
+          && (payload.oldWave.length > 512 || payload.newWave.length > 512)) {
+        const { oldWave, newWave, replacement, ...edit } = payload;
+        const start = Math.max(0, (edit.colIndex ?? edit.startCol ?? 0) - 64);
+        payload = {
+          ...edit, sampleStart: start,
+          oldWaveLength: oldWave.length, oldWavePreview: oldWave.slice(start, start + 160),
+          newWaveLength: newWave.length, newWavePreview: newWave.slice(start, start + 160)
+        };
+        if (replacement !== undefined) {
+          payload.replacementLength = replacement.length;
+          payload.replacementPreview = replacement.slice(0, 160);
+        }
+      }
+      try {
+        const text = typeof payload === 'string' ? payload : JSON.stringify(payload, (_key, value) => {
+          if (typeof value === 'string' && value.length > 4096) return value.slice(0, 4096) + '... [' + value.length + ']';
+          if (Array.isArray(value) && value.length > 128) return { count: value.length, preview: value.slice(0, 128) };
+          return value;
+        });
+        return text.length <= 16384 ? text : JSON.stringify({ truncated: true, preview: text.slice(0, 4096) });
+      } catch (_e) {
+        return '[unserializable]';
+      }
+    }
+
     function vwdDebugLog(category, payload) {
       if (!vwdDebugEnabled && category !== 'runtime-error') return;
-      const ts = new Date().toISOString();
-      const payloadText = (() => {
-        if (payload === undefined) return '';
-        if (typeof payload === 'string') return payload;
-        try {
-          return JSON.stringify(payload);
-        } catch (_e) {
-          return String(payload);
-        }
-      })();
-      vwdDebugLogEntries.push({ ts, category, payloadText });
-      if (vwdDebugLogEntries.length > VWD_DEBUG_LOG_MAX) {
-        vwdDebugLogEntries.shift();
+      const tag = '[VWD][' + category + ']';
+      const payloadText = debugPayloadText(payload);
+      const line = new Date().toISOString() + ' ' + tag + (payloadText ? ' ' + payloadText : '');
+      vwdDebugLogEntries.push(line);
+      debugLogChars += line.length + 1;
+      while (vwdDebugLogEntries.length > VWD_DEBUG_LOG_MAX || debugLogChars > VWD_DEBUG_LOG_MAX_CHARS) {
+        debugLogChars -= vwdDebugLogEntries.shift().length + 1;
       }
-      if (payload === undefined) {
-        console.debug('[VWD][' + category + ']');
-      } else {
-        console.debug('[VWD][' + category + ']', payload);
-      }
+      console.debug(tag, payloadText);
     }
 
     function captureParameterDebugState(reason, documentName) {
@@ -837,6 +878,13 @@ if (!window.VWDCodeEditorPairs) {
       });
     });
 
+    function removeWavePanelEditor(overlay) {
+      // Detaching a focused input can leave WebKit's caret at the end of
+      // the scrollable list. Release it before removal, after commit/cancel.
+      if (overlay.parentNode === wavePanel && document.activeElement === overlay) overlay.blur();
+      overlay.remove();
+    }
+
     function finishInlineEditing() {
       inlineEditActive = false;
       if (waveParameterRefreshPending && parameterRefreshTimer === null) {
@@ -869,6 +917,15 @@ if (!window.VWDCodeEditorPairs) {
       const originalValue = String(initialValue == null ? '' : initialValue);
       element.__vwdHasPendingChange = () => String(element.value == null ? '' : element.value) !== originalValue;
       element.addEventListener('input', updateUndoRedoButtons);
+    }
+
+    function onInlineEditorBlur(overlay, commit) {
+      overlay.addEventListener('blur', (event) => {
+        // Firefox can blur the active field when another window gains focus.
+        // Only commit when focus actually leaves this editor within the page.
+        if (!event.relatedTarget && document.activeElement === overlay) return;
+        commit('blur');
+      });
     }
 
     function hasPendingInlineEditorChange() {
@@ -1065,10 +1122,7 @@ if (!window.VWDCodeEditorPairs) {
     }
 
     function getDebugLogText() {
-      const lines = vwdDebugLogEntries.map((entry) => {
-        const payload = entry.payloadText || '';
-        return entry.ts + ' [VWD][' + entry.category + ']' + (payload ? (' ' + payload) : '');
-      });
+      const lines = vwdDebugLogEntries;
       if (!lines.length) {
         return `VisualWaveDrom Debug Logs
 Session started: ${vwdDebugSessionStartedAt}
@@ -1081,30 +1135,30 @@ Total logs: ${lines.length}
 ${lines.join('\n')}`;
     }
 
-    function copyDebugLogsToClipboard() {
-      captureParameterDebugState('copy-logs');
+    async function copyDebugLogsToClipboard() {
+      const request = ++waveCopySequence;
+      const isCurrent = () => request === waveCopySequence;
       const btn = document.getElementById('btn-copy-debug-log');
-      const labelEl = btn && btn.querySelector('.btn-copy-label');
-      const originalLabel = labelEl ? labelEl.textContent : '复制调试日志';
+      const labelEl = btn?.querySelector('.btn-copy-label');
+      const reset = () => {
+        btn?.classList.remove('copied');
+        if (labelEl) labelEl.textContent = debugCopyLabel;
+      };
+      clearTimeout(debugCopyTimer);
+      reset();
+      captureParameterDebugState('copy-logs');
       const text = getDebugLogText();
-      copyTextWithFallback(text)
-        .then(() => {
-          setStatus(true, `调试日志已复制（${vwdDebugLogEntries.length} 条）`);
-          if (btn) {
-            btn.classList.add('copied');
-            if (labelEl) labelEl.textContent = '已复制';
-            setTimeout(() => {
-              btn.classList.remove('copied');
-              if (labelEl) labelEl.textContent = originalLabel;
-            }, 1500);
-          }
-        })
-        .catch(() => {
-          setStatus(false, '复制调试日志失败');
-          if (labelEl) {
-            labelEl.textContent = originalLabel;
-          }
-        });
+      const count = vwdDebugLogEntries.length;
+      try {
+        await copyTextWithFallback(text, isCurrent);
+        if (!isCurrent()) return;
+        setStatus(true, `调试日志已复制（${count} 条）`);
+        btn?.classList.add('copied');
+        if (labelEl) labelEl.textContent = '已复制';
+        debugCopyTimer = setTimeout(reset, 1500);
+      } catch (_error) {
+        if (isCurrent()) setStatus(false, '复制调试日志失败');
+      }
     }
 
     function vwdMark(label) {
@@ -1134,6 +1188,7 @@ ${lines.join('\n')}`;
     const WAVE_LIBRARY_PENDING_SAVE_KEY = 'vwd-wave-library-pending-save-v1';
     const SINGLE_WAVE_EXIT_PREFIX = 'vwd-single-wave-exit-v1:';
     const WAVE_EXIT_BODY_LIMIT = 60000;
+    const WAVE_INLINE_DRAFT_CHARS = 5 * 1024 * 1024;
     const WAVE_LIBRARY_LEGACY_RECOVERY_KEY = 'vwd-wave-library-legacy-recovery-v1';
     const PERSIST_DEBOUNCE_MS = 500;
     const SAVED_TAGS_PERSIST_DEBOUNCE_MS = 1200;
@@ -1142,7 +1197,9 @@ ${lines.join('\n')}`;
     const WAVE_PREVIEW_ROOT_MARGIN = '600px 0px';
     const WAVE_PREVIEW_MAX_RENDERED = 6;
     const WAVE_PREVIEW_COMPACT_CHARS = 4 * 1024 * 1024;
+    const WAVE_PREVIEW_OPEN_GRACE_MS = 800;
     const WAVE_PREVIEW_ROW_LIMIT = 360;
+    const WAVE_PREVIEW_SLICE_MS = 5;
     const WAVE_PREVIEW_LABEL_WIDTH = 140;
     const WAVE_META_CACHE_MAX_ENTRIES = 24;
     const WAVE_META_CACHE_MAX_SOURCE_CHARS = 4 * 1024 * 1024;
@@ -1150,7 +1207,7 @@ ${lines.join('\n')}`;
     const WAVE_PREVIEW_WORKER_PARSE_THRESHOLD = 50000;
     const WAVE_PREVIEW_CANVAS_CELL_THRESHOLD = BIG_WAVE_CELL_THRESHOLD;
     const WAVE_PREVIEW_CANVAS_COLUMN_THRESHOLD = 1500;
-    const WAVE_ANALYSIS_WORKER_URL = 'inc/visualwavedrom-worker.js?v=draft-encode-v1';
+    const WAVE_ANALYSIS_WORKER_URL = 'inc/visualwavedrom-worker.js?v=sample-window-v3';
     const WAVE_PATCH_WORKER_CHARS = 4 * 1024 * 1024;
     const DRAG_THRESHOLD = 5;
     let backBtnDrag = null;
@@ -1160,6 +1217,9 @@ ${lines.join('\n')}`;
     let savedTagByName = new Map();
     const waveDocumentMetaCache = new Map();
     const largeWaveCaptions = new WeakMap();
+    // Share only the verified text with library history, never its parsed sample arrays.
+    const nativeNumberDocuments = new WeakMap();
+    const validatedWaveWrites = new WeakMap();
     const waveRenderLabelIndexes = new WeakMap();
     const navDocumentTitleCache = new Map();
     const waveLibraryCardCache = new Map();
@@ -1272,9 +1332,11 @@ ${lines.join('\n')}`;
     const dirtyWaveDocumentNames = new Set();
     const deletedDocumentRevisions = new Map();
     const waveDocumentLoadPromises = new Map();
-    // Only a pristine, preview-only load may revert to its deferred summary.
-    // Edits replace the tag object, so this cannot match an updated draft.
+    const waveSyncReads = new Map();
+    // Edits replace the tag object. Only these exact reads can revert to a summary;
+    // recently opened charts stay resident alongside their cached previews.
     const previewDocumentSummaries = new WeakMap();
+    const openedDocumentSummaries = new WeakMap();
     const pendingWaveDocumentDeletes = new Map();
     let waveLibraryLoadGeneration = 0;
     let waveLibraryStructureDirty = false;
@@ -1290,17 +1352,23 @@ ${lines.join('\n')}`;
     let waveLibraryServerRecovery = null;
     let waveLibrarySaveErrorMessage = '';
     let applyingWaveLibraryBundle = false;
-    let pendingWaveCopyDocumentName = '';
-    let pendingWaveCopyButton = null;
+    let pendingWaveCopy = null;
     let pendingWaveCopyCompatibility = null;
+    // A delayed screenshot or clipboard retry must not overwrite a newer copy from another control.
+    let waveCopySequence = 0;
     let waveLibrarySyncChannel = null;
     let browserWaveSyncChannel = null;
     const scopeWindowOpenStates = new Map();
     const pendingScopeHistorySync = new WeakSet();
+    const comparisonPreviews = new WeakMap();
+    const comparisonDraftPreviews = new WeakMap();
+    let comparisonPreviewSequence = 0;
     const scopeWindowRefs = new Map();
+    const scopesWithoutBroadcast = new WeakSet();
     const scopeComparisonSubscriptions = new Map();
     let waveWindowCleanupTimer = 0;
     const scopeTransientStates = new Map();
+    let scopeDraftSequence = 0;
     const presenterWindowOpenStates = new Map();
     const presenterWindowRefs = new Map();
     const presenterSyncTimers = new Map();
@@ -1625,6 +1693,15 @@ ${lines.join('\n')}`;
       const prefix = getNavDocumentNumber(tag, parentNode);
       const title = getSavedTagTitle(tag);
       return prefix ? (prefix + ' ' + title) : title;
+    }
+
+    function setNavDocumentCaption(button, title) {
+      const prefix = button.dataset.documentNumber;
+      const displayName = prefix ? (prefix + ' ' + title) : title;
+      const caption = button.firstElementChild;
+      if (caption.textContent !== displayName) caption.textContent = displayName;
+      button.title = '打开波形图: ' + displayName;
+      navDocumentTitleCache.set(button.dataset.documentName, title);
     }
 
     function listScopeComparisonDocuments() {
@@ -2083,20 +2160,26 @@ ${lines.join('\n')}`;
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'nav-tree-document-label';
-        button.dataset.documentName = tag.name;
-        navDocumentTitleCache.set(tag.name, getSavedTagTitle(tag));
-        if (tag.name === selectedNavDocumentName) button.classList.add('active');
-        button.title = '打开波形图: ' + getNavDocumentDisplayName(tag, parentNode);
-        const caption = document.createElement('span');
-        caption.textContent = getNavDocumentDisplayName(tag, parentNode);
-        button.appendChild(caption);
+        button.dataset.documentName = documentName;
+        button.dataset.documentNumber = getNavDocumentNumber(tag, parentNode);
+        if (documentName === selectedNavDocumentName) button.classList.add('active');
+        button.appendChild(document.createElement('span'));
+        setNavDocumentCaption(button, getSavedTagTitle(tag));
         button.setAttribute('aria-keyshortcuts', (waveShortcutHint('copy') + waveShortcutHint('paste'))
           .replace(/[()]/g, '').replace(/ \/ /g, ' ').trim().replace(/Ctrl\+/g, 'Control+'));
-        bindNavDocumentDrag(button, tag.name);
+        // Tree buttons outlive loaded documents; capture only their stable IDs.
+        bindNavDocumentDrag(button, documentName);
         button.addEventListener('click', () => {
           if (Date.now() < navSuppressClickUntil) return;
-          openWaveDocumentForEditing(tag.name);
-          if (button.isConnected) button.focus({ preventScroll: true });
+          openWaveDocumentForEditing(documentName);
+          if (app.dataset.panel === 'nav-sidebar'
+              && (pendingWaveActivation?.name === documentName || editingWaveDocumentName === documentName)) {
+            // Returning focus to the compact toggle is not a user change of
+            // clipboard target. The next pointer or focus move resets it.
+            const keepClipboard = waveDocumentClipboardActive;
+            window.dispatchEvent(new Event('vwd-wave-document-selected'));
+            waveDocumentClipboardActive = keepClipboard;
+          } else if (button.isConnected) button.focus({ preventScroll: true });
         });
         const moveBtn = document.createElement('button');
         moveBtn.type = 'button';
@@ -2105,7 +2188,7 @@ ${lines.join('\n')}`;
         moveBtn.textContent = '↳';
         moveBtn.addEventListener('click', (event) => {
           event.stopPropagation();
-          moveNavDocument(tag.name, parentNode);
+          moveNavDocument(documentName, parentNode);
         });
         item.appendChild(button);
         item.appendChild(moveBtn);
@@ -2434,15 +2517,20 @@ ${lines.join('\n')}`;
     }
 
     async function copySelectedWaveDocument(documentName) {
-      const libraryId = currentWaveLibraryId;
+      const libraryUnchanged = captureWaveLibraryWriteTarget();
       try {
+        const pending = pendingHistoryForWave(documentName);
+        if (pending) {
+          setStatus(true, '正在等待撤销或重做完成，再复制波形图…');
+          await requireRestoredWave(pending);
+        }
         flushCodeMirrorToTextarea('copy-wave-document');
         let tag = getSavedTagByName(documentName);
         if (tag && tag.deferred) {
           setStatus(true, '正在读取要复制的波形图');
           tag = await ensureWaveDocumentLoaded(documentName);
         }
-        if (!tag || libraryId !== currentWaveLibraryId) return null;
+        if (!tag || !libraryUnchanged()) return null;
         if (documentName === editingWaveDocumentName) {
           if (!commitJsonWindowEdits('copy-wave-document')) return null;
           if (hasInvalidWaveDraft(tag)) {
@@ -2464,7 +2552,7 @@ ${lines.join('\n')}`;
         vwdDebugLog('wave-library', { phase: 'copy-document', documentName, contentLength: copy.content.length });
         return copy;
       } catch (error) {
-        setStatus(false, '复制波形图失败');
+        setStatus(false, '复制波形图失败：' + error.message);
         vwdDebugLog('wave-library', { phase: 'copy-document-error', message: String(error) });
         return null;
       }
@@ -2473,10 +2561,13 @@ ${lines.join('\n')}`;
     async function pasteCopiedWaveDocument(sourcePromise, targetId, afterName) {
       if (pastingWaveDocument) return;
       pastingWaveDocument = true;
-      const libraryId = currentWaveLibraryId;
+      const libraryUnchanged = captureWaveLibraryWriteTarget();
       try {
+        // Pasting opens the new card, which would cancel a pending restore
+        // even if the clipboard already contains a complete document.
+        if (waveHistoryRun) await requireRestoredWave(waveHistoryRun);
         const source = await sourcePromise;
-        if (libraryId !== currentWaveLibraryId) return;
+        if (!libraryUnchanged()) return;
         if (!source) {
           setStatus(false, '未复制有效波形图，请检查原图后重新复制');
           return;
@@ -2513,7 +2604,7 @@ ${lines.join('\n')}`;
         setStatus(true, '已粘贴独立波形图副本');
         vwdDebugLog('wave-library', { phase: 'paste-document', documentName, targetId, afterName });
       } catch (error) {
-        setStatus(false, '粘贴波形图失败');
+        setStatus(false, '粘贴波形图失败：' + error.message);
         vwdDebugLog('wave-library', { phase: 'paste-document-error', message: String(error) });
       } finally {
         pastingWaveDocument = false;
@@ -2784,17 +2875,26 @@ ${lines.join('\n')}`;
     function reindentWaveJson(text, compact) {
       if (compact) {
         // Spaces inside names and labels don't require rebuilding the document.
-        let start = 0, output = '';
+        let start = 0;
+        const parts = [], blocks = [];
         for (let i = 0; i < text.length;) {
           if (text[i] === '"') {
             i = findJsonStringEnd(text, i);
           } else if (text[i] <= ' ') {
-            output += text.slice(start, i);
+            if (i > start) parts.push(text.slice(start, i));
+            // Don't retain a tree of hundreds of thousands of tiny number strings.
+            if (parts.length >= 8192) {
+              blocks.push(parts.join(''));
+              parts.length = 0;
+            }
             do { i++; } while (i < text.length && text[i] <= ' ');
             start = i;
           } else i++;
         }
-        return start ? output + text.slice(start) : text;
+        if (!start) return text;
+        parts.push(text.slice(start));
+        blocks.push(parts.join(''));
+        return blocks.join('');
       }
       let output = '', previous = '', depth = 0;
       for (let i = 0; i < text.length;) {
@@ -2812,6 +2912,70 @@ ${lines.join('\n')}`;
         i = end;
       }
       return output;
+    }
+
+    function clearCompactEditPlan() {
+      if (compactEditPlan?.job != null) {
+        if (compactEditPlan.idle) cancelIdleCallback(compactEditPlan.job);
+        else clearTimeout(compactEditPlan.job);
+      }
+      compactEditPlan = null;
+    }
+
+    // The first cell edit compacts a wide, indented document. Only prepare the
+    // active editor, in small idle slices. A literal newline in valid JSON is
+    // always outside a string, even when a label contains escaped newlines.
+    function prepareCompactEdit(text, metrics) {
+      if (text.length < 1024 * 1024
+          || !(metrics?.maxWaveLength > JSON_WRAP_DISABLE_COLUMN_THRESHOLD)
+          || jsonDocumentSourceText !== text || compactEditPlan?.text === text
+          || compactEditorSources.get(jsonDocumentSource) === text || !text.slice(0, 4096).includes('\n')) return;
+      clearCompactEditPlan();
+      // On wave-dominated documents compactFirstRowsEdit scans the whitespace
+      // itself. Don't retain another 8M characters that it won't read. Sparse
+      // timelines have virtual cells, so their count isn't a text length.
+      if (text.length >= 2 * 1024 * 1024 && !metrics.sparseCount
+          && metrics.cellCount <= text.length && text.length - metrics.cellCount < JSON_LARGE_TEXT_THRESHOLD) return;
+      const idle = typeof requestIdleCallback === 'function' && typeof cancelIdleCallback === 'function';
+      const plan = { text, blocks: [], job: null, idle };
+      compactEditPlan = plan;
+      let start = 0, size = 0;
+      const schedule = () => {
+        plan.job = idle ? requestIdleCallback(prepare) : setTimeout(prepare, 16);
+      };
+      const prepare = deadline => {
+        plan.job = null;
+        if (plan !== compactEditPlan || jsonDocumentSourceText !== text) return;
+        const began = performance.now();
+        do {
+          const newline = text.indexOf('\n', start + 128 * 1024);
+          const end = newline < 0 ? text.length : newline + 1;
+          if (end - start > 512 * 1024) return;
+          const value = reindentWaveJson(text.slice(start, end), true);
+          size += value.length;
+          if (size > 8 * 1024 * 1024) return;
+          plan.blocks.push({ start, end, value });
+          start = end;
+          if (start === text.length) return;
+        } while (performance.now() - began < 4 && (!deadline || deadline.timeRemaining() > 2));
+        schedule();
+      };
+      schedule();
+    }
+
+    function compactEditFragment(text, start, end) {
+      const parts = [];
+      if (compactEditPlan?.text === text) {
+        for (const block of compactEditPlan.blocks) {
+          if (block.start < start) continue;
+          if (block.end > end) break;
+          if (start < block.start) parts.push(reindentWaveJson(text.slice(start, block.start), true));
+          parts.push(block.value);
+          start = block.end;
+        }
+      }
+      if (start < end) parts.push(reindentWaveJson(text.slice(start, end), true));
+      return parts.join('');
     }
 
     function formatJsonForDisplay(text) {
@@ -2837,15 +3001,22 @@ ${lines.join('\n')}`;
       return window.VisualWaveDromJsonBigData.createWaveEditCodec(texts, incomingNumbers, reservedValues);
     }
 
-    function serializeWaveDocumentSource(source, originalText, codec = JSON) {
+    function serializeWaveDocumentSource(source, originalText, codec = JSON, prepared) {
       const api = getJsonBigDataApi();
-      const metrics = api && source && typeof source === 'object'
+      const metrics = prepared?.metrics || (api && source && typeof source === 'object'
         ? api.measureSource(source)
-        : null;
+        : null);
       const compact = !!(metrics
         && Number(metrics.maxWaveLength) > JSON_WRAP_DISABLE_COLUMN_THRESHOLD);
-      const text = originalText == null ? codec.stringify(source, null, compact ? 0 : 2)
-        : reindentWaveJson(originalText, compact);
+      const text = prepared?.text ?? (originalText == null ? codec.stringify(source, null, compact ? 0 : 2)
+        : reindentWaveJson(originalText, compact));
+      // Native stringify only emits round-tripping numbers. Reindented text
+      // and lossless codecs can retain raw numeric literals and still need a scan.
+      if (originalText == null && codec === JSON && source && typeof source === 'object') {
+        jsonWindowProjections.set(source, { text, source, codec, literal: prepared?.literal,
+          literalRows: prepared?.literalRows, rowEnds: prepared?.rowEnds });
+        if (prepared?.text && compact) compactEditorSources.set(source, text);
+      }
       return {
         text,
         source: codec === JSON ? source : JSON.parse(text),
@@ -2868,6 +3039,7 @@ ${lines.join('\n')}`;
         return false;
       }
       const formatted = serialized.text;
+      if (serialized.compact) compactEditorSources.set(parsed, formatted);
       if (formatted === editor.value) {
         // The pending render can reuse this exact parse even when formatting was a no-op.
         if (opts.rebaseUndoSource && isWaveJsonObject(parsed)) {
@@ -3201,8 +3373,21 @@ ${lines.join('\n')}`;
     function getJsonWindowProjection(source, text) {
       const cached = jsonWindowProjections.get(source);
       if (cached && cached.text === text) return cached;
-      const codec = waveEditJson(text);
-      const projection = { text, source: codec === JSON ? source : codec.parse(text, true), codec };
+      const indexed = indexedWaveRows.get(source);
+      const rows = indexed?.text === text && indexed.exactRows;
+      // Protect sparse non-round-tripping numbers as one batch, including
+      // repeated rows. The read-only projection can share all other rows.
+      const input = rows ? '[' + Array.from(rows.values(), start =>
+        text.slice(start, indexed.ends.get(start))).join(',') + ']' : text;
+      const codec = waveEditJson(input);
+      let projected = source;
+      if (rows) {
+        const exact = codec.parse(input, true);
+        let i = 0;
+        const replace = row => Array.isArray(row) ? row.map(replace) : rows.has(row) ? exact[i++] : row;
+        projected = { ...source, signal: source.signal.map(replace) };
+      } else if (codec !== JSON) projected = codec.parse(text, true);
+      const projection = { text, source: projected, codec };
       jsonWindowProjections.set(source, projection);
       return projection;
     }
@@ -3334,6 +3519,7 @@ ${lines.join('\n')}`;
         const serialized = serializeWaveDocumentSource(merged.source, null, codec);
         const newText = serialized.text;
         if (newText !== editor.value) {
+          clearSourcePickState('json-window-edit');
           pushUndoBeforeChange(newText);
           jsonWindowViewDirty = false;
           applyEditorChange(newText, 0, 0, {
@@ -3437,6 +3623,18 @@ ${lines.join('\n')}`;
       vwdDebugLog('json-panel', { phase: 'fullscreen', enabled });
     }
 
+    function refreshPendingJsonView() {
+      if (!jsonDocumentViewNeedsRefresh || jsonWindowViewDirty || codeMirrorSyncPending
+          || app.classList.contains('json-panel-hidden')) return;
+      const current = jsonDocumentSourceText === editor.value;
+      refreshJsonDocumentView({
+        source: current ? jsonDocumentSource : null,
+        metrics: current ? jsonDocumentMetrics : null,
+        preserveCursor: true,
+        clearHistory: false
+      });
+    }
+
     function setJsonPanelHidden(hidden, persist) {
       const shouldHide = !!hidden;
       const opening = !shouldHide && persist && app.classList.contains('json-panel-hidden');
@@ -3453,14 +3651,7 @@ ${lines.join('\n')}`;
         const visibleBottom = Math.min(wave.bottom, wave.top + panel.height / 2);
         if (visibleBottom > panel.bottom) wavePanel.scrollTop += visibleBottom - panel.bottom;
       }
-      if (!shouldHide && jsonDocumentViewNeedsRefresh && !jsonWindowViewDirty) {
-        refreshJsonDocumentView({
-          source: jsonDocumentSourceText === editor.value ? jsonDocumentSource : null,
-          metrics: jsonDocumentSourceText === editor.value ? jsonDocumentMetrics : null,
-          preserveCursor: true,
-          clearHistory: false
-        });
-      }
+      if (!shouldHide) refreshPendingJsonView();
       if (opening) syncJsonWindowToWave();
       if (!shouldHide) updateCodeMirrorErrorMarker();
       if (!shouldHide && pendingWaveJsonSelection) {
@@ -3580,7 +3771,7 @@ ${lines.join('\n')}`;
         // a new JSON draft as a side effect of an earlier toolbar action.
         const current = scheduledFormatRevision === waveInteractionRevision
           && !jsonWindowViewDirty && !codeMirrorSyncPending;
-        const formatSucceeded = current && !editorHistoryBusy && formatEditorJson({
+        const formatSucceeded = current && !waveHistoryRun && formatEditorJson({
           skipUndo: true,
           skipFocus: true,
           rebaseUndoSource: true
@@ -3613,15 +3804,17 @@ ${lines.join('\n')}`;
       if (!readOnly && signalSourceMapCacheText === jsonText && signalSourceMapCache) {
         return signalSourceMapCache;
       }
-      const range = findTopLevelPropertyStart(jsonText, 'signal');
-      if (!range || jsonText[range.valueStart] !== '[') {
-        if (readOnly) return [];
-        signalSourceMapCacheText = jsonText;
-        signalSourceMapCache = [];
-        groupSourceMapCacheText = jsonText;
-        groupSourceMapCache = [];
-        return signalSourceMapCache;
+      // Selection can request the map before the next render. Reuse the
+      // edited rows even when JSON numbers still require a lossless codec.
+      if (!parsedSource && !readOnly && jsonDocumentSourceText === jsonText && indexedWaveRows.has(jsonDocumentSource)) {
+        parsedSource = jsonDocumentSource;
       }
+      // Imported rows can contain millions of samples. Skip their arrays only
+      // when the offsets belong to this exact source and serialized text.
+      const projection = jsonWindowProjections.get(parsedSource);
+      const indexed = indexedWaveRows.get(parsedSource);
+      const rowEnds = (projection?.text === jsonText ? projection.rowEnds : null)
+        || (indexed && indexed.text === jsonText ? indexed.ends : null);
       const map = [];
       const groups = [];
       const parsedRows = [];
@@ -3654,7 +3847,7 @@ ${lines.join('\n')}`;
 
       function parseValue(p, path, index) {
         if (jsonText[p] === '{') {
-          const end = findContainerEnd(jsonText, p);
+          const end = rowEnds?.get(p) ?? findContainerEnd(jsonText, p);
           try {
             const parsed = parsedRows[parsedIndex++];
             if (readOnly) {
@@ -3662,8 +3855,8 @@ ${lines.join('\n')}`;
               return end;
             }
             const signal = parsed ? { ...parsed } : JSON.parse(jsonText.slice(p, end));
-            // Keep editable row fields independent without copying long, read-only sample arrays.
-            if (parsed && Array.isArray(parsed.data)) signal.data = parsed.data.slice();
+            // Node picking mutates the row, not its labels. Share data until
+            // an edit creates a replacement array, including for offscreen rows.
             if (parsed?.scope && typeof parsed.scope === 'object') signal.scope = { ...parsed.scope };
             if (signal && typeof signal === 'object' && !Array.isArray(signal)) {
               const entry = { start: p, end, signal };
@@ -3699,14 +3892,22 @@ ${lines.join('\n')}`;
         return groupEnd;
       }
 
-      const listEnd = parseList(range.valueStart + 1, [], 0);
-      if (listEnd < 0) {
+      // JSON.parse renders the last signal property. Use the list end already
+      // found by the row scanner instead of walking the samples a second time.
+      let range = findTopLevelPropertyStart(jsonText, 'signal');
+      let duplicate = false;
+      while (range) {
+        const start = range.valueStart;
+        const end = jsonText[start] === '[' ? parseList(start + 1, [], 0) : findJsonValueEnd(jsonText, start);
+        range = end > 0 && findTopLevelPropertyStart(jsonText, 'signal', end);
+        if (end > 0 && !range) break;
         map.length = 0;
         groups.length = 0;
+        parsedIndex = nextGroupIndex = 0;
+        duplicate = true;
       }
       if (readOnly) return map;
-      // The scanner locates the first signal property, JSON.parse uses the last.
-      if (jsonText.length >= JSON_LARGE_TEXT_THRESHOLD && /"signal"|\\u/.test(jsonText.slice(listEnd))) {
+      if (duplicate && jsonText.length >= JSON_LARGE_TEXT_THRESHOLD) {
         for (const entry of map) entry.path = null;
       }
       signalSourceMapCacheText = jsonText;
@@ -3920,7 +4121,17 @@ ${lines.join('\n')}`;
       return m ? m[1] : '    ';
     }
 
+    function hasNativeWaveNumbers(text) {
+      const projection = jsonWindowProjections.get(jsonDocumentSource);
+      return projection?.text === text && projection.codec === JSON;
+    }
+
     function signalForWaveEdit(text, entry, incomingSlots) {
+      // Rendering has already checked this exact draft. Incoming raw numbers
+      // and structured labels still need their own lossless decoder.
+      if (hasNativeWaveNumbers(text) && !incomingSlots?.some(slot => slot.numeric || slot.labelJson)) {
+        return { signal: entry.signal, codec: JSON };
+      }
       const rowText = text.slice(entry.start, entry.end);
       const codec = incomingSlots
         ? wavePasteCodec(rowText, [{ dataSlots: incomingSlots }])
@@ -3928,18 +4139,14 @@ ${lines.join('\n')}`;
       return { signal: codec === JSON ? entry.signal : bindSampleLabelsForEdit(codec.parse(rowText), codec), codec };
     }
 
-    function formatSignalObject(sig, text, start, codec = JSON) {
+    function formatSignalObject(sig, text, start, compact, codec = JSON) {
       if (!sig || Object.keys(sig).length === 0) {
         return (getIndentAt(text, start) || '    ') + '{}';
       }
       const normalized = Object.assign({}, sig);
       if (normalized.name === undefined) normalized.name = '';
       if (normalized.wave === undefined) normalized.wave = '';
-      // A long signal already guarantees compact storage. Avoid an intermediate
-      // pretty-printed row that would force a second history patch on format.
-      if (typeof normalized.wave === 'string' && normalized.wave.length > JSON_WRAP_DISABLE_COLUMN_THRESHOLD) {
-        return codec.stringify(normalized);
-      }
+      if (compact) return codec.stringify(normalized);
       const indent = getIndentAt(text, start) || '    ';
       // Connections can extend beyond a short or empty signal. Editing cells must not resize node.
       return codec.stringify(normalized, null, 2)
@@ -3968,15 +4175,33 @@ ${lines.join('\n')}`;
       return i;
     }
 
-    function findTopLevelPropertyStart(text, key) {
+    function findTopLevelPropertyStart(text, key, afterValue = 0) {
       const source = String(text || '');
       const expectedKey = String(key || '');
+      // Looking for a document field must not walk millions of quoted samples.
+      // A row is a complete object: skipping it leaves the nesting depth unchanged.
+      const rows = source === signalSourceMapCacheText ? signalSourceMapCache : null;
+      // A later key can be escaped. Rule out both spellings before scanning
+      // a long suffix without row offsets (for example a row's data array).
+      if (afterValue && !rows && source.indexOf('"' + expectedKey + '"', afterValue) < 0
+          && source.indexOf('\\u', afterValue) < 0) return null;
+      let row = 0;
+      while (rows && row < rows.length && rows[row].start < afterValue) row++;
       const marker = /[{}\[\]"]/g;
-      let depth = 0;
+      marker.lastIndex = afterValue;
+      let depth = afterValue ? 1 : 0;
       while (marker.test(source)) {
         const keyStart = marker.lastIndex - 1;
         const ch = source[keyStart];
         if (ch !== '"') {
+          if (ch === '{' && keyStart === rows?.[row]?.start) {
+            marker.lastIndex = rows[row++].end;
+            continue;
+          }
+          if (!rows && depth === 1 && (ch === '[' || ch === '{')) {
+            marker.lastIndex = findContainerEnd(source, keyStart);
+            continue;
+          }
           depth += ch === '{' || ch === '[' ? 1 : -1;
           continue;
         }
@@ -4000,9 +4225,15 @@ ${lines.join('\n')}`;
 
     function findTopLevelPropertyValueRange(text, key) {
       const source = String(text || '');
-      const range = findTopLevelPropertyStart(source, key);
-      if (!range) return null;
-      return { ...range, valueEnd: findJsonValueEnd(source, range.valueStart) };
+      // Reads, inline edits and history patches must address the same value.
+      let result = null;
+      let range = findTopLevelPropertyStart(source, key);
+      while (range) {
+        const valueEnd = findJsonValueEnd(source, range.valueStart);
+        result = { ...range, valueEnd, duplicate: !!result };
+        range = findTopLevelPropertyStart(source, key, valueEnd);
+      }
+      return result;
     }
 
     function replaceTopLevelFieldInSource(text, key, newValue, codec = JSON) {
@@ -4237,6 +4468,16 @@ ${lines.join('\n')}`;
         && tag.content !== editor.value && !isValidWaveJsonText(editor.value);
     }
 
+    function pendingHistoryForWave(documentName) {
+      return documentName === editingWaveDocumentName ? waveHistoryRun : null;
+    }
+
+    async function requireRestoredWave(run) {
+      if (!await run.done || !run.isCurrent() || waveHistoryRun) {
+        throw new Error('撤销或重做未完成，请核对当前波形后重试');
+      }
+    }
+
     function prepareWaveViewDraft(documentName, reason) {
       if (documentName !== editingWaveDocumentName) return true;
       // Keyboard activation may precede both the pointer-leave handler and the
@@ -4280,15 +4521,18 @@ ${lines.join('\n')}`;
       if (current && current.content !== text && valid) {
         upsertSavedTag(editingWaveDocumentName, getCurrentStateSnapshot(), {
           skipListRefresh: true,
-          skipSort: true
+          skipSort: true,
+          // An import publishes its reconciled formulas separately. Ordinary
+          // edits must also refresh an open scope once the write is confirmed.
+          syncScopeHistory: !opts.importedRows && scopeWindowRefs.has(editingWaveDocumentName)
         });
         refreshWaveDocumentTitle(editingWaveDocumentName, false);
       }
     }
 
-    function debouncedPersistEditorJson(storedValidText) {
+    function debouncedPersistEditorJson(storedValidText, importedRows = false) {
       clearTimeout(persistTimer);
-      persistTimer = setTimeout(flushPersistEditorJson, PERSIST_DEBOUNCE_MS, { storedValidText, background: true });
+      persistTimer = setTimeout(flushPersistEditorJson, PERSIST_DEBOUNCE_MS, { storedValidText, background: true, importedRows });
     }
 
     function loadEditorJsonFromStorage() {
@@ -4328,14 +4572,23 @@ ${lines.join('\n')}`;
       // outside this JS context. CodeMirror may show only a slice of the JSON.
       let fullText = textarea.value;
       mirror.value = fullText;
+      function setValue(text, prepared) {
+        if (prepared && prepared.text === text && !prepared.attribute.ownerElement) {
+          const old = mirror.setAttributeNode(prepared.attribute);
+          if (old && fullText.length >= WAVE_PREVIEW_COMPACT_CHARS && typeof WeakRef === 'function') {
+            const parked = suspendedWaveFrame();
+            if (parked?.text === fullText) parked.mirrorAttribute = new WeakRef(old);
+          }
+        } else mirror.setAttribute('value', text);
+        fullText = text;
+        editorMirrorRevision++;
+      }
       Object.defineProperties(mirror, {
         value: {
           get() { return fullText; },
-          set(text) {
-            mirror.setAttribute('value', text);
-            fullText = text;
-          }
+          set: setValue
         },
+        setDocumentValue: { value: setValue },
         selectionStart: { writable: true, value: 0 },
         selectionEnd: { writable: true, value: 0 }
       });
@@ -4343,19 +4596,38 @@ ${lines.join('\n')}`;
       return mirror;
     }
 
-    function writeEditorMirror(text, waveStringEdit = false) {
+    // Textarea and CodeMirror count a line break as one character. Normalize
+    // source text before computing offsets, not just when writing the mirror.
+    function normalizeWaveEditorText(text) {
+      return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+    }
+
+    function spliceEditorText(text, start, end, replacement, flatten = false) {
+      if (USE_NATIVE_EDIT_SPLICE && editor.type === 'hidden' && text.length >= WAVE_PREVIEW_COMPACT_CHARS) {
+        // Use the validated source, never the DOM's possibly stale value.
+        // Both replaceData and the source map use UTF-16 offsets.
+        const buffer = document.createTextNode(text);
+        buffer.replaceData(start, end - start, replacement);
+        return buffer.data;
+      }
+      const before = text.slice(0, start), after = text.slice(end);
+      // Avoid materializing a chain of slices twice on Firefox row edits.
+      return flatten && text.length >= JSON_LARGE_TEXT_THRESHOLD
+        ? [before, replacement, after].join('') : before + replacement + after;
+    }
+
+    function writeEditorMirror(text, waveStringEdit = false, prepared) {
       if (editor.type === 'hidden') {
-        // Replacing only wave symbols cannot introduce CRs into a normalized mirror.
-        if (!waveStringEdit) {
-          if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
-          if (editor.value === text) return;
-        }
+        if (!waveStringEdit && editor.value === text) return;
         editor.selectionStart = editor.selectionEnd = text.length;
+        editor.setDocumentValue(text, prepared);
+        return;
       }
       editor.value = text;
     }
 
     function clearWaveSourceMaps() {
+      clearCompactEditPlan();
       pendingWaveJsonSelection = null;
       signalSourceMapCacheText = null;
       signalSourceMapCache = null;
@@ -4364,24 +4636,36 @@ ${lines.join('\n')}`;
     }
 
     function setEditorValue(value, options) {
-      const text = value == null ? '' : String(value);
       const opts = options || {};
+      const raw = value == null ? '' : String(value);
+      const text = opts.waveStringEdit || opts.normalized ? raw : normalizeWaveEditorText(raw);
+      // A replacement may reuse the same numeric group or edge index for another object.
+      if (opts.replaceDocument || opts.reconcileRows) clearSourcePickState('replace-document');
       if (opts.waveStringEdit || editor.value !== text) {
-        if (!isApplyingHistory) compactPendingEditorHistory(text);
+        if (groupPickActive) clearSelectedGroupState();
+        waveSelectionDrag?.interrupt();
+        waveDataFillDrag?.cancel();
+        if (opts.reconcileRows) reconcileWaveSelection(opts.source);
+        if (edgeLabelDragState) finishEdgeLabelDrag(null, true);
+        if (!isApplyingHistory) compactPendingEditorHistory(text, opts.waveStringEdit, opts.historyRows, opts.historyOperations, opts.waveRowRanges);
         waveInteractionRevision++;
         clearWaveSourceMaps();
         jsonDocumentSourceText = '';
         jsonDocumentSource = null;
       }
       cancelCodeMirrorSync();
-      writeEditorMirror(text, opts.waveStringEdit);
+      writeEditorMirror(text, opts.waveStringEdit, opts.preparedMirror);
       if (opts.source && typeof opts.source === 'object') {
         jsonDocumentSourceText = text;
         jsonDocumentSource = opts.source;
         jsonDocumentMetrics = opts.metrics || null;
       }
-      if (codeMirrorEditor
-          && !(opts.deferLargeRefresh && text.length >= JSON_LARGE_TEXT_THRESHOLD)) {
+      // A draft started before the next paint would otherwise overwrite the
+      // waveform edit with the previous full document or column window.
+      if (codeMirrorEditor && opts.deferLargeRefresh && text.length >= JSON_LARGE_TEXT_THRESHOLD
+          && !codeMirrorEditor.hasFocus()) {
+        jsonDocumentViewNeedsRefresh = true;
+      } else if (codeMirrorEditor) {
         refreshJsonDocumentView({
           preserveCursor: !!opts.preserveCursor,
           clearHistory: opts.clearCodeMirrorHistory !== false,
@@ -4463,10 +4747,18 @@ ${lines.join('\n')}`;
       const opts = options || {};
       setEditorValue(newText, {
         deferLargeRefresh: !opts.skipRender,
+        reconcileRows: opts.importedRows,
+        preparedMirror: opts.preparedMirror,
+        normalized: opts.normalized,
         waveStringEdit: opts.waveStringEdit,
+        historyRows: opts.historyRows,
+        historyOperations: opts.historyOperations,
+        waveRowRanges: opts.waveRowRanges,
         source: opts.source,
         metrics: opts.metrics
       });
+      // Queue the editor's canonical line endings, not the pre-normalized input.
+      newText = editor.value;
       setEditorHistoryBaseline(newText);
       // setEditorValue invalidates the previous row map. Locate the selection
       // afterwards so the next render can use the same map for hit testing.
@@ -4484,7 +4776,10 @@ ${lines.join('\n')}`;
         text: newText,
         ok: true,
         source: opts.source,
+        importFrame: opts.importFrame,
+        importedRows: opts.importedRows,
         editOffset: opts.editOffset,
+        waveRowRanges: opts.waveRowRanges,
         metrics: opts.metrics || null
       } : null;
       if (opts.skipRender) {
@@ -4500,7 +4795,7 @@ ${lines.join('\n')}`;
       // Recovery storage alone does not update the document shared with other windows.
       const stored = !opts.skipSyncPersist && newText.length < JSON_LARGE_TEXT_THRESHOLD
         && saveEditorJsonToStorage(newText);
-      debouncedPersistEditorJson(stored ? newText : undefined);
+      debouncedPersistEditorJson(stored ? newText : undefined, !!opts.importedRows);
     }
     function scheduleEditorUiRefresh() {
       clearTimeout(deferredEditorUiTimer);
@@ -4513,8 +4808,9 @@ ${lines.join('\n')}`;
       }, 800);
     }
 
-    function applyEdgeInsertTextFast(newText, selStart, selEnd, skipFocus) {
-      setEditorValue(newText);
+    function applyEdgeInsertTextFast(change, selStart, selEnd, skipFocus) {
+      const newText = change.text;
+      setEditorValue(newText, change);
       setEditorHistoryBaseline(newText);
       setEditorSelection(selStart, selEnd ?? selStart, !skipFocus);
       syncHscaleInputFromJson(newText);
@@ -4597,7 +4893,10 @@ ${lines.join('\n')}`;
       columnNumberBtn.classList.toggle('active', active);
       columnNumberBtn.setAttribute('aria-pressed', String(active));
       columnNumberBtn.title = titles[setting.mode] || titles.off;
-      if (columnNumberState) columnNumberState.textContent = stateLabels[setting.mode] || 'Off';
+      // Replacing an unchanged text node invalidates the toolbar layout
+      // just before the waveform captures the current scroll position.
+      const stateLabel = stateLabels[setting.mode] || 'Off';
+      if (columnNumberState && columnNumberState.textContent !== stateLabel) columnNumberState.textContent = stateLabel;
       return true;
     }
 
@@ -4679,7 +4978,13 @@ ${lines.join('\n')}`;
       }
     }
 
-    function removeBigWaveNavigator() {
+    function applyBigWaveLayout(host) {
+      if (host?.classList.contains('wave-document-canvas')) host.classList.add('vwd-big-wave-active');
+      // Set the frozen host before measuring text; adding it later restyles every SVG label.
+      waveContainer.classList.add('vwd-big-wave-window', 'vwd-frozen-label-host');
+    }
+
+    function removeBigWaveNavigator(replacementHost) {
       cancelBigWaveScrollFrame();
       if (bigWaveViewportState.resizeObserver) {
         bigWaveViewportState.resizeObserver.disconnect();
@@ -4689,10 +4994,11 @@ ${lines.join('\n')}`;
       const navigatorEl = bigWaveViewportState.navigator;
       const previousHost = bigWaveViewportState.navigatorCanvas;
       if (navigatorEl && navigatorEl.isConnected) navigatorEl.remove();
-      if (previousHost) previousHost.classList.remove('vwd-big-wave-active');
-      const currentHost = waveContainer.closest('.wave-document-canvas');
-      if (currentHost) currentHost.classList.remove('vwd-big-wave-active');
-      waveContainer.classList.remove('vwd-big-wave-window');
+      if (previousHost && previousHost !== replacementHost) previousHost.classList.remove('vwd-big-wave-active');
+      if (!replacementHost) {
+        waveContainer.closest('.wave-document-canvas')?.classList.remove('vwd-big-wave-active');
+        waveContainer.classList.remove('vwd-big-wave-window');
+      }
       bigWaveViewportState.navigator = null;
       bigWaveViewportState.navigatorCanvas = null;
       bigWaveViewportState.navigatorLeft = 0;
@@ -4717,60 +5023,133 @@ ${lines.join('\n')}`;
       }
     }
 
-    function calculateBigWaveWindowSize(source, totalColumns) {
+    // All rows share a source-column window, but not necessarily a pixel grid.
+    // Cache only the distinct spacings of the current immutable render source.
+    function waveColumnGrid(source) {
+      const current = bigWaveViewportState;
+      if (source === current.fullSource && current.window?.columnGrid) return current.window.columnGrid;
+      const unit = getWaveColumnWidth(getWaveUnitWidth(editor.value, source));
+      const grids = new Map();
+      let minWidth = Infinity;
+      for (const signal of flattenSignals(source?.signal)) {
+        const length = signalColumnCount(signal);
+        if (!length) continue;
+        const period = Number(signal.period);
+        const width = unit * (Number.isFinite(period) && period > 0 ? period : 1);
+        // WaveDrom measures phase in unscaled cycles, independently of period.
+        const phase = Number(signal.phase);
+        const offset = Number.isFinite(phase) ? phase * 2 * WAVE_UNIT_WIDTH : 0;
+        const key = width + ':' + offset;
+        const step = grids.get(key);
+        if (step) step.length = Math.max(step.length, length);
+        else grids.set(key, { width, offset, length });
+        minWidth = Math.min(minWidth, width);
+      }
+      return grids.size ? { steps: [...grids.values()], minWidth }
+        : { steps: [{ width: unit, offset: 0, length: Infinity }], minWidth: unit };
+    }
+
+    function calculateBigWaveWindowSize(grid, totalColumns, currentWidth) {
       const host = getBigWaveHost();
-      const measuredWidth = bigWaveViewportState.measuredHost === host
-        ? bigWaveViewportState.measuredHostWidth : (host && host.clientWidth);
+      const measuredWidth = currentWidth ?? (bigWaveViewportState.measuredHost === host
+        ? bigWaveViewportState.measuredHostWidth : (host && host.clientWidth));
       const hostWidth = Math.max(320, measuredWidth || 960);
-      const columnWidth = Math.max(1, getWaveColumnWidth(getWaveUnitWidth(editor.value, source)));
-      const visibleColumns = Math.ceil(Math.max(120, hostWidth - BIG_WAVE_WINDOW_PADDING_PX) / columnWidth);
+      const padding = Math.min(BIG_WAVE_WINDOW_PADDING_PX, 8 * grid.minWidth);
+      const visibleColumns = Math.ceil(Math.max(120, hostWidth - padding) / grid.minWidth);
       return Math.min(
         Math.max(1, totalColumns),
         Math.max(BIG_WAVE_MIN_WINDOW_COLUMNS, Math.min(BIG_WAVE_MAX_WINDOW_COLUMNS, visibleColumns + 8))
       );
     }
 
-    function prepareBigWaveRender(fullSource, suppliedMetrics) {
+    function rememberBigWaveColumn(column) {
+      const current = bigWaveViewportState.window;
+      if (current && Number.isInteger(column) && column >= 0 && column < current.totalColumns) {
+        current.focusColumn = column;
+      }
+    }
+
+    // Keep the left edge unless the last explicit target would disappear.
+    function fitBigWaveTarget(start, pageSize, totalColumns, column) {
+      if (!Number.isInteger(column) || column >= totalColumns || (column >= start && column < start + pageSize)) return start;
+      return Math.max(0, Math.min(totalColumns - pageSize, column - Math.floor(pageSize / 2)));
+    }
+
+    function planBigWaveWindow(fullSource, metrics, { currentWidth, documentKey = getBigWaveDocumentKey(), nativeView } = {}) {
+      const totalColumns = Math.max(0, Number(metrics && metrics.maxWaveLength) || 0);
+      const sparseNeedsWindow = metrics.sparseCount && totalColumns > BIG_WAVE_MAX_WINDOW_COLUMNS;
+      const documentChanged = bigWaveViewportState.documentKey !== documentKey;
+      const previous = documentChanged ? null : bigWaveViewportState.window;
+      const saved = documentChanged && bigWaveBookmarks.get(getSavedTagByName(documentKey));
+      // A one-cell delete/undo must not alternate between rendering a page
+      // and rendering thousands of cells. Retire the window once the chart fits.
+      const currentPage = previous || saved;
+      const needsWindow = totalColumns > BIG_WAVE_MIN_WINDOW_COLUMNS && (sparseNeedsWindow
+        || totalColumns >= BIG_WAVE_COLUMN_THRESHOLD || metrics.cellCount >= BIG_WAVE_CELL_THRESHOLD);
+      if (!needsWindow && !(currentPage && totalColumns > currentPage.pageSize)) return null;
+
+      const bookmark = nativeView || saved;
+      const columnGrid = waveColumnGrid(fullSource);
+      const size = calculateBigWaveWindowSize(columnGrid, totalColumns, currentWidth);
+      // Shorten the render buffer instead of shifting the last page left.
+      // Pin the last page through local edits, not through a much larger import.
+      const keepEnd = previous?.start > 0 && previous.start === previous.maxStart
+        && previous.start === bigWaveViewportState.start
+        && Math.abs(previous.totalColumns - totalColumns) <= previous.pageSize;
+      let pageSize = previous?.pageSize || bookmark?.pageSize || size;
+      // A scale or period edit can change the last page without resizing the host.
+      if (previous?.pageWidth && previous.columnGrid !== columnGrid) {
+        pageSize = Math.min(size, waveGridRange(columnGrid, 0, previous.pageWidth)?.pageSize || size);
+      }
+      // Reuse the last measured name gutter before drawing a resized document.
+      // The navigator checks the actual grid again after SVG layout.
+      const width = currentWidth ?? bigWaveViewportState.measuredHostWidth;
+      if (documentChanged && bookmark?.pageWidth && bookmark.hostWidth && width > 0 && width !== bookmark.hostWidth) {
+        const pageWidth = Math.max(1, bookmark.pageWidth + width - bookmark.hostWidth);
+        pageSize = Math.min(size, waveGridRange(columnGrid, 0, pageWidth)?.pageSize || 1);
+      }
+      const maxStart = Math.max(0, totalColumns - pageSize);
+      const restoreEnd = keepEnd || bookmark?.atEnd;
+      const focusColumn = documentChanged ? bookmark?.focusColumn : previous?.focusColumn;
+      const requested = documentChanged ? bookmark?.start || 0 : bigWaveViewportState.start;
+      let start = restoreEnd ? maxStart : Math.max(0, Math.min(maxStart, requested));
+      if (documentChanged) start = fitBigWaveTarget(start, pageSize, totalColumns, focusColumn);
+      return { documentKey, documentChanged, restoreEnd, focusColumn,
+        columnGrid, totalColumns, start, size: Math.min(size, totalColumns - start) };
+    }
+
+    function prepareBigWaveRender(fullSource, suppliedMetrics, importFrame, nativeView) {
       const api = getBigWaveApi();
       if (!api || !fullSource || typeof fullSource !== 'object') {
         resetBigWaveViewport('module-unavailable');
         return { window: null, metrics: suppliedMetrics || null };
       }
       const metrics = suppliedMetrics || api.measureSource(fullSource);
-      const totalColumns = Math.max(0, Number(metrics && metrics.maxWaveLength) || 0);
-      const sparseNeedsWindow = metrics.sparseCount && totalColumns > BIG_WAVE_MAX_WINDOW_COLUMNS;
-      if ((!sparseNeedsWindow && totalColumns < BIG_WAVE_COLUMN_THRESHOLD
-          && Number(metrics.cellCount || 0) < BIG_WAVE_CELL_THRESHOLD)
-          || totalColumns <= BIG_WAVE_MIN_WINDOW_COLUMNS) {
+      const plan = planBigWaveWindow(fullSource, metrics, { nativeView });
+      if (!plan) {
         resetBigWaveViewport('below-threshold');
         return { window: null, metrics };
       }
-
-      const documentKey = getBigWaveDocumentKey();
-      const documentChanged = bigWaveViewportState.documentKey !== documentKey;
-      const size = calculateBigWaveWindowSize(fullSource, totalColumns);
+      const { documentKey, documentChanged, restoreEnd, totalColumns, start, size } = plan;
       if (documentChanged) {
-        bigWaveViewportState.start = 0;
         bigWaveViewportState.wheelStart = null;
         bigWaveViewportState.pendingStart = -1;
         bigWaveViewportState.pendingReason = '';
       }
-      // The render buffer can extend beyond the visible page. At the end of
-      // the document shorten that buffer instead of shifting the last page left.
-      const pageSize = bigWaveViewportState.window?.pageSize || size;
-      const maxStart = Math.max(0, totalColumns - pageSize);
-      bigWaveViewportState.start = Math.max(0, Math.min(maxStart, bigWaveViewportState.start));
       bigWaveViewportState.enabled = true;
       bigWaveViewportState.documentKey = documentKey;
       bigWaveViewportState.fullSource = fullSource;
       bigWaveViewportState.metrics = metrics;
-      bigWaveViewportState.size = Math.min(size, totalColumns - bigWaveViewportState.start);
-      bigWaveViewportState.window = api.createRenderWindow(fullSource, {
-        start: bigWaveViewportState.start,
-        size: bigWaveViewportState.size,
-        metrics
-      });
+      bigWaveViewportState.size = size;
+      bigWaveViewportState.window = importFrame?.plan?.start === start && importFrame.plan.size === size
+        ? importFrame.window : api.createRenderWindow(fullSource, { start, size, metrics });
       bigWaveViewportState.start = bigWaveViewportState.window.start;
+      bigWaveViewportState.window.columnGrid = plan.columnGrid;
+      if (Number.isInteger(plan.focusColumn) && plan.focusColumn < totalColumns) {
+        bigWaveViewportState.window.focusColumn = plan.focusColumn;
+        if (documentChanged) bigWaveViewportState.window.restoreFocus = true;
+      }
+      if (restoreEnd) bigWaveViewportState.window.restoreEnd = true;
       vwdDebugLog('big-wave', {
         phase: 'window-prepared',
         documentKey,
@@ -4797,15 +5176,21 @@ ${lines.join('\n')}`;
       const start = Math.max(0, Math.min(windowMeta.maxStart, Number.isFinite(startOverride)
         ? startOverride
         : getBigWaveTargetStart()));
-      const end = Math.min(windowMeta.totalColumns, start + windowMeta.visibleCount);
+      let visible = windowMeta.visibleCount;
+      if (windowMeta.pageWidth && windowMeta.columnGrid.steps.length > 1 && start > 0) {
+        visible = waveGridRange(windowMeta.columnGrid, 0, windowMeta.pageWidth, start)?.end ?? visible;
+      }
+      const end = Math.min(windowMeta.totalColumns, start + visible);
+      getWavePreviewScroller(waveContainer)?.__vwdFrozenLabelController?.panCaptions(start, windowMeta.maxStart);
       const readout = navigatorEl.querySelector('.vwd-big-wave-range');
       if (readout) {
-        readout.textContent = '第 ' + (start + 1) + '-' + end + ' / ' + windowMeta.totalColumns + ' 列';
+        const label = '第 ' + (start + 1) + '-' + end + ' / ' + windowMeta.totalColumns + ' 列';
+        if (readout.textContent !== label) readout.textContent = label;
       }
       const previous = navigatorEl.querySelector('[data-big-wave-action="previous"]');
       const next = navigatorEl.querySelector('[data-big-wave-action="next"]');
-      if (previous) previous.disabled = start <= 0;
-      if (next) next.disabled = start >= windowMeta.maxStart;
+      if (previous && previous.disabled !== (start <= 0)) previous.disabled = start <= 0;
+      if (next && next.disabled !== (start >= windowMeta.maxStart)) next.disabled = start >= windowMeta.maxStart;
     }
 
     function bigWaveScrollExtent(scroller) {
@@ -4813,17 +5198,17 @@ ${lines.join('\n')}`;
       return Math.max(0, scroller.scrollLeftMax ?? (scroller.scrollWidth - scroller.clientWidth));
     }
 
-    function syncBigWaveNavigatorScroll(navigatorEl) {
+    function syncBigWaveNavigatorScroll(navigatorEl, explicitStart) {
       if (!navigatorEl || bigWaveViewportState.navigator !== navigatorEl || !bigWaveViewportState.window) return;
       const scroller = navigatorEl.querySelector('.vwd-big-wave-scroll');
       if (!scroller || !scroller.isConnected) return;
       const maxScroll = bigWaveScrollExtent(scroller);
       // A native scroll can move the thumb before its event is dispatched.
       // Don't replace that newer position with the previous render's target.
-      if (maxScroll === bigWaveViewportState.navigatorMaxScroll
+      if (explicitStart === undefined && maxScroll === bigWaveViewportState.navigatorMaxScroll
           && scroller.scrollLeft !== bigWaveViewportState.navigatorLeft) return;
       bigWaveViewportState.navigatorMaxScroll = maxScroll;
-      const targetStart = getBigWaveTargetStart();
+      const targetStart = explicitStart ?? getBigWaveTargetStart();
       const ratio = bigWaveViewportState.window.maxStart > 0
         ? targetStart / bigWaveViewportState.window.maxStart
         : 0;
@@ -4874,6 +5259,7 @@ ${lines.join('\n')}`;
       if (!scheduleBigWaveViewportStart(targetStart, 'jump-to-column', true) && jsonWindowViewDirty) {
         return false;
       }
+      rememberBigWaveColumn(columnIndex);
       setStatus(
         true,
         safeColumn === requestedColumn
@@ -4895,6 +5281,10 @@ ${lines.join('\n')}`;
       // The render buffer has substituted parameter values and display-only
       // fields. Never use it as the source for an editable JSON window.
       const text = editor.value;
+      // The pending frame reads the latest start. Replacing its analysis after
+      // clearing lastRenderedWaveText would turn a burst of page moves into a full redraw.
+      if (renderWaveformRaf !== null && scheduledRenderAnalysis?.viewportOnly
+          && scheduledRenderAnalysis.text === text && scheduledRenderAnalysis.source === jsonDocumentSource) return;
       const analysis = jsonDocumentSource && jsonDocumentSourceText === text ? {
         text,
         ok: true,
@@ -4922,11 +5312,16 @@ ${lines.join('\n')}`;
       }
       const maxStart = bigWaveViewportState.window.maxStart;
       const start = Math.max(0, Math.min(maxStart, Math.round(Number(nextStart) || 0)));
+      // A jump supersedes any undelivered scroll, even for the same page.
+      // Move the thumb now so a subsequent drag still wins before redraw.
+      if (immediate) syncBigWaveNavigatorScroll(bigWaveViewportState.navigator, start);
       if (start === getBigWaveTargetStart()) return false;
 
       bigWaveViewportState.pendingStart = start;
       bigWaveViewportState.pendingReason = reason || '';
-      updateBigWaveNavigatorReadout(start);
+      // The wheel frame updates the range with the chart. Writing it here
+      // would force layout when that frame first reads the card bounds.
+      if (reason !== 'horizontal-wheel') updateBigWaveNavigatorReadout(start);
       const applyStart = function () {
         bigWaveViewportState.scrollFrame = null;
         if (!bigWaveViewportState.enabled || bigWaveViewportState.pendingStart < 0) return;
@@ -4943,7 +5338,14 @@ ${lines.join('\n')}`;
           syncBigWaveNavigatorScroll(bigWaveViewportState.navigator);
           return;
         }
-        if (requestedStart === bigWaveViewportState.start) return;
+        if (requestedStart === bigWaveViewportState.start) {
+          if (requestedReason === 'horizontal-wheel') updateBigWaveNavigatorReadout();
+          syncBigWaveNavigatorScroll(bigWaveViewportState.navigator);
+          return;
+        }
+        if (scrolling || requestedReason === 'previous-window' || requestedReason === 'next-window') {
+          delete bigWaveViewportState.window.focusColumn;
+        }
         bigWaveViewportState.start = requestedStart;
         vwdDebugLog('big-wave', {
           phase: 'window-change',
@@ -4979,8 +5381,13 @@ ${lines.join('\n')}`;
       if (!navigatorEl || !navigatorEl.isConnected) return;
       const canvas = waveContainer.closest('.wave-document-canvas');
       const previousCanvas = bigWaveViewportState.navigatorCanvas;
-      if (previousCanvas && previousCanvas !== canvas) {
-        previousCanvas.classList.remove('vwd-big-wave-active');
+      if (previousCanvas !== canvas) {
+        previousCanvas?.classList.remove('vwd-big-wave-active');
+        // Reparenting resets scrollLeft, not a user drag in the new chart.
+        bigWaveViewportState.navigatorMaxScroll = null;
+        const input = navigatorEl.querySelector('.vwd-big-wave-jump-input');
+        input.value = '';
+        input.classList.remove('invalid', 'range-adjusted');
       }
       if (canvas) {
         canvas.classList.add('vwd-big-wave-active');
@@ -4995,30 +5402,59 @@ ${lines.join('\n')}`;
       bigWaveViewportState.navigatorCanvas = canvas || null;
     }
 
-    function measureWaveViewport(host, svg, source) {
-      const draw = svg?.querySelector('[id^="wavelane_draw_"]');
-      const matrix = draw?.getScreenCTM();
-      if (!host || !matrix || !(matrix.a > 0) || !host.clientWidth) return null;
-      const width = getWaveColumnWidth(getWaveUnitWidth(editor.value, source)) * matrix.a;
+    function getWaveViewportEdges(host, svg) {
       const left = host.getBoundingClientRect().left + host.clientLeft;
-      const frozen = svg.__vwdFrozenLabelController?.overlay;
-      const visibleLeft = frozen ? Math.max(left, frozen.getBoundingClientRect().right) : left;
       const right = left + host.clientWidth;
+      const frozen = svg.__vwdFrozenLabelController;
+      if (!frozen?.overlay) return { left, right };
+      // A native scroll can move the SVG one frame before the frozen names.
+      const scroll = Math.max(0, host.scrollLeft);
+      const pending = scroll - (frozen.lastTranslateX ?? scroll);
+      return { left: Math.max(left, frozen.overlay.getBoundingClientRect().right + pending), right };
+    }
+
+    function visibleWaveDragX(clientX, host, svg) {
+      const { left, right } = getWaveViewportEdges(host, svg);
+      if (right <= left) return null;
+      // Keep the raw pointer for auto-scroll, but never target the offscreen buffer.
+      return Math.max(left + 0.001, Math.min(right - 0.001, clientX));
+    }
+
+    function waveGridRange(grid, left, right, columnOffset = 0) {
+      let start = Infinity, end = 0, pageSize = Infinity;
+      for (const { width, offset, length } of grid.steps) {
+        const first = Math.max(0, Math.floor((left + offset + 0.001) / width));
+        const last = Math.min(length - columnOffset, Math.ceil((right + offset - 0.001) / width));
+        if (last <= first) continue;
+        const full = Math.floor((right + offset + 0.001) / width);
+        // Capture the union including partial cells, but never page past
+        // a column that has not yet been fully shown on the widest lane.
+        start = Math.min(start, first);
+        end = Math.max(end, last);
+        pageSize = Math.min(pageSize, Math.max(1, full - first));
+      }
+      return end ? { start, end, pageSize, pageWidth: start === 0 ? right : 0 } : null;
+    }
+
+    function measureWaveViewport(host, svg, source, columnOffset = 0, nativeAnchor = false) {
+      const draw = svg?.querySelector('[id^="wavelane_draw_"]');
+      const matrix = draw?.parentElement?.getScreenCTM();
+      if (!host || !matrix || !(matrix.a > 0) || !host.clientWidth) return null;
+      const { left: visibleLeft, right } = getWaveViewportEdges(host, svg);
       if (right <= Math.max(matrix.e, visibleLeft)) return null;
-      // Include partial cells in screenshots, but don't skip them when paging.
-      const start = Math.max(0, Math.floor((visibleLeft - matrix.e + 0.001) / width));
-      const end = Math.ceil((right - matrix.e - 0.001) / width);
-      const pageSize = Math.max(1, Math.floor((right - matrix.e + 0.001) / width) - start);
-      return { start, end, pageSize };
+      // The space between the name and the grid can expose a sliver of the
+      // preceding cell. It belongs in a screenshot, not in a scroll bookmark.
+      const left = nativeAnchor ? host.scrollLeft : visibleLeft - matrix.e;
+      return waveGridRange(waveColumnGrid(source), left / matrix.a, (right - matrix.e) / matrix.a, columnOffset);
     }
 
     function measureBigWavePage() {
       const viewport = measureWaveViewport(getWavePreviewScroller(waveContainer),
         waveContainer.querySelector('svg'), bigWaveViewportState.fullSource);
-      const capacity = calculateBigWaveWindowSize(bigWaveViewportState.fullSource, bigWaveViewportState.window.totalColumns);
+      const capacity = calculateBigWaveWindowSize(bigWaveViewportState.window.columnGrid, bigWaveViewportState.window.totalColumns);
       const pageSize = Math.min(capacity, viewport?.pageSize || capacity);
       const visibleCount = Math.min(capacity, viewport?.end || capacity);
-      return { pageSize, visibleCount, capacity };
+      return { pageSize, visibleCount, capacity, pageWidth: viewport?.pageWidth };
     }
 
     function renderBigWaveNavigator(previousPage) {
@@ -5031,15 +5467,11 @@ ${lines.join('\n')}`;
       const navigatorHost = host && host.classList.contains('wave-document-canvas')
         ? host.parentElement
         : host;
-      if (host && host.classList.contains('wave-document-canvas')) {
-        host.classList.add('vwd-big-wave-active');
-      }
-      waveContainer.classList.add('vwd-big-wave-window');
-
       // A column-only move keeps the same SVG bounds. Re-measure on resize.
       const page = previousPage?.pageSize && previousPage.hostWidth === bigWaveViewportState.measuredHostWidth
         ? previousPage : measureBigWavePage();
       windowMeta.hostWidth = bigWaveViewportState.measuredHostWidth;
+      windowMeta.pageWidth = page.pageWidth;
       windowMeta.pageSize = page.pageSize;
       windowMeta.visibleCount = page.visibleCount;
       windowMeta.maxStart = Math.max(windowMeta.start, windowMeta.totalColumns - page.pageSize);
@@ -5049,11 +5481,7 @@ ${lines.join('\n')}`;
         || !navigatorEl.isConnected
         || navigatorEl.parentElement !== navigatorHost;
       if (needsNavigator) {
-        removeBigWaveNavigator();
-        if (host && host.classList.contains('wave-document-canvas')) {
-          host.classList.add('vwd-big-wave-active');
-        }
-        waveContainer.classList.add('vwd-big-wave-window');
+        removeBigWaveNavigator(host);
 
         navigatorEl = document.createElement('div');
         navigatorEl.className = 'vwd-big-wave-navigator';
@@ -5177,13 +5605,18 @@ ${lines.join('\n')}`;
 
       const crossing = navigatorEl.querySelector('.vwd-big-wave-crossing');
       if (crossing) {
-        crossing.textContent = windowMeta.crossingEdges.length
+        const message = windowMeta.crossingEdges.length
           ? ('跨窗口连接 ' + windowMeta.crossingEdges.length)
           : '';
+        if (crossing.textContent !== message) crossing.textContent = message;
       }
       const jumpInput = navigatorEl.querySelector('.vwd-big-wave-jump-input');
       const totalText = String(windowMeta.totalColumns);
       if (jumpInput && jumpInput.getAttribute('aria-valuemax') !== totalText) {
+        if (document.activeElement !== jumpInput && Number(jumpInput.value) > windowMeta.totalColumns) {
+          jumpInput.value = totalText;
+          jumpInput.classList.add('range-adjusted');
+        }
         jumpInput.setAttribute('aria-valuemin', '1');
         jumpInput.setAttribute('aria-valuemax', totalText);
         jumpInput.style.setProperty('--vwd-column-digits', totalText.length + 'ch');
@@ -5193,8 +5626,20 @@ ${lines.join('\n')}`;
       const virtualWidth = Math.min(8000000, Math.max(640, windowMeta.totalColumns * 4));
       if (spacer) spacer.style.width = virtualWidth + 'px';
       if (scroller) {
-        scroller.setAttribute('aria-valuemax', String(windowMeta.maxStart));
-        scroller.setAttribute('aria-valuenow', String(bigWaveViewportState.start));
+        const max = String(windowMeta.maxStart), now = String(bigWaveViewportState.start);
+        if (scroller.getAttribute('aria-valuemax') !== max) scroller.setAttribute('aria-valuemax', max);
+        if (scroller.getAttribute('aria-valuenow') !== now) scroller.setAttribute('aria-valuenow', now);
+      }
+      // A restored document or renamed lane may leave different space for columns.
+      const endStart = windowMeta.totalColumns - page.pageSize;
+      if (windowMeta.restoreFocus || windowMeta.restoreEnd || windowMeta.start > endStart) {
+        let target = windowMeta.restoreEnd ? endStart : Math.min(windowMeta.start, endStart);
+        if (windowMeta.restoreFocus) target = fitBigWaveTarget(target, page.pageSize, windowMeta.totalColumns, windowMeta.focusColumn);
+        delete windowMeta.restoreFocus;
+        delete windowMeta.restoreEnd;
+        if (target !== windowMeta.start && bigWaveViewportState.pendingStart < 0) {
+          scheduleBigWaveViewportStart(target, 'restore-window');
+        }
       }
       updateBigWaveNavigatorReadout();
 
@@ -5240,10 +5685,16 @@ ${lines.join('\n')}`;
           if (Number.isInteger(editingColumn) && editingColumn >= current.start && editingColumn < current.end) {
             nextStart = Math.max(0, Math.min(maxStart, editingColumn,
               Math.max(nextStart, editingColumn - next.pageSize + 1)));
+          } else {
+            nextStart = fitBigWaveTarget(nextStart, next.pageSize, current.totalColumns, current.focusColumn);
           }
           const nextSize = Math.min(next.capacity, current.totalColumns - nextStart);
+          current.pageWidth = next.pageWidth;
           current.pageSize = next.pageSize;
           if (nextSize === current.size && nextStart === current.start) {
+            // A bookmark restores the gutter from hostWidth - pageWidth,
+            // including resizes smaller than a column.
+            current.hostWidth = currentWidth;
             current.visibleCount = next.visibleCount;
             current.maxStart = maxStart;
             scroller.setAttribute('aria-valuemax', String(maxStart));
@@ -5372,19 +5823,21 @@ ${lines.join('\n')}`;
       step.insertText = detachHistoryText(step.insertText);
     }
 
-    function createTextHistoryPatch(sourceContent, targetContent) {
+    function createTextHistoryPatch(sourceContent, targetContent, changedRow = null) {
       const source = String(sourceContent == null ? '' : sourceContent);
       const target = String(targetContent == null ? '' : targetContent);
-      let start = 0;
-      const commonLength = Math.min(source.length, target.length);
+      // An already compact single-row edit splices exactly one object. The
+      // shared prefix and suffix outside that object need no second scan.
+      let start = changedRow?.start ?? 0;
+      let targetEnd = changedRow?.end ?? target.length;
+      let sourceEnd = targetEnd + source.length - target.length;
+      const commonLength = Math.min(sourceEnd, targetEnd);
       // Let the engine compare equal blocks of large signals; locate the first
       // difference within the remaining block exactly, including UTF-16 offsets.
       const block = 16384;
       while (start + block <= commonLength
           && source.slice(start, start + block) === target.slice(start, start + block)) start += block;
       while (start < commonLength && source.charCodeAt(start) === target.charCodeAt(start)) start += 1;
-      let sourceEnd = source.length;
-      let targetEnd = target.length;
       while (sourceEnd - start >= block && targetEnd - start >= block
           && source.slice(sourceEnd - block, sourceEnd) === target.slice(targetEnd - block, targetEnd)) {
         sourceEnd -= block;
@@ -5406,7 +5859,29 @@ ${lines.join('\n')}`;
       };
     }
 
-    function createEditorHistoryEntry(targetContent, sourceContent, sequence, reason, contextKey = editorHistoryContextKey) {
+    // Keep only the format decisions for this exact snapshot, not its parsed
+    // rows. A draft with unverified or non-round-tripping numbers still scans.
+    function rememberHistoryFormat(entry, target) {
+      if (target.length >= JSON_LARGE_TEXT_THRESHOLD
+          && jsonDocumentSource && sameWaveText(jsonDocumentSourceText, target)) {
+        // WeakRef keeps its target alive until this job ends. Borrow at most
+        // one rendered revision per frame, even in a long synchronous macro.
+        if (!historySourcePending && target.length >= WAVE_PREVIEW_COMPACT_CHARS
+            && typeof jsonDocumentSource === 'object' && typeof WeakRef === 'function') {
+          editorHistorySources.set(entry, new WeakRef(jsonDocumentSource));
+          historySourcePending = true;
+          requestAnimationFrame(() => { historySourcePending = false; });
+        }
+        if (compactEditorSources.get(jsonDocumentSource) === target) entry.compact = true;
+        const projection = jsonWindowProjections.get(jsonDocumentSource);
+        if (projection?.codec === JSON && projection.text === target) {
+          entry.nativeNumbers = true;
+          entry.literal = projection.literal;
+        }
+      }
+    }
+
+    function createEditorHistoryEntry(targetContent, sourceContent, sequence, reason, contextKey = editorHistoryContextKey, preparedPatch = null) {
       const target = String(targetContent == null ? '' : targetContent);
       const entry = {
         content: target,
@@ -5414,10 +5889,12 @@ ${lines.join('\n')}`;
         sequence: Number.isFinite(sequence) ? sequence : nextHistorySequence(),
         reason: reason || 'editor-change'
       };
-      if (sourceContent != null) entry.sourceCheck = editorHistorySourceCheck(sourceContent, contextKey);
+      rememberHistoryFormat(entry, target);
+      // The caller supplying a patch also handles its potentially deferred check.
+      if (sourceContent != null && !preparedPatch) entry.sourceCheck = editorHistorySourceCheck(sourceContent, contextKey);
       if (sourceContent == null || (reason === 'wave-import'
           && Math.max(target.length, sourceContent.length) >= JSON_LARGE_TEXT_THRESHOLD)) return entry;
-      const patch = createTextHistoryPatch(sourceContent, target);
+      const patch = preparedPatch || createTextHistoryPatch(sourceContent, target);
       const patchSize = patch.deleteText.length + patch.insertText.length + 96;
       if (patchSize >= target.length) return entry;
       detachHistoryStep(patch);
@@ -5434,6 +5911,8 @@ ${lines.join('\n')}`;
         if (bytes === undefined) {
           bytes = patch.steps.reduce((size, step) => size + 48
             + 2 * (step.deleteText.length + step.insertText.length), 96);
+          if (patch.connectionFields) bytes += 160 * patch.connectionFields.length;
+          if (patch.waveRowRanges) bytes += 128 * patch.waveRowRanges[0].length;
           editorHistoryPatchWeights.set(patch, bytes);
         }
         return bytes;
@@ -5457,18 +5936,76 @@ ${lines.join('\n')}`;
         stack.reduce((total, entry) => total + editorHistoryBytes(entry), bytes), 0);
     }
 
-    function editorHistorySourceCheck(text, contextKey = editorHistoryContextKey) {
+    function hashHistoryBlock(value, index, end, hash) {
+      for (; index < end; index++) hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+      return hash;
+    }
+
+    function editorHistorySourceCheck(text, contextKey = editorHistoryContextKey, progress = null) {
       const value = String(text);
       const track = contextKey === editorHistoryContextKey && value.length >= JSON_LARGE_TEXT_THRESHOLD;
-      const previous = track && historyCheckpoints;
-      if (previous && previous.text === value) return previous.check;
-      // Resume the original whole-text check only after exact prefix comparisons.
-      // Once any block differs the entire remaining suffix must be checked again.
+      const previous = track && !progress && historyCheckpoints;
+      if (previous && sameWaveText(previous.text, value)) return previous.check;
       const block = 65536;
-      const hashes = track ? new Uint32Array(Math.floor(value.length / block)) : null;
-      let hash = 2166136261;
-      let index = 0;
-      if (previous) {
+      // On very large charts a running check makes a first-row edit rescan every
+      // later row. Check blocks independently, in order, including the partial tail.
+      // These guards are local to the current editor session.
+      const independent = 16 * 1024 * 1024;
+      if (value.length >= independent) {
+        const hashes = progress?.hashes || new Uint32Array(Math.ceil(value.length / block));
+        let i = progress?.blockIndex || 0;
+        let end = hashes.length;
+        if (progress) {
+          progress.hashes = hashes;
+          if (progress.prefixHashes && progress.baseLength >= independent && !progress.blockIndex) {
+            i = Math.floor(progress.prefix / block);
+            if (progress.unchangedTail != null) {
+              // Only an exact, equal-length patch leaves the suffix on the same boundaries.
+              hashes.set(progress.prefixHashes);
+              progress.blockEnd = Math.ceil(progress.unchangedTail / block);
+            } else hashes.set(progress.prefixHashes.subarray(0, i));
+          }
+          end = progress.blockEnd ?? end;
+        }
+        for (; i < end; i++) {
+          const part = value.slice(i * block, (i + 1) * block);
+          hashes[i] = hashHistoryBlock(part, 0, part.length, 2166136261);
+          if (progress && i + 1 < end && performance.now() >= progress.deadline) {
+            progress.blockIndex = i + 1;
+            return null;
+          }
+        }
+        const combine = blocks => {
+          let combined = 2166136261;
+          for (const hash of blocks) combined = Math.imul(combined ^ hash, 16777619);
+          return value.length + ':blocks:' + (combined >>> 0);
+        };
+        const check = combine(hashes);
+        // Undo the small block changes on a copy, leaving the newest checkpoint intact.
+        if (progress?.earlier?.length) {
+          const prior = hashes.slice();
+          for (let k = progress.earlier.length - 1; k >= 0; k--) {
+            const step = progress.earlier[k];
+            prior.set(step.oldHashes, step.first);
+            step.check = combine(prior);
+          }
+        }
+        if (track && (!progress || editor.value === value)) historyCheckpoints = { text: value, hashes, check };
+        return check;
+      }
+      // The smaller, rolling format can only reuse an identical prefix.
+      const hashes = progress?.hashes || (track ? new Uint32Array(Math.floor(value.length / block)) : null);
+      let index = progress?.index || 0;
+      if (progress && !progress.hashes) {
+        progress.hashes = hashes;
+        if (progress.prefixHashes && progress.baseLength < independent) {
+          const first = Math.floor(progress.prefix / block);
+          hashes.set(progress.prefixHashes.subarray(0, first));
+          index = first * block;
+        }
+      }
+      let hash = index ? hashes[index / block - 1] : 2166136261;
+      if (previous && previous.text.length < independent) {
         const count = Math.min(hashes.length, previous.hashes.length);
         for (let i = 0; i < count; i++) {
           if (previous.text.slice(index, index + block) !== value.slice(index, index + block)) break;
@@ -5478,12 +6015,151 @@ ${lines.join('\n')}`;
       }
       while (index < value.length) {
         const end = Math.min(index + block, value.length);
-        for (; index < end; index++) hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+        hash = hashHistoryBlock(value, index, end, hash);
+        index = end;
         if (hashes && index % block === 0) hashes[index / block - 1] = hash;
+        if (progress && index < value.length && performance.now() >= progress.deadline) {
+          progress.index = index;
+          return null;
+        }
       }
       const check = value.length + ':' + (hash >>> 0);
-      if (track) historyCheckpoints = { text: value, hashes, check };
+      if (track && (!progress || editor.value === value)) historyCheckpoints = { text: value, hashes, check };
       return check;
+    }
+
+    // A cell edit already compared the unchanged prefix while constructing its
+    // reverse patch. Resume from that exact boundary, keeping just one job.
+    function scheduleHistoryCheck(entry, text, prefix, previousText, patch = null) {
+      // Consecutive replacements and their inverses can share an unfinished
+      // scan. A different document or a length change still seals it first.
+      if (pendingHistoryCheck?.extend(entry, text, previousText, patch)) return;
+      pendingHistoryCheck?.finish();
+      const block = 65536;
+      const progress = { prefix, baseLength: previousText.length };
+      if (patch && patch.start === prefix && text.length === previousText.length
+          && patch.deleteText.length === patch.insertText.length) {
+        progress.unchangedTail = prefix + patch.deleteText.length;
+      }
+      // An unused checkpoint would force the next undo to finish a full
+      // scan synchronously instead of sharing the in-flight check.
+      if ((prefix >= block || progress.unchangedTail != null) && historyCheckpoints?.text === previousText) {
+        progress.prefixHashes = historyCheckpoints.hashes;
+      }
+      const earlier = progress.earlier = [];
+      const job = { entry, earlier, timer: null, finish: () => run(true), extend, matches, relay, transition: null };
+      // Formatting and verified row batches can touch distant parts of the
+      // document. Keep at most one adjacent version while the scan finishes;
+      // an immediate redo can rejoin that same scan.
+      function relay(item, inverse, source, target) {
+        if (earlier.length >= 64 || !matches(item, source)) return false;
+        if (!job.transition) {
+          if (historyCheckpoints && sameWaveText(historyCheckpoints.text, target)) {
+            // The previous scan finished between undo and redo. Keep its
+            // results, not an additional copy of the restored string.
+            historyCheckpoints.text = target;
+            inverse.sourceCheck = historyCheckpoints.check;
+            return true;
+          }
+          const limit = 48 * 1024 * 1024;
+          if (target.length === text.length && !item.operationPatch?.waveRowRanges) return false;
+          if (Math.max(text.length, target.length) > limit) return false;
+          job.transition = { entry: inverse, text: target, previousText: text };
+        } else {
+          if (job.transition.entry !== item || !sameWaveText(text, target)) return false;
+          earlier.push({ entry, first: 0, oldHashes: new Uint32Array(0) });
+          entry = job.entry = inverse;
+          text = target;
+          // discardEditorHistory releases the transition after the restore commits.
+        }
+        watch(inverse);
+        return true;
+      }
+      function matches(item, source) {
+        if (job !== pendingHistoryCheck || item.historyDiscarded || item.contextKey !== editorHistoryContextKey
+            || text.length < 16 * 1024 * 1024 || progress.prefixHashes) return false;
+        if (job.transition) return item === job.transition.entry && sameWaveText(job.transition.text, source);
+        if (!sameWaveText(source, text)) return false;
+        if (item === entry) return true;
+        // The current immutable text proves every untouched block. For an
+        // earlier state compare the first saved value of each changed block.
+        const from = earlier.findIndex(step => step.entry === item);
+        if (from < 0) return false;
+        const seen = new Set();
+        for (let k = from; k < earlier.length; k++) {
+          const { first, oldHashes } = earlier[k];
+          for (let j = 0; j < oldHashes.length; j++) {
+            const i = first + j;
+            if (seen.has(i)) continue;
+            const start = i * block, stop = Math.min(start + block, text.length);
+            if ((hashHistoryBlock(text, start, stop, 2166136261) >>> 0) !== oldHashes[j]) return false;
+            seen.add(i);
+          }
+        }
+        return true;
+      }
+      function extend(nextEntry, next, previous, change) {
+        if (!change || job.transition || progress.prefixHashes
+            || earlier.length >= 64 || entry.contextKey !== nextEntry.contextKey
+            || text.length < 16 * 1024 * 1024 || next.length !== text.length
+            || change.deleteText.length !== change.insertText.length || change.deleteText.length > block
+            || !sameWaveText(previous, text)) return false;
+        // Keep only the newest text. For each prior version retain at most two
+        // old hashes, including a possible change straddling a block boundary.
+        const first = Math.floor(change.start / block);
+        const end = Math.ceil((change.start + change.deleteText.length) / block);
+        const oldHashes = new Uint32Array(end - first);
+        for (let i = first; i < end; i++) {
+          const start = i * block, stop = Math.min(start + block, text.length);
+          if (i < progress.blockIndex) {
+            oldHashes[i - first] = progress.hashes[i];
+            progress.hashes[i] = hashHistoryBlock(next, start, stop, 2166136261);
+          } else oldHashes[i - first] = hashHistoryBlock(text, start, stop, 2166136261);
+        }
+        earlier.push({ entry, first, oldHashes });
+        entry = job.entry = nextEntry;
+        text = next;
+        watch(entry);
+        return true;
+      }
+      const resolve = (item, check) => {
+        if (!item.historyDiscarded) Object.defineProperty(item, 'sourceCheck',
+          { configurable: true, enumerable: true, writable: true, value: check });
+      };
+      const run = (immediate = false) => {
+        if (pendingHistoryCheck !== job) return;
+        if (immediate) clearTimeout(job.timer);
+        progress.deadline = immediate ? Infinity : performance.now() + 3;
+        const check = editorHistorySourceCheck(text, entry.contextKey, progress);
+        if (check === null) {
+          job.timer = setTimeout(run, 0);
+          return;
+        }
+        pendingHistoryCheck = null;
+        for (const step of earlier) resolve(step.entry, step.check);
+        resolve(entry, check);
+        const next = job.transition;
+        if (next && !next.entry.historyDiscarded) {
+          if (immediate) resolve(next.entry, editorHistorySourceCheck(next.text, next.entry.contextKey));
+          else {
+            // Available only until the adjacent version finishes or the
+            // editor changes. Do not put the full text on a history entry.
+            if (entry.contextKey === editorHistoryContextKey && editor.value === next.text) {
+              historyCheckpoints = { text, hashes: progress.hashes, check };
+            }
+            scheduleHistoryCheck(next.entry, next.text, 0, '');
+          }
+        }
+        return check;
+      };
+      // Reading the guard directly still finalizes the original immutable text.
+      function watch(item) {
+        Object.defineProperty(item, 'sourceCheck', { configurable: true, enumerable: true,
+          get() { job.finish(); return item.sourceCheck; } });
+      }
+      watch(entry);
+      pendingHistoryCheck = job;
+      job.timer = setTimeout(run, 0);
     }
 
     function waveHistoryKey(documentName) {
@@ -5509,16 +6185,25 @@ ${lines.join('\n')}`;
       editorHistoryContextKey = key;
       historyCheckpoints = null;
       editorHistoryContextRevision += 1;
+      cancelWaveHistoryRead(true);
       pendingEditorHistoryEntry = null;
       vwdDebugLog('history', { phase: 'document-context', documentName, libraryId,
         undoDepth: undoStack.length, redoDepth: redoStack.length });
     }
 
     function discardEditorHistory(entries) {
+      const job = pendingHistoryCheck;
       entries.forEach((entry) => {
+        if (job && Object.getOwnPropertyDescriptor(entry, 'sourceCheck')?.get) delete entry.sourceCheck;
         entry.historyDiscarded = true;
         if (entry.archive) void editorUndoArchive.remove(entry.archive).catch(() => {});
       });
+      if (job?.transition?.entry.historyDiscarded) job.transition = null;
+      if (job?.entry.historyDiscarded && !job.transition && job.earlier.every(step => step.entry.historyDiscarded)) {
+        clearTimeout(job.timer);
+        pendingHistoryCheck = null;
+        if (historyCheckpoints && !sameWaveText(historyCheckpoints.text, editor.value)) historyCheckpoints = null;
+      }
     }
 
     function clearEditorRedoHistory(stack = redoStack) {
@@ -5535,8 +6220,10 @@ ${lines.join('\n')}`;
       waveLibraryRedoStack = [];
       editorHistoryContextKey = '';
       historyCheckpoints = null;
+      waveTextProbe = -1;
       editorHistoryLibraryId = String(currentWaveLibraryId || '');
       editorHistoryContextRevision += 1;
+      cancelWaveHistoryRead(true);
       pendingEditorHistoryEntry = null;
       lastEditorHistoryWarning = '';
     }
@@ -5551,52 +6238,69 @@ ${lines.join('\n')}`;
     }
 
     function updateEditorHistoryUsage(dialog, bytes) {
-      const mib = value => (value / EDITOR_HISTORY_MIB).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const mib = value => (value / EDITOR_HISTORY_MIB).toLocaleString(undefined, { maximumFractionDigits: 2 });
       const excess = bytes - editorHistoryLimit;
-      dialog.querySelector('#undo-cache-usage').textContent = '已用 ' + mib(bytes) + ' / ' + mib(editorHistoryLimit) + ' MiB'
-        + (excess > 0 ? '。已超上限，请提高上限或删除最旧的记录。' : '');
-      dialog.querySelector('#undo-cache-trim').hidden = excess <= 0;
+      const over = excess >= EDITOR_HISTORY_MIB ? mib(excess) + ' MiB'
+        : excess >= 1024 ? (excess / 1024).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' KiB'
+        : excess + ' B';
+      dialog.querySelector('#undo-cache-usage').textContent = editorHistorySync && excess > 0
+        ? '正在核算撤销缓存占用…'
+        : '已用 ' + mib(bytes) + ' / ' + mib(editorHistoryLimit) + ' MiB'
+        + (excess > 0 ? '，已超上限 ' + over + '。请提高上限或删除最旧的记录。' : '');
+      dialog.querySelector('#undo-cache-trim').hidden = editorHistorySync || excess <= 0;
     }
 
     function trimEditorHistory() {
       if (pageExitStateFlushed) return;
       if (editorHistorySync) { editorHistorySyncAgain = true; return; }
       editorHistorySync = true;
+      const dialog = document.getElementById('undo-cache-dialog');
+      if (dialog.open) updateEditorHistoryUsage(dialog, editorHistoryUsage());
       setTimeout(async () => {
         try {
           if (pageExitStateFlushed) return;
-          const dialog = document.getElementById('undo-cache-dialog');
-          const bytes = editorHistoryUsage();
-          if (dialog.open) updateEditorHistoryUsage(dialog, bytes);
-          if (bytes > editorHistoryLimit) {
-            const warning = bytes + ':' + editorHistoryLimit;
-            if (warning !== lastEditorHistoryWarning) {
-              lastEditorHistoryWarning = warning;
-              openEditorHistorySettings();
-            }
-            return;
-          }
-          lastEditorHistoryWarning = '';
           const entries = allEditorHistoryStacks().flat();
           let memory = entries.reduce((total, entry) => total + (entry.archive ? 0 : editorHistoryBytes(entry)), 0);
+          let stored = 0;
+          const ready = [];
           for (const entry of entries) {
-            if (entry.historyDiscarded || entry.archive || typeof entry.content !== 'string'
-                || entry === pendingEditorHistoryEntry) continue;
-            const weight = editorHistoryBytes(entry);
-            if (weight < JSON_LARGE_TEXT_THRESHOLD && memory <= EDITOR_HISTORY_MEMORY_BYTES) continue;
-            const content = entry.content;
-            const archive = await editorUndoArchive.write(content, editorHistoryLimit,
-              () => editorHistoryLimit - editorHistoryUsage() + weight - 96);
+            if (pageExitStateFlushed) return;
+            if (entry.historyDiscarded || entry === pendingEditorHistoryEntry) continue;
+            // Count the packed snapshot, not its temporary UTF-16 source. Keep a
+            // readable copy in memory until there is room to persist it.
+            if (!entry.archive && typeof entry.content === 'string') {
+              const weight = editorHistoryBytes(entry);
+              if (weight < JSON_LARGE_TEXT_THRESHOLD && memory <= EDITOR_HISTORY_MEMORY_BYTES) continue;
+              const content = entry.content;
+              const packed = await editorUndoArchive.pack(content);
+              if (entry.historyDiscarded || entry.content !== content || pageExitStateFlushed) continue;
+              entry.archive = packed;
+              delete entry.content;
+              memory -= weight;
+            }
+            if (entry.archive?.blob) ready.push(entry);
+            else if (entry.archive) stored += editorHistoryBytes(entry);
+          }
+          // An unavailable disk must not stop later snapshots being packed.
+          for (const entry of ready) {
+            if (pageExitStateFlushed) return;
+            const packed = entry.archive;
+            if (entry.historyDiscarded || stored + packed.bytes + 96 > editorHistoryLimit) continue;
+            // Avoid writing and immediately reading back the latest toolbar
+            // snapshot on each undo/redo. Its inverse keeps the same sequence;
+            // the next edit ages it out. editorHistoryUsage still counts it.
+            if (entry.reason === 'toolbar-change' && entry.sequence === historySequence
+                && packed.gzip && packed.bytes + 96 <= 2 * EDITOR_HISTORY_MIB) continue;
+            const archive = await editorUndoArchive.write(packed, editorHistoryLimit,
+              () => editorHistoryLimit - stored - 96);
             if (!archive) continue;
-            if (entry.historyDiscarded || entry.content !== content || editorHistoryUsage() - weight + archive.bytes + 96 > editorHistoryLimit) {
+            if (pageExitStateFlushed || entry.historyDiscarded || entry.archive !== packed || stored + archive.bytes + 96 > editorHistoryLimit) {
               void editorUndoArchive.remove(archive).catch(() => {});
               continue;
             }
             entry.archive = archive;
-            delete entry.content;
-            memory -= weight;
+            stored += archive.bytes + 96;
           }
-          if (dialog.open) updateEditorHistoryUsage(dialog, editorHistoryUsage());
         } catch (error) {
           setStatus(false, '撤销记录暂留内存：无法写入缓存，请检查“设置 → 缓存管理”中的磁盘空间');
           vwdDebugLog('history', { phase: 'archive-write-error', message: error.message });
@@ -5605,6 +6309,14 @@ ${lines.join('\n')}`;
           if (editorHistorySyncAgain) {
             editorHistorySyncAgain = false;
             trimEditorHistory();
+          } else if (!pageExitStateFlushed) {
+            const bytes = editorHistoryUsage();
+            if (dialog.open) updateEditorHistoryUsage(dialog, bytes);
+            // Undo/redo replaces an entry with its inverse. Small differences
+            // in compressed size shouldn't reopen the same quota warning.
+            const warning = bytes > editorHistoryLimit ? historySequence + ':' + editorHistoryLimit : '';
+            if (warning && warning !== lastEditorHistoryWarning) openEditorHistorySettings();
+            lastEditorHistoryWarning = warning;
           }
         }
       }, 0);
@@ -5621,12 +6333,13 @@ ${lines.join('\n')}`;
         try { localStorage.setItem(EDITOR_HISTORY_LIMIT_KEY, String(limit.valueAsNumber)); }
         catch (_error) { /* The current window still uses the new limit. */ }
         const bytes = editorHistoryUsage();
-        lastEditorHistoryWarning = bytes + ':' + editorHistoryLimit;
+        lastEditorHistoryWarning = bytes > editorHistoryLimit ? historySequence + ':' + editorHistoryLimit : '';
         if (bytes <= editorHistoryLimit) dialog.close();
         else updateEditorHistoryUsage(dialog, bytes);
         trimEditorHistory();
       });
       document.getElementById('undo-cache-trim').addEventListener('click', () => {
+        if (editorHistorySync) return;
         let bytes = editorHistoryUsage();
         const stacks = allEditorHistoryStacks();
         while (bytes > editorHistoryLimit) {
@@ -5645,43 +6358,76 @@ ${lines.join('\n')}`;
       });
     }
 
-    function createOperationHistoryEntry(operations, finalLength, initialContent, sequence, reason) {
+    function verifiedHistoryOperations(operations, finalContent, initialContent) {
       const api = getJsonBigDataApi();
       if (!api || !operations.length) return null;
-      const patch = api.createReverseOperationPatch(operations, finalLength, initialContent.length);
-      if (api.applyOperationPatch(editor.value, patch) !== initialContent) {
+      const patch = api.createReverseOperationPatch(operations, finalContent.length, initialContent.length);
+      if (api.applyOperationPatch(finalContent, patch, initialContent) !== initialContent) return null;
+      patch.steps.forEach(detachHistoryStep);
+      return patch;
+    }
+
+    function createOperationHistoryEntry(operations, finalContent, initialContent, sequence, reason) {
+      const patch = verifiedHistoryOperations(operations, finalContent, initialContent);
+      if (!patch) {
         vwdDebugLog('history', { phase: 'operation-patch-fallback', reason });
         return null;
       }
-      patch.steps.forEach(detachHistoryStep);
       return {
         operationPatch: patch,
         contextKey: editorHistoryContextKey,
-        sourceCheck: editorHistorySourceCheck(editor.value),
+        sourceCheck: editorHistorySourceCheck(finalContent),
         sequence: Number.isFinite(sequence) ? sequence : nextHistorySequence(),
         reason: reason || 'direct-json-interval'
       };
     }
 
-    function getEditorHistoryContent(entry, sourceContent) {
-      if (entry && entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) return null;
+    // The index, projection and compact text belong to an existing parsed
+    // revision. Never store a full document in a patch or trust a cache hit.
+    function liveHistoryText(entry) {
+      const source = editorHistorySources.get(entry)?.deref();
+      if (!source) return;
+      return compactEditorSources.get(source) || jsonWindowProjections.get(source)?.text
+        || indexedWaveRows.get(source)?.text;
+    }
+
+    function getEditorHistoryContent(entry, sourceContent, runningCheck = null) {
+      const matched = runningCheck?.matches(entry, sourceContent);
+      if (!matched) {
+        runningCheck?.finish();
+        if (entry && entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) return null;
+      }
       if (entry && typeof entry === 'object' && entry.operationPatch) {
         const api = getJsonBigDataApi();
-        return api ? api.applyOperationPatch(sourceContent, entry.operationPatch) : null;
+        // Validate each patch against the still-live return text instead of joining another full document.
+        const expected = matched ? runningCheck.transition?.previousText : undefined;
+        const patch = entry.operationPatch;
+        if (!api) return null;
+        if (!patch.waveRowRanges || expected !== undefined) return api.applyOperationPatch(sourceContent, patch, expected);
+        const cached = liveHistoryText(entry);
+        if (cached && cached.length === patch.targetLength
+            && api.applyOperationPatch(sourceContent, patch, cached) === cached) return cached;
+        const restored = api.applyOperationPatch(sourceContent, patch);
+        return USE_NATIVE_EDIT_SPLICE && editor.type === 'hidden' && restored?.length >= WAVE_PREVIEW_COMPACT_CHARS
+          ? document.createTextNode(restored).data : restored;
       }
       if (entry && typeof entry === 'object' && entry.patch) {
         const source = String(sourceContent == null ? '' : sourceContent);
         const patch = entry.patch;
-        if (source.length !== patch.sourceLength) return null;
+        if (source.length !== patch.sourceLength || typeof patch.deleteText !== 'string' || typeof patch.insertText !== 'string'
+            || !Number.isSafeInteger(patch.start) || patch.start < 0
+            || patch.start + patch.deleteText.length > source.length) return null;
         const beforeStart = Math.max(0, patch.start - String(patch.beforeContext || '').length);
         if (source.slice(beforeStart, patch.start) !== String(patch.beforeContext || '')) return null;
         if (source.slice(patch.start, patch.start + patch.deleteText.length) !== patch.deleteText) return null;
         const afterStart = patch.start + patch.deleteText.length;
         if (source.slice(afterStart, afterStart + String(patch.afterContext || '').length)
             !== String(patch.afterContext || '')) return null;
-        const target = source.slice(0, patch.start)
-          + patch.insertText
-          + source.slice(patch.start + patch.deleteText.length);
+        const cached = liveHistoryText(entry);
+        if (cached && cached.length === patch.targetLength && cached.startsWith(patch.insertText, patch.start)
+            && source.slice(0, patch.start) === cached.slice(0, patch.start)
+            && source.slice(afterStart) === cached.slice(patch.start + patch.insertText.length)) return cached;
+        const target = spliceEditorText(source, patch.start, afterStart, patch.insertText);
         if (target.length !== patch.targetLength) return null;
         return target;
       }
@@ -5691,6 +6437,12 @@ ${lines.join('\n')}`;
     }
 
     function replaceEditorHistoryEntryContent(entry, replacement) {
+      // Reformatting rebases the source, not the immutable restore target.
+      if (replacement.compact) entry.compact = true;
+      if (replacement.nativeNumbers) {
+        entry.nativeNumbers = true;
+        entry.literal = replacement.literal;
+      }
       delete entry.content;
       delete entry.patch;
       delete entry.operationPatch;
@@ -5701,17 +6453,45 @@ ${lines.join('\n')}`;
     }
 
     function createInverseEditorHistoryEntry(entry, sourceContent, targetContent) {
+      if (!entry.operationPatch && targetContent.length >= 2 * 1024 * 1024) {
+        // Reuse a verified patch in reverse. If only a snapshot was retained,
+        // keep the ordinary patch-vs-snapshot size decision for its inverse.
+        const patch = entry.patch;
+        const diff = !patch && entry.reason !== 'wave-import'
+          ? createTextHistoryPatch(targetContent, sourceContent) : null;
+        const inverse = createEditorHistoryEntry(sourceContent, diff ? targetContent : null,
+          getHistorySequence(entry), entry.reason, editorHistoryContextKey, diff);
+        if (patch && (patch.metadataRanges || patch.deleteText.length + patch.insertText.length + 96 < sourceContent.length)) {
+          delete inverse.content;
+          inverse.patch = { ...patch, sourceLength: patch.targetLength, targetLength: patch.sourceLength,
+            deleteText: patch.insertText, insertText: patch.deleteText };
+          if (patch.metadataRanges) inverse.patch.metadataRanges = patch.metadataRanges.slice().reverse();
+        }
+        scheduleHistoryCheck(inverse, targetContent, patch?.start ?? diff?.start ?? 0, sourceContent, patch || diff);
+        return inverse;
+      }
       if (entry && entry.operationPatch) {
         const api = getJsonBigDataApi();
         const inverse = api && api.invertOperationPatch(entry.operationPatch);
         if (inverse) {
-          return {
+          if (entry.operationPatch.waveRowRanges) inverse.waveRowRanges = entry.operationPatch.waveRowRanges.slice().reverse();
+          if (entry.operationPatch.connectionFields) {
+            inverse.connectionFields = entry.operationPatch.connectionFields.map(({ key, row, before, after }) =>
+              ({ key, row, before: after, after: before }));
+          }
+          const reverse = {
             operationPatch: inverse,
             contextKey: editorHistoryContextKey,
-            sourceCheck: editorHistorySourceCheck(targetContent),
             sequence: getHistorySequence(entry),
             reason: entry.reason || 'editor-change'
           };
+          rememberHistoryFormat(reverse, sourceContent);
+          if (targetContent.length >= 2 * 1024 * 1024) {
+            if (!pendingHistoryCheck?.relay(entry, reverse, sourceContent, targetContent)) {
+              scheduleHistoryCheck(reverse, targetContent, 0, sourceContent);
+            }
+          } else reverse.sourceCheck = editorHistorySourceCheck(targetContent);
+          return reverse;
         }
       }
       return createEditorHistoryEntry(
@@ -5769,17 +6549,101 @@ ${lines.join('\n')}`;
       return true;
     }
 
-    function compactPendingEditorHistory(sourceContent) {
+    // A small paste can change both "wave" and a far-away label. One span
+    // would also store all the intervening samples. Split at the wave field,
+    // then accept only small operations that restore the exact original text.
+    function appendWaveRowOperations(operations, original, updated, offset) {
+      let size = 0;
+      const before = findTopLevelPropertyValueRange(original, 'wave');
+      const after = findTopLevelPropertyValueRange(updated, 'wave');
+      let left = 0, right = 0;
+      const append = (end, nextEnd) => {
+        const part = createTextHistoryPatch(updated.slice(right, nextEnd), original.slice(left, end));
+        if (part.deleteText || part.insertText) {
+          operations.push({ start: offset + right + part.start,
+            removed: part.insertText, inserted: part.deleteText });
+          size += part.deleteText.length + part.insertText.length + 48;
+        }
+        left = end;
+        right = nextEnd;
+      };
+      if (before && after) {
+        append(before.valueStart, after.valueStart);
+        append(before.valueEnd, after.valueEnd);
+      }
+      append(original.length, updated.length);
+      return size;
+    }
+
+    function waveRowHistoryPatch(previous, text, rows) {
+      const operations = [];
+      let delta = 0;
+      let size = 0;
+      let lastEnd = 0;
+      for (const [row, updated] of rows) {
+        if (row.start < lastEnd || row.end <= row.start || row.end > previous.length) return null;
+        lastEnd = row.end;
+        const original = previous.slice(row.start, row.end);
+        size += appendWaveRowOperations(operations, original, updated, row.start + delta);
+        // Size already includes each operation's overhead, even for one-cell edits.
+        if (size >= JSON_LARGE_TEXT_THRESHOLD) return null;
+        delta += updated.length - original.length;
+      }
+      return operations.length > 1 ? verifiedHistoryOperations(operations, text, previous) : null;
+    }
+
+    function compactPendingEditorHistory(sourceContent, waveStringEdit = false, rows = null, operations = null, waveRowRanges = null) {
       const entry = pendingEditorHistoryEntry;
+      if (!waveStringEdit || !entry || sourceContent.length < 16 * 1024 * 1024) pendingHistoryCheck?.finish();
       pendingEditorHistoryEntry = null;
       if (!entry || undoStack[undoStack.length - 1] !== entry || typeof entry.content !== 'string') return;
-      if (entry.content === String(sourceContent == null ? '' : sourceContent)) {
+      // Distant nodes and the edge list are one edit, not a snapshot of every row in between.
+      if (operations?.length) {
+        const reverse = verifiedHistoryOperations(operations, sourceContent, entry.content);
+        if (reverse) {
+          if (waveRowRanges && entry.content === editor.value) reverse.waveRowRanges = waveRowRanges.slice().reverse();
+          if (operations.every(op => op.field)) reverse.connectionFields = operations.map(op => op.field);
+          waveTextProbe = operations[0].start;
+          entry.operationPatch = reverse;
+          scheduleHistoryCheck(entry, sourceContent, waveTextProbe, entry.content);
+          delete entry.content;
+          trimEditorHistory();
+          return;
+        }
+      }
+      // Use the patch's exact boundaries for both no-op detection and later
+      // comparisons, including the first edit that also compacts the JSON.
+      const metadataEdit = entry.reason === 'timing-config' || entry.reason === 'edge-label-offset';
+      const changedRow = waveStringEdit && rows?.length === 1 && entry.content === editor.value ? rows[0][0] : null;
+      const labelEdit = entry.reason === 'data-label';
+      const patch = (waveStringEdit || rows || metadataEdit || labelEdit) && sourceContent.length >= JSON_LARGE_TEXT_THRESHOLD
+        ? createTextHistoryPatch(sourceContent, entry.content, changedRow) : null;
+      if (patch) waveTextProbe = patch.start;
+      const unchanged = patch ? !patch.deleteText && !patch.insertText : entry.content === String(sourceContent ?? '');
+      if (unchanged) {
         discardEditorHistory([undoStack.pop()]);
         updateUndoRedoButtons();
         return;
       }
-      const compact = createEditorHistoryEntry(entry.content, sourceContent, entry.sequence, entry.reason);
-      entry.sourceCheck = compact.sourceCheck;
+      if (rows && patch && patch.deleteText.length + patch.insertText.length >= JSON_LARGE_TEXT_THRESHOLD
+          && !entry.content.slice(0, 4096).includes('\n')) {
+        const split = waveRowHistoryPatch(entry.content, sourceContent, rows);
+        if (split) {
+          if (waveRowRanges && entry.content === editor.value) split.waveRowRanges = waveRowRanges.slice().reverse();
+          entry.operationPatch = split;
+          scheduleHistoryCheck(entry, sourceContent, patch.start, entry.content);
+          delete entry.content;
+          trimEditorHistory();
+          return;
+        }
+      }
+      // Repeated label edits can finish their check between keystrokes.
+      const compact = createEditorHistoryEntry(entry.content, sourceContent, entry.sequence, entry.reason, entry.contextKey, patch);
+      if (patch && compact.patch && sourceContent.length >= (labelEdit ? 1 : 8) * EDITOR_HISTORY_MIB) {
+        scheduleHistoryCheck(entry, sourceContent, patch.start, entry.content, compact.patch);
+      } else {
+        entry.sourceCheck = compact.sourceCheck || editorHistorySourceCheck(sourceContent, entry.contextKey);
+      }
       if (!compact.patch) return;
       delete entry.content;
       entry.patch = compact.patch;
@@ -5788,7 +6652,7 @@ ${lines.join('\n')}`;
 
     function setEditorHistoryBaseline(text) {
       const value = text == null ? '' : String(text);
-      if (historyCheckpoints && historyCheckpoints.text !== value) historyCheckpoints = null;
+      if (historyCheckpoints && !sameWaveText(historyCheckpoints.text, value)) historyCheckpoints = null;
       editorHistoryBaseline = value;
       lastSavedContent = value;
       directJsonEditDirty = false;
@@ -5800,13 +6664,17 @@ ${lines.join('\n')}`;
     function markDirectJsonEdit() {
       if (isApplyingHistory) return;
       directJsonEditDirty = directJsonOperations.length > 0 || editor.value !== editorHistoryBaseline;
+      if (directJsonEditDirty) cancelWaveHistoryRead();
       updateUndoRedoButtons();
     }
 
     function pushEditorUndoSnapshot(content, reason, sourceContent, key = editorHistoryContextKey) {
       const active = key === editorHistoryContextKey;
+      if (active) cancelWaveHistoryRead();
       const history = active ? { undo: undoStack, redo: redoStack } : historyForDocument(key);
-      if (active) compactPendingEditorHistory(sourceContent == null ? editor.value : sourceContent);
+      if (active && (pendingEditorHistoryEntry || sourceContent != null)) {
+        compactPendingEditorHistory(sourceContent == null ? editor.value : sourceContent);
+      }
       const entry = createEditorHistoryEntry(content, sourceContent, nextHistorySequence(), reason, key);
       history.undo.push(entry);
       if (reason === 'wave-import') {
@@ -5846,13 +6714,14 @@ ${lines.join('\n')}`;
       const operationEntry = directJsonOperations.length && directJsonOperationBaseLength >= 0
         ? createOperationHistoryEntry(
           directJsonOperations,
-          current.length,
+          current,
           previous,
           nextHistorySequence(),
           reason || 'direct-json-interval'
         )
         : null;
       if (operationEntry) {
+        cancelWaveHistoryRead();
         compactPendingEditorHistory(current);
         undoStack.push(operationEntry);
         clearEditorRedoHistory();
@@ -5924,17 +6793,19 @@ ${lines.join('\n')}`;
       const nameAt = (lane, index) => String(lane.signal.name ?? '') || ('signal_' + (index + 1));
       const previous = nameAt(lanes[laneIndex], laneIndex);
       const next = name || ('signal_' + (laneIndex + 1));
-      const first = lanes.findIndex((lane, i) => nameAt(lane, i) === previous);
-      const renames = new Map();
-      if (first === laneIndex && next !== previous) renames.set(previous, next);
-      if (renames.size && !window.VisualWaveDromFormula.isReferenceName(next)) {
+      const core = window.VisualWaveDromScopeWorkerCore;
+      const plan = core.scopeRenamePlan(lanes.filter((lane, i) => nameAt(lane, i) === previous)
+        .map(lane => ({ name: previous, nextName: lane === lanes[laneIndex] ? next : previous,
+          importPreset: lane.signal.scope?.importPreset })));
+      if (next !== previous && !window.VisualWaveDromFormula.isReferenceName(next)) {
         const state = scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, editingWaveDocumentName));
-        const sourceIndex = state?.sourceBindings?.findIndex(({ name }) => name === String(lanes[laneIndex].signal.name ?? ''));
-        const alias = state?.signalNames?.['source:' + sourceIndex];
-        const temporaryNames = alias ? new Map([[alias, next]]) : renames;
-        const referenced = lanes.some(({ signal }) => scopeReferenceEdits(signal.scope, renames)?.formula)
-          || Object.values(state?.formulas || {}).some(formula =>
-            window.VisualWaveDromFormula.renameFormulaReferences(formula, temporaryNames) !== formula);
+        const alias = state?.signalNames?.['source:' + laneIndex];
+        const referenced = lanes.some(({ signal }) => scopeReferenceEdits(signal.scope, plan(signal.scope?.importPreset))?.formula)
+          || Object.entries(state?.formulas || {}).some(([id, formula]) => {
+            const changes = core.scopeRowRenames(plan, state, id);
+            const temporaryNames = alias && changes.size ? new Map([[alias, next]]) : changes;
+            return window.VisualWaveDromFormula.renameFormulaReferences(formula, temporaryNames) !== formula;
+          });
         if (referenced) {
           setStatus(false, '该信号被公式引用，新名称无法在公式中使用，请更换名称');
           return text;
@@ -5943,6 +6814,7 @@ ${lines.join('\n')}`;
       const pieces = [];
       let cursor = 0;
       lanes.forEach((lane, index) => {
+        const renames = plan(lane.signal.scope?.importPreset);
         const references = scopeReferenceEdits(lane.signal.scope, renames);
         if (index !== laneIndex && !references) return;
         let row = index === laneIndex ? replacement : text.slice(lane.start, lane.end);
@@ -5977,7 +6849,7 @@ ${lines.join('\n')}`;
       const updated = field === 'name' && laneIndex >= 0
         && (mayHaveJsonKey(text, /"(?:formula|multiWave)"\s*:/) || (value && !window.VisualWaveDromFormula.isReferenceName(value)))
         ? replaceSignalNameAndReferences(text, laneIndex, replacement, value)
-        : text.slice(0, entry.start) + replacement + text.slice(entry.end);
+        : spliceEditorText(text, entry.start, entry.end, replacement);
       if (updated === text || field !== 'name' || !mayHaveJsonKey(text, /"signals"\s*:/)) return updated;
       const exact = readScopeForRename(text, value);
       if (!exact?.scope.signals || Array.isArray(exact.scope.signals)) return updated;
@@ -6119,7 +6991,7 @@ ${lines.join('\n')}`;
       return rawIndex < wave.length ? rawIndex : -1;
     }
 
-    function paintColumnIndexFromClick(drawGroup, wave, svgRoot, clientX, unitWidth, maxColumnCount) {
+    function paintColumnIndexFromClick(drawGroup, svgRoot, clientX, unitWidth, maxColumnCount) {
       const ctm = drawGroup.getScreenCTM();
       if (!ctm) return 0;
 
@@ -6132,12 +7004,12 @@ ${lines.join('\n')}`;
       return Math.min(Math.max(0, rawIndex), maxIndex);
     }
 
+    function signalColumnCount(signal) {
+      return Math.max(signal?.wave?.length || 0, getBigWaveApi()?.sparsePointData(signal)?.totalSamples || 0);
+    }
+
     function getMaxWaveBoundaryIndex(sourceMap) {
-      return (sourceMap || []).reduce((max, entry) => {
-        const signal = entry?.signal;
-        const points = getBigWaveApi()?.sparsePointData(signal);
-        return Math.max(max, signal?.wave?.length || 0, points?.totalSamples || 0);
-      }, 0);
+      return (sourceMap || []).reduce((max, entry) => Math.max(max, signalColumnCount(entry?.signal)), 0);
     }
 
     function getConnectionPickBoundaryIndex(sourceMap) {
@@ -6222,7 +7094,9 @@ ${lines.join('\n')}`;
         if (!split && /[2-9=]/.test(value)) {
           split = prev !== next;
           if (!split && prev >= safeStart && Array.isArray(pastedSlots)) {
-            const previous = getWaveDataSlotAtColumn(originalWave, prev);
+            const previous = signal?.wave === originalWave
+              ? getBigWaveApi().dataSlotAtColumn(signal, prev)
+              : getWaveDataSlotAtColumn(originalWave, prev);
             const pasted = pastedSlots.find(slot => slot.offset === prev - safeStart);
             const before = waveDataLabelAt(signal, previous) ?? '';
             const after = pasted?.value ?? '';
@@ -6285,7 +7159,7 @@ ${lines.join('\n')}`;
       const updated = applyMappedWaveDataLabels(
         signal, originalWave, signal.wave || '', safeCol, 0, insertionText.length
       );
-      vwdDebugLog('wave-edit', {
+      if (vwdDebugEnabled) vwdDebugLog('wave-edit', {
         phase: 'insert-data-remap',
         columnIndex: safeCol,
         insertedLength: insertionText.length,
@@ -6399,7 +7273,7 @@ ${lines.join('\n')}`;
         1,
         null
       );
-      vwdDebugLog('wave-edit', { phase: 'replace', rowIndex, sourceStart: entry.start, sourceEnd: entry.end, oldWave: wave, newWave });
+      vwdDebugLog('wave-edit', { phase: 'replace', rowIndex, colIndex: safeCol, sourceStart: entry.start, sourceEnd: entry.end, oldWave: wave, newWave });
       const nextCol = newWave.length > 0 ? Math.min(safeCol + 1, newWave.length - 1) : -1;
       setSelectedSignal(rowIndex, nextCol);
       applySignalRowEdit(text, entry, updatedSignal, editRow.codec);
@@ -6759,7 +7633,10 @@ ${lines.join('\n')}`;
         updateTextEditModeUI();
         return false;
       }
-      if (nextActive) exitWavePaintMode('text-edit-mode');
+      if (nextActive) {
+        exitWavePaintMode('text-edit-mode');
+        if (groupPickActive) clearSelectedGroupState();
+      }
       textEditModeActive = nextActive;
       updateTextEditModeUI();
       setStatus(true, textEditModeActive ? '文本编辑模式已开启' : '文本编辑模式已退出');
@@ -6776,11 +7653,11 @@ ${lines.join('\n')}`;
     function waveDataLabelAt(signal, slot) {
       if (!slot) return undefined;
       if (signal.data == null) return getBigWaveApi()?.scopeDataLabel(signal, slot.col) ?? undefined;
-      const data = Array.isArray(signal.data) ? signal.data : normalizeWaveDataValues(signal.data);
-      return data[slot.dataIdx];
+      return getBigWaveApi().dataLabelAt(signal, slot.dataIdx);
     }
 
-    // Creating data overrides every generated label. Snapshot the original slots before editing.
+    // Source map and document can share data. Always return a writable copy
+    // for label edits, including the generated slots an explicit data field masks.
     function waveDataForEdit(signal, originalWave = signal.wave) {
       if (signal.data != null) return normalizeWaveDataValues(signal.data);
       return getBigWaveApi()?.dataLabelsFromScope(signal, originalWave || '', 0) || [];
@@ -6803,15 +7680,23 @@ ${lines.join('\n')}`;
       let pastedIndex = 0;
 
       const originalData = Array.isArray(signal.data) ? signal.data : waveDataForEdit(signal, originalWave);
-      const readOriginalSlot = createWaveDataSlotReader(originalWave);
+      // Untouched columns have the same label order. Count their heads by
+      // block, and preserve the original values (including explicit nulls).
+      const api = getBigWaveApi();
+      const first = Math.min(start, originalWave.length);
+      const prefix = api.countDataBefore(signal, originalWave, first);
+      const readOriginalSlot = createWaveDataSlotReader(originalWave, first, prefix);
       const end = start + inserted;
-      const nextData = [];
-      let count = 0;
-      let lastBound = -1;
-      for (let col = 0; col < newWave.length; col++) {
+      let nextData = originalData.slice(0, prefix);
+      // Empty labels on sampled rows mask the underlying sample values.
+      if (signal.scope) while (nextData.length < prefix) nextData.push('');
+      let count = prefix;
+      let lastBound = prefix - 1;
+      const blankTail = prefix > originalData.length && !signal.scope && !hasPastedText;
+      for (let col = blankTail ? newWave.length : start; col < newWave.length; col++) {
         if (!isWaveDataColumn(newWave, col)) continue;
         const index = count++;
-        const inEdit = col >= start && col < end;
+        const inEdit = col < end;
         let value = '';
         if (inEdit && pasted) {
           // An omitted clipboard slot clears the old label. Pad only when a
@@ -6834,7 +7719,15 @@ ${lines.join('\n')}`;
               if (col >= end || !hasPastedText) break;
               continue;
             }
-            value = originalData[lastBound] ?? '';
+            // A split continuation may create a new head just beyond the
+            // edit. Resume bulk copying only at the first original head.
+            if (!inEdit && slot.col === sourceCol && !signal.scope) {
+              const limit = Math.min(originalData.length, api.countDataBefore(signal, originalWave, originalWave.length));
+              while (nextData.length < index) nextData.push('');
+              nextData = nextData.concat(originalData.slice(lastBound, limit));
+              break;
+            }
+            value = lastBound < originalData.length ? originalData[lastBound] : '';
           }
         }
         while (nextData.length < index) nextData.push('');
@@ -6847,7 +7740,6 @@ ${lines.join('\n')}`;
       if (count && signal.scope && !hadData && !hasBoundText) {
         if (originalWave === newWave) masksSamples = originalData.length > 0;
         else {
-          const api = getBigWaveApi();
           for (let col = 0; col < newWave.length; col++) {
             if (isWaveDataColumn(newWave, col) && api?.scopeDataLabel(signal, col) != null) {
               masksSamples = true;
@@ -6863,6 +7755,19 @@ ${lines.join('\n')}`;
 
     function applyWaveDataLabelsAfterDelete(signal, originalWave, newWave, startCol, deletedCount) {
       return applyMappedWaveDataLabels(signal, originalWave, newWave, startCol, deletedCount, 0);
+    }
+
+    function sameWaveDataLabels(left, right) {
+      if (left === right) return true;
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+      for (let i = 0; i < left.length; i++) {
+        const a = left[i], b = right[i];
+        if (a === b) continue;
+        // Structured labels travel through the clipboard by value.
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object'
+            || JSON.stringify(a) !== JSON.stringify(b)) return false;
+      }
+      return true;
     }
 
     function cloneWaveClipboardDataSlots(slots) {
@@ -6918,6 +7823,7 @@ ${lines.join('\n')}`;
     }
 
     function writeWaveSelectionClipboard(text, event) {
+      ++waveCopySequence;
       if (event && event.clipboardData) {
         event.clipboardData.setData('text/plain', text);
         try { event.clipboardData.setData(window.VisualWaveDromWaveClipboard.mime, text); } catch (_error) { /* Plain JSON is portable. */ }
@@ -7017,20 +7923,27 @@ ${lines.join('\n')}`;
       return visit(value, exact.marked);
     }
 
-    function collectWaveClipboardDataSlots(signal, wave, copiedWave, startCol, numbers) {
-      const data = Array.isArray(signal.data) ? signal.data : normalizeWaveDataValues(signal.data);
-      const sampleLabel = signal.scope && signal.data == null && getBigWaveApi()?.scopeDataLabel;
-      if (!data.length && !sampleLabel) return [];
+    function collectWaveClipboardDataSlots(signal, copiedWave, startCol, numbers) {
+      const api = getBigWaveApi();
+      const sampleLabel = signal.scope && signal.data == null && api.scopeDataLabel;
+      if (!signal.data?.length && !sampleLabel) return [];
       const cursor = {};
-      const readSlot = createWaveDataSlotReader(wave);
       const slots = [];
+      let nextIndex = -1;
       for (let offset = 0; offset < copiedWave.length; offset++) {
         if (!isWaveDataColumn(copiedWave, offset)) continue;
-        const sourceSlot = readSlot(startCol + offset);
-        if (!sourceSlot) continue;
-        const index = sourceSlot.dataIdx;
-        if (!sampleLabel && index >= data.length) break;
-        const value = sampleLabel ? sampleLabel(signal, sourceSlot.col, cursor) : data[index];
+        let column = startCol + offset;
+        // Only the first copied label can start before the selection.
+        // All subsequent bus heads consume consecutive slots.
+        if (nextIndex < 0) {
+          const first = api.dataSlotAtColumn(signal, column);
+          if (!first) continue;
+          column = first.col;
+          nextIndex = first.dataIdx;
+        }
+        const index = nextIndex++;
+        const value = sampleLabel ? sampleLabel(signal, column, cursor) : api.dataLabelAt(signal, index);
+        if (!sampleLabel && value === undefined) break;
         if (sampleLabel && value == null) continue;
         const number = numbers?.[index];
         if (number?.json) slots.push({ offset, value, labelJson: number.json });
@@ -7199,70 +8112,293 @@ ${lines.join('\n')}`;
       }
     }
 
-    function sourceForWaveStringEdit(text, entry, rowText, nextText) {
-      if (!entry.path) return null;
-      const original = text.slice(entry.start, entry.end);
-      const field = findTopLevelPropertyValueRange(original, 'wave');
-      if (!field || original[field.valueStart] !== '"') return null;
-      const start = field.valueStart + 1;
-      const end = field.valueEnd - 1;
-      const waveEnd = end + rowText.length - original.length;
-      if (waveEnd - start <= JSON_WRAP_DISABLE_COLUMN_THRESHOLD
-          || original.slice(0, start) !== rowText.slice(0, start)
-          || original.slice(end) !== rowText.slice(waveEnd)
-          || !/^[01xzpPnN.=2-9|]+$/.test(rowText.slice(start, waveEnd))) return null;
-      // A long row forces compact storage. Only bypass deferred formatting
-      // when the entire input is already compact and the replacement stays so.
-      if (reindentWaveJson(text, true) !== text) return null;
+    function replaceWaveString(text, entry, row, rowText, alreadyCompact, detach, allowFormatting = false) {
+      const raw = text.slice(entry.start, entry.end);
+      const field = findTopLevelPropertyValueRange(raw, 'wave');
+      if (!field || raw[field.valueStart] !== '"' || row.wave !== raw.slice(field.valueStart + 1, field.valueEnd - 1)) return null;
+      // Only the JSON surrounding the quoted samples can contain indentation.
+      const compact = part => alreadyCompact ? part : reindentWaveJson(part, true);
+      const prefix = compact(raw.slice(0, field.valueStart));
+      const suffix = compact(raw.slice(field.valueEnd));
+      let start = prefix.length, end = rowText.length - suffix.length;
+      if (rowText[start] !== '"' || rowText[end - 1] !== '"'
+          || !rowText.startsWith(prefix) || !rowText.endsWith(suffix)) {
+        if (!allowFormatting) return null;
+        const target = findTopLevelPropertyValueRange(rowText, 'wave');
+        if (!target || reindentWaveJson(rowText.slice(0, target.valueStart), true) !== prefix
+            || reindentWaveJson(rowText.slice(target.valueEnd), true) !== suffix) return null;
+        start = target.valueStart;
+        end = target.valueEnd;
+      }
+      if (rowText[start] !== '"' || rowText[end - 1] !== '"') return null;
+      const wave = rowText.slice(start + 1, end - 1);
+      if (row.wave === wave || !/^[01xzpPnN.=2-9|]+$/.test(wave)) return null;
+      // Parse just the validated, quoted field on history replay. A direct slice
+      // can pin the whole document, and cloning every long row stalls Firefox.
+      return { ...row, wave: detach ? JSON.parse(rowText.slice(start, end)) : wave };
+    }
 
-      const wave = rowText.slice(start, waveEnd);
-      const updated = sourceWithEditedRow(text, entry, row =>
-        row.wave === original.slice(start, end) && row.wave !== wave ? { ...row, wave } : null);
-      if (!updated) return null;
-      const cached = waveRenderLabelIndexes.get(jsonDocumentSource);
-      if (cached?.text === text && !cached.index.numbers) {
-        // No label or control character changed. Exact-number maps, however,
-        // are keyed by row identity and must be rebuilt for the replacement.
-        waveRenderLabelIndexes.set(updated, { text: nextText, index: cached.index });
+    function sourceForWaveStringEdit(text, entry, rowText, alreadyCompact, fromHistory = false) {
+      return sourceWithEditedRows(text, [entry], row =>
+        replaceWaveString(text, entry, row, rowText, alreadyCompact, fromHistory));
+    }
+
+    function sourceWithEditedRows(text, entries, replace) {
+      const source = jsonDocumentSource;
+      if (!entries.length || !Array.isArray(source?.signal)
+          || jsonDocumentSourceText !== text || editor.value !== text) return null;
+      return copyEditedSignalRows(source, entries, replace);
+    }
+
+    // Copy each group on the edited paths only once, even when the
+    // rectangle spans multiple children. Cached documents stay immutable.
+    function copyEditedSignalRows(source, entries, replace) {
+      const updated = { ...source, signal: source.signal.slice() };
+      for (let n = 0; n < entries.length; n++) {
+        const path = entries[n].path;
+        if (!path?.length) return null;
+        let original = source.signal, rows = updated.signal;
+        for (let i = 0; i < path.length - 1; i++) {
+          const key = path[i];
+          original = original[key];
+          if (!Array.isArray(original)) return null;
+          if (rows[key] === original) rows[key] = original.slice();
+          rows = rows[key];
+        }
+        const index = path[path.length - 1];
+        if (!rows[index] || Array.isArray(rows[index])) return null;
+        rows[index] = replace(rows[index], n);
+        if (!rows[index]) return null;
       }
       return updated;
     }
 
-    function sourceWithEditedRow(text, entry, replace) {
-      // Copy just the arrays on this row's path. Never mutate a cached source
-      // shared with the preview, a previous render or another view of the chart.
-      const source = jsonDocumentSource;
-      if (!entry.path?.length || !Array.isArray(source?.signal)
-          || jsonDocumentSourceText !== text || editor.value !== text) return null;
-      const updated = { ...source, signal: source.signal.slice() };
-      let rows = updated.signal;
-      const path = entry.path;
-      for (let i = 0; i < path.length - 1; i++) {
-        const group = rows[path[i]];
-        if (!Array.isArray(group)) return null;
-        rows = rows[path[i]] = group.slice();
-      }
-      const index = path[path.length - 1];
-      if (!rows[index] || Array.isArray(rows[index])) return null;
-      rows[index] = replace(rows[index]);
-      return rows[index] ? updated : null;
-    }
-
     function sourceForLabelEdit(text, nextText, entry) {
       if (!entry?.path) return null;
-      return sourceWithEditedRow(text, entry, row => {
+      let edited;
+      const source = sourceWithEditedRows(text, [entry], row => {
         if (row.wave !== entry.signal.wave || row.name !== entry.signal.name) return null;
-        const next = editedWaveRow(text, nextText, entry);
-        return next?.wave === row.wave ? next : null;
+        edited = editedWaveRow(text, nextText, entry);
+        return edited?.wave === row.wave ? edited : null;
       });
+      if (source && text.length >= JSON_LARGE_TEXT_THRESHOLD) {
+        reuseLabelEditProjection(text, nextText, source, entry, edited);
+      }
+      return source;
+    }
+
+    // An edit near the end of a long chart can otherwise rescan the same
+    // prefix for history, rendering and captions. A stale hint can only miss
+    // the shortcut: an equal character never establishes text equality.
+    function sameWaveText(left, right) {
+      const at = waveTextProbe;
+      if (at >= 0 && typeof left === 'string' && typeof right === 'string'
+          && left.length === right.length && at < left.length
+          && left.charCodeAt(at) !== right.charCodeAt(at)) return false;
+      return left === right;
+    }
+
+    function rememberWaveStringEdit(text, nextText, source, compact = true) {
+      if (compact) compactEditorSources.set(source, nextText);
+      const cached = waveRenderLabelIndexes.get(jsonDocumentSource);
+      // Exact-number maps use row identity and need to be rebuilt.
+      if (cached?.text === text && !cached.index.numbers) {
+        waveRenderLabelIndexes.set(source, { text: nextText, index: cached.index });
+      }
+    }
+
+    function sourceForHistoryWaveEdit(text, nextText, patch) {
+      if (!patch || signalSourceMapCacheText !== text || compactEditorSources.get(jsonDocumentSource) !== text) return null;
+      const row = signalSourceMapCache?.find(item => item.start <= patch.start && patch.start < item.end);
+      if (!row || patch.start + patch.deleteText.length > row.end) return null;
+      const end = row.end + patch.insertText.length - patch.deleteText.length;
+      const source = sourceForWaveStringEdit(text, row, nextText.slice(row.start, end), true, true);
+      if (source) {
+        waveTextProbe = patch.start;
+        rememberWaveStringEdit(text, nextText, source);
+      }
+      return source;
+    }
+
+    function waveRowIndexes(map, ranges) {
+      const indices = [];
+      let index = 0;
+      for (const range of ranges) {
+        if (!range) return null;
+        while (map[index]?.start < range.start) index++;
+        const row = map[index];
+        if (!row || row.start !== range.start || row.end !== range.end) return null;
+        indices.push(index++);
+      }
+      return indices;
+    }
+
+    function sourceForFormattedWaveEdit(text, nextText, ranges, changes = null) {
+      if (!ranges || signalSourceMapCacheText !== text || !signalSourceMapCache || jsonDocumentSourceText !== text) return null;
+      const [before, after] = ranges;
+      if (!Array.isArray(before) || !Array.isArray(after)) return null;
+      const indices = waveRowIndexes(signalSourceMapCache, before);
+      if (!indices || indices.length !== after.length) return null;
+      const entries = indices.map(i => signalSourceMapCache[i]);
+      const compact = compactEditorSources.get(jsonDocumentSource) === text;
+      const source = sourceWithEditedRows(text, entries, (row, i) => {
+        const target = after[i];
+        // Identically named rows can pass the field checks even if their ranges
+        // were swapped. Prefix/suffix tests also avoid repeated rope copies on Firefox.
+        if (!target || !Number.isSafeInteger(target.start) || !Number.isSafeInteger(target.end)
+            || target.start < (i ? after[i - 1].end : 0) || target.end <= target.start || target.end > nextText.length
+            || !nextText.startsWith('{', target.start) || !nextText.endsWith('}', target.end)) return null;
+        // New rows are independent strings. Only history slices can retain the entire document.
+        const updated = changes?.get(entries[i]);
+        const replacement = updated ?? nextText.slice(target.start, target.end);
+        return replaceWaveString(text, entries[i], row, replacement, compact, updated == null, true);
+      });
+      // The labels are unchanged, but undo can restore the original indentation.
+      if (source) rememberWaveStringEdit(text, nextText, source, false);
+      return source;
+    }
+
+    // A first edit can remove indentation from every row. Keep the whitespace
+    // and the actual change, not a full snapshot of all intervening waveforms.
+    function compactFirstRowsEdit(text, changes) {
+      // A single-line file can still have spaces between tokens, even after
+      // millions of samples. Only skip the pass for a known compact revision.
+      if (text.length < JSON_LARGE_TEXT_THRESHOLD || compactEditorSources.get(jsonDocumentSource) === text) return null;
+      const rows = changes[Symbol.iterator]();
+      let next = rows.next();
+      const parts = [], operations = [], before = [], after = [];
+      let trimmedOutsideRows = false;
+      let cursor = 0, length = 0, size = 0, selection = -1;
+      const copyUntil = end => {
+        if (end > cursor) parts.push(text.slice(cursor, end));
+        length += end - cursor;
+      };
+      // Bound the patch, not the number of unchanged samples. Falling back
+      // here would scan the same labels again and could archive the whole file.
+      for (let i = 0; i < text.length;) {
+        if (size >= JSON_LARGE_TEXT_THRESHOLD) return null;
+        if (!next.done && i === next.value[0].start) {
+          const [row, updated] = next.value;
+          copyUntil(i);
+          before.push({ start: row.start, end: row.end });
+          after.push({ start: length, end: length + updated.length });
+          if (selection < 0) selection = length;
+          size += appendWaveRowOperations(operations, text.slice(i, row.end), updated, length);
+          parts.push(updated);
+          length += updated.length;
+          cursor = i = row.end;
+          next = rows.next();
+        } else if (text[i] === '"') {
+          i = findJsonStringEnd(text, i);
+        } else if (text[i] <= ' ') {
+          const start = i;
+          trimmedOutsideRows = true;
+          copyUntil(start);
+          do { i++; } while (i < text.length && text[i] <= ' ');
+          operations.push({ start: length, removed: text.slice(start, i), inserted: '' });
+          size += i - start + 48;
+          cursor = i;
+        } else i++;
+      }
+      // Do not commit a partial rectangle if any row was out of order or
+      // didn't coincide with an object boundary in this exact document.
+      if (!next.done || selection < 0 || size >= JSON_LARGE_TEXT_THRESHOLD) return null;
+      copyUntil(text.length);
+      // A compact file just opened from disk has no cached format decision.
+      // One isolated edit still fits the normal row-local history patch.
+      if (!trimmedOutsideRows && before.length === 1 && operations.length <= 1) {
+        return { text: parts.join(''), start: selection, ranges: [before, after], rowOnly: true };
+      }
+      let result;
+      if ((USE_NATIVE_EDIT_SPLICE || USE_FIREFOX_COMPACT_JOIN) && editor.type === 'hidden'
+          && text.length >= WAVE_PREVIEW_COMPACT_CHARS && parts.length <= 16384) {
+        let joined = '';
+        for (const part of parts) joined += part;
+        if (USE_FIREFOX_COMPACT_JOIN) {
+          // Firefox can flatten the fragments once at the final token check,
+          // before history verification slices them. Avoid a growing join buffer.
+          if (!joined.endsWith('}')) return null;
+          result = joined;
+        } else {
+          // Chromium shares the native text with the hidden editor mirror.
+          result = document.createTextNode(joined).data;
+        }
+      } else result = parts.join('');
+      return { text: result, start: selection, operations, ranges: [before, after] };
+    }
+
+    function shiftedRowEnds(text, entry, delta, operations) {
+      if (signalSourceMapCacheText !== text || !signalSourceMapCache?.length) return;
+      const ends = new Map();
+      let i = 0, shift = 0;
+      // First-edit whitespace operations use positions after the preceding
+      // operation. An edit at the closing boundary belongs to the next span.
+      const project = offset => {
+        if (!operations) return offset >= entry.end ? offset + delta : offset;
+        while (i < operations.length && operations[i].start < offset + shift) {
+          const op = operations[i++];
+          shift += op.inserted.length - op.removed.length;
+        }
+        return offset + shift;
+      };
+      for (const row of signalSourceMapCache) ends.set(project(row.start), project(row.end));
+      return ends;
     }
 
     function applySignalRowEdit(text, entry, signal, codec) {
-      const rowText = formatSignalObject(signal, text, entry.start, codec);
-      const nextText = text.slice(0, entry.start) + rowText + text.slice(entry.end);
-      const source = sourceForWaveStringEdit(text, entry, rowText, nextText);
-      applyEditorChange(nextText, entry.start, entry.start + rowText.length, {
-        signalOnly: true, waveStringEdit: !!source, source
+      // A different long signal also forces compact storage. Avoid formatting
+      // the short row twice, but recheck the layout if the last long row shrinks.
+      const isLong = row => typeof row?.wave === 'string' && row.wave.length > JSON_WRAP_DISABLE_COLUMN_THRESHOLD;
+      const compact = isLong(signal) || (!isLong(entry.signal) && jsonDocumentSourceText === text
+        && jsonDocumentSource && flattenSignals(jsonDocumentSource.signal).some(isLong));
+      const rowText = formatSignalObject(signal, text, entry.start, compact, codec);
+      const alreadyCompact = compactEditorSources.get(jsonDocumentSource) === text;
+      // If labels changed, comparing a compact copy of the old row against
+      // the new one cannot prove a wave-only change. Parse only its replacement.
+      const editsData = signal.data !== entry.signal.data;
+      let source = null;
+      if (compact && editsData) {
+        source = sourceWithEditedRows(text, [entry], row =>
+          row.wave === entry.signal.wave && row.name === entry.signal.name ? JSON.parse(rowText) : null);
+      } else if (compact) {
+        source = sourceForWaveStringEdit(text, entry, rowText, alreadyCompact);
+      }
+      // The row boundaries are outside JSON strings. Compact the untouched
+      // fragments before recording history, keeping every other token verbatim.
+      const normalize = source && !alreadyCompact;
+      const formatted = normalize && compactFirstRowsEdit(text, [[entry, rowText]]);
+      let nextText, start;
+      if (formatted) {
+        nextText = formatted.text;
+        start = formatted.start;
+      } else if (!normalize) {
+        nextText = spliceEditorText(text, entry.start, entry.end, rowText, true);
+        start = entry.start;
+      } else {
+        const before = compactEditFragment(text, 0, entry.start);
+        const after = compactEditFragment(text, entry.end, text.length);
+        nextText = text.length >= JSON_LARGE_TEXT_THRESHOLD
+          ? [before, rowText, after].join('') : before + rowText + after;
+        start = before.length;
+      }
+      if (source) {
+        if (editsData) compactEditorSources.set(source, nextText);
+        else rememberWaveStringEdit(text, nextText, source);
+        if (text.length >= JSON_LARGE_TEXT_THRESHOLD && (alreadyCompact || formatted)) {
+          const ends = shiftedRowEnds(text, entry, nextText.length - text.length, formatted?.operations);
+          if (ends) indexedWaveRows.set(source, { text: nextText, ends });
+        }
+        if (codec === JSON && hasNativeWaveNumbers(text)) {
+          jsonWindowProjections.set(source, { text: nextText, source, codec: JSON });
+        }
+      }
+      applyEditorChange(nextText, start, start + rowText.length, {
+        historyOperations: formatted?.operations,
+        // Only compactFirstRowsEdit plus the wave-only check above proves all
+        // other edits are whitespace. Keep offsets, never the large row strings.
+        waveRowRanges: formatted && !editsData ? formatted.ranges : null,
+        historyRows: source && (editsData || alreadyCompact || formatted?.rowOnly) ? [[entry, rowText]] : null,
+        signalOnly: true, waveStringEdit: !!source && !editsData, source
       });
       if (!source || formatAfterWaveChangeRaf !== null) scheduleFormatAfterWaveChange();
     }
@@ -7316,11 +8452,8 @@ ${lines.join('\n')}`;
         replacement.length,
         pastedSlots
       );
-      const oldHasData = Object.prototype.hasOwnProperty.call(entry.signal, 'data');
-      const newHasData = Object.prototype.hasOwnProperty.call(updatedSignal, 'data');
-      const dataChanged = oldHasData !== newHasData
-        || JSON.stringify(editRow.signal.data) !== JSON.stringify(updatedSignal.data);
-      if (newWave === wave && !dataChanged) {
+      if (newWave === wave && Object.hasOwn(entry.signal, 'data') === Object.hasOwn(updatedSignal, 'data')
+          && sameWaveDataLabels(editRow.signal.data, updatedSignal.data)) {
         setStatus(true, (actionLabel || '批量修改') + '完成，波形内容未变化');
         return !!options?.acceptUnchanged;
       }
@@ -7334,9 +8467,7 @@ ${lines.join('\n')}`;
         startCol: safeStart,
         endCol,
         replacement,
-        dataSlotCount: options && options.includeDataLabels
-          ? cloneWaveClipboardDataSlots(options.dataSlots).length
-          : 0,
+        dataSlotCount: pastedSlots?.length || 0,
         oldWave: wave,
         newWave
       });
@@ -7369,6 +8500,7 @@ ${lines.join('\n')}`;
       const targets = localWaveRowTargets(text, start, count, options);
       const { pasteRows, connections } = options;
       const changes = new Map();
+      let nativeNumbers = !!targets && hasNativeWaveNumbers(text);
       let source, codec, addedRows = 0;
       let rows = targets;
       if (!targets) {
@@ -7395,31 +8527,54 @@ ${lines.join('\n')}`;
 
       function replace(index, signal, rowCodec) {
         const row = rows[index];
-        if (targets) changes.set(row, rowCodec.stringify(signal));
-        else row.parent[row.index] = signal;
+        if (targets) {
+          if (rowCodec !== JSON) nativeNumbers = false;
+          changes.set(row, rowCodec.stringify(signal));
+        } else row.parent[row.index] = signal;
       }
 
       function commit({ preserveSelection = false, focusRow = start } = {}) {
         // Record the final format once, without an intermediate whole-document undo patch.
         let result;
+        const formatted = targets && compactFirstRowsEdit(text, changes);
+        let waveRowRanges = formatted?.ranges;
         if (targets) {
-          const parts = [];
-          let end = 0;
-          for (const row of targets) {
-            if (!changes.has(row)) continue;
-            // Each replacement is already compact JSON. Only the untouched
-            // fragments between complete objects may contain extra whitespace.
-            parts.push(reindentWaveJson(text.slice(end, row.start), true), changes.get(row));
-            end = row.end;
+          let nextText = formatted?.text;
+          if (!formatted) {
+            const compact = compactEditorSources.get(jsonDocumentSource) === text;
+            if (compact) waveRowRanges = [[], []];
+            const parts = [];
+            let end = 0, delta = 0;
+            for (const row of targets) {
+              if (!changes.has(row)) continue;
+              const updated = changes.get(row);
+              if (compact) {
+                const start = row.start + delta;
+                waveRowRanges[0].push({ start: row.start, end: row.end });
+                waveRowRanges[1].push({ start, end: start + updated.length });
+                delta += updated.length - (row.end - row.start);
+              }
+              parts.push(compact ? text.slice(end, row.start) : compactEditFragment(text, end, row.start), updated);
+              end = row.end;
+            }
+            parts.push(compact ? text.slice(end) : compactEditFragment(text, end, text.length));
+            nextText = parts.join('');
           }
-          parts.push(reindentWaveJson(text.slice(end), true));
-          const nextText = parts.join('');
-          result = { text: nextText, source: JSON.parse(nextText) };
+          const waveSource = sourceForFormattedWaveEdit(text, nextText, waveRowRanges, changes);
+          if (!waveSource) waveRowRanges = null;
+          result = { text: nextText, source: waveSource || JSON.parse(nextText) };
+          compactEditorSources.set(result.source, nextText);
+          if (nativeNumbers) {
+            jsonWindowProjections.set(result.source, { text: nextText, source: result.source, codec: JSON });
+          }
         } else {
           result = serializeWaveDocumentSource(source, null, codec);
         }
-        pushUndoBeforeChange(result.text);
+        pushUndoBeforeChange(targets ? undefined : result.text);
         applyEditorChange(result.text, editor.selectionStart, editor.selectionEnd, {
+          historyOperations: formatted?.operations,
+          waveRowRanges, waveStringEdit: !!waveRowRanges,
+          historyRows: targets ? changes : null,
           selectionRow: preserveSelection ? null : focusRow,
           skipFocus: preserveSelection, signalOnly: !!targets, source: result.source, metrics: result.metrics
         });
@@ -7490,7 +8645,7 @@ ${lines.join('\n')}`;
           replacement.text.length,
           pastedSlots
         );
-        if (newWave === originalWave && JSON.stringify(updatedSignal) === JSON.stringify(originalSignal)) return;
+        if (newWave === originalWave && sameWaveDataLabels(updatedSignal.data, originalSignal.data)) return;
         edit.replace(offset, updatedSignal, original.codec);
         changedCount++;
       });
@@ -7564,18 +8719,26 @@ ${lines.join('\n')}`;
         return false;
       }
       const text = editor.value;
-      const rows = entries.map((entry) => {
-        const signal = entry.signal.data == null ? withExactWaveSamples(entry.signal, exactWaveSamples(text, entry)) : entry.signal;
+      // The render index holds original number spellings, keyed by the raw
+      // signal objects. Never reuse it for a different draft or document.
+      const cached = waveRenderLabelIndexes.get(jsonDocumentSource);
+      const index = cached?.text === text ? cached.index : null;
+      const originals = index?.numbers ? collectSignalLocations(jsonDocumentSource.signal) : null;
+      const rows = entries.map((entry, row) => {
+        const original = originals?.[block.startRow + row]?.signal || entry.signal;
+        const samples = original.data == null
+          ? (index ? index.samples?.get(original) : exactWaveSamples(text, entry)) : null;
+        const signal = withExactWaveSamples(original, samples);
         const sparse = getBigWaveApi()?.sparseWaveSlice(signal, block.start, block.end + 1, true);
         if (sparse) return sparse;
-        const wave = entry.signal.wave || '';
+        const wave = signal.wave || '';
         let copied = wave.slice(block.start, block.end + 1).padEnd(columnCount, EMPTY_WAVE_FILL_CHAR);
         const first = copied.search(/[^|]/);
         if (first >= 0 && copied[first] === '.') {
           copied = replaceWaveCharAt(copied, first, getWaveContinuationSourceChar(wave, block.start + first));
         }
-        const numbers = exactWaveLabelNumbers(text, entry);
-        return { text: copied, dataSlots: collectWaveClipboardDataSlots(signal, wave, copied, block.start, numbers) };
+        const numbers = index ? index.numbers?.get(original) : exactWaveLabelNumbers(text, entry);
+        return { text: copied, dataSlots: collectWaveClipboardDataSlots(signal, copied, block.start, numbers) };
       });
       let connections;
       try {
@@ -7897,12 +9060,7 @@ ${lines.join('\n')}`;
       }
 
       if (nextActive) {
-        if (groupPickActive) {
-          const svg = waveContainer.querySelector('svg');
-          clearGroupPickStartMark(svg ? getWaveLaneGroups(svg) : []);
-          groupPickActive = false;
-          groupPickStartIndex = -1;
-        }
+        clearSelectedGroupState();
         if (connectionAddSessionActive) endConnectionAddSession();
         else if (connectionPickActive) setConnectionPickActive(false);
         if (connectionSelectActive) setConnectionSelectActive(false);
@@ -8033,8 +9191,9 @@ ${lines.join('\n')}`;
       if (groupSignalBtn) {
         groupSignalBtn.disabled = signalCount === 0;
         groupSignalBtn.classList.toggle('group-pick-active', groupPickActive);
+        groupSignalBtn.setAttribute('aria-pressed', String(groupPickActive));
         groupSignalBtn.title = groupPickActive
-          ? '已进入分组模式，请点击起始行与结束行'
+          ? '取消分组选择 (Esc)'
           : '先点击分组，再点击起始行与结束行';
       }
 
@@ -8102,6 +9261,55 @@ ${lines.join('\n')}`;
       return { start: block.start, end: block.end };
     }
 
+    function importedSelectionFits(block, previous, current, shift) {
+      // A deliberate blank selection is editable up to the longest row. A
+      // removed sample must not silently become a blank to pad on the next edit.
+      const selectedEnd = signal => Math.max(block.start, Math.min(block.end + 1, signalColumnCount(signal)));
+      for (let i = block.startRow; i <= block.endRow; i++) {
+        if (selectedEnd(previous[i]) !== selectedEnd(current[i + shift])) return false;
+      }
+      return block.end === 0 || current.some(signal => signalColumnCount(signal) > block.end);
+    }
+
+    function reconcileWaveSelection(source) {
+      if (selectedSignalIndex < 0 && vimVisualRowAnchor < 0) return;
+      const core = window.VisualWaveDromScopeWorkerCore;
+      const previous = jsonDocumentSourceText === editor.value && jsonDocumentSource
+        ? flattenSignals(jsonDocumentSource.signal)
+        : signalSourceMapCacheText === editor.value && signalSourceMapCache?.map(entry => entry.signal);
+      if (previous && source?.signal && core?.matchScopeSourceRows) {
+        const current = flattenSignals(source.signal);
+        const before = core.scopeSourceBindings(previous);
+        const after = core.scopeSourceBindings(current);
+        const positions = core.matchScopeSourceRows(before, after);
+        const block = getSelectedWaveBlock();
+        const rows = getVimVisualRowRange();
+        const start = rows?.start ?? block?.startRow ?? selectedSignalIndex;
+        const end = rows?.end ?? block?.endRow ?? selectedSignalIndex;
+        const shift = positions.get(start) - start;
+        // A rectangle can move as a unit, but must never select replacements,
+        // intervening rows, or a same-name copy from a different preset.
+        let intact = Number.isInteger(shift);
+        for (let i = start; intact && i <= end; i++) {
+          intact = positions.get(i) === i + shift
+            && before[i].importPreset === after[i + shift].importPreset;
+        }
+        if (intact && (!block || importedSelectionFits(block, previous, current, shift))) {
+          if (selectedSignalIndex >= 0) selectedSignalIndex += shift;
+          if (selectedWaveRangeAnchorRowIndex >= 0) selectedWaveRangeAnchorRowIndex += shift;
+          if (selectedWaveRangeHeadRowIndex >= 0) selectedWaveRangeHeadRowIndex += shift;
+          if (rows) {
+            vimVisualRowAnchor += shift;
+            vimVisualRowHead += shift;
+          }
+          return;
+        }
+      }
+      setWaveClipboardShortcutActive(false, 'import-selection-removed');
+      if (vimController?.getState().enabled) resetVimDocumentState();
+      else setSelectedSignal(-1, -1);
+    }
+
     function setSelectedWaveBlock(anchorRowIndex, headRowIndex, startCol, endCol, options) {
       const opts = options || {};
       const hasFilter = isNavFilteringActive();
@@ -8122,6 +9330,7 @@ ${lines.join('\n')}`;
       selectedWaveRangeHeadRowIndex = headRowIndex;
       selectedWaveRangeStart = safeStart;
       selectedWaveRangeEnd = safeEnd;
+      rememberBigWaveColumn(safeEnd);
       selectedGroupIndex = -1;
       if (!opts.deferGroupRefresh) {
         const svg = waveContainer.querySelector('svg');
@@ -8151,6 +9360,7 @@ ${lines.join('\n')}`;
       } else if (colIndex !== undefined) {
         selectedWaveColumnIndex = colIndex;
         if (colIndex >= 0) {
+          rememberBigWaveColumn(colIndex);
           selectedWaveRangeAnchorRowIndex = rowIndex;
           selectedWaveRangeHeadRowIndex = rowIndex;
           selectedWaveRangeStart = colIndex;
@@ -8277,7 +9487,6 @@ ${lines.join('\n')}`;
       const last = rows[block.endRow];
       if (!first || !last) { if (controls) controls.remove(); return; }
       const unit = unitWidth || getWaveUnitWidth(editor.value);
-      const firstRoot = first.querySelector('[id^="wavelane_draw_"]') || first;
       const lastRoot = last.querySelector('[id^="wavelane_draw_"]') || last;
       const bottomY = waveBandHeight(lastRoot) + 2;
       const point = (origin, col, y) => {
@@ -8293,8 +9502,11 @@ ${lines.join('\n')}`;
       }
       const windowStart = bigWaveViewportState.enabled && bigWaveViewportState.window
         ? bigWaveViewportState.window.start : 0;
+      // The handles live at the SVG root. An edit above the selection can
+      // move its bottom edge without changing the selected row's own height.
+      const rowTop = svg.__vwdCullingRows?.[block.endRow]?.top;
       const signature = [block.startRow, block.endRow, block.start, block.end, windowStart,
-        getWaveColumnWidth(unit, lastRoot), lastRoot.__vwdClipX, bottomY].join(':');
+        getWaveColumnWidth(unit, lastRoot), lastRoot.__vwdClipX, rowTop, bottomY].join(':');
       if (controls.dataset.selection !== signature) {
         controls.dataset.selection = signature;
         controls.replaceChildren();
@@ -8322,28 +9534,41 @@ ${lines.join('\n')}`;
           handle.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
           controls.appendChild(handle);
         }
-        const preview = document.createElementNS(svg.namespaceURI, 'rect');
-        preview.setAttribute('class', 'wave-data-fill-preview');
-        preview.setAttribute('visibility', 'hidden');
-        controls.prepend(preview);
       }
-      const preview = controls.querySelector('.wave-data-fill-preview');
       const drag = waveDataFillDrag;
       const start = drag && drag.side === 'left' ? drag.currentColumn : block.end + 1;
       const end = drag && drag.side === 'right' ? drag.currentColumn : block.start - 1;
       const range = drag && end >= start ? getBigWaveVisibleRange(start, end) : null;
-      if (!range) { preview.setAttribute('visibility', 'hidden'); return; }
-      const top = point(firstRoot, range.start, -2);
-      const bottom = point(lastRoot, range.end + 1, bottomY);
-      preview.setAttribute('x', Math.min(top.x, bottom.x));
-      preview.setAttribute('y', top.y);
-      preview.setAttribute('width', Math.abs(bottom.x - top.x));
-      preview.setAttribute('height', Math.max(1, bottom.y - top.y));
-      preview.setAttribute('visibility', 'visible');
+      if (!range) {
+        controls.querySelectorAll('.wave-data-fill-preview').forEach(node => node.remove());
+        return;
+      }
+      // Cache each band's geometry for the current viewport. During a drag
+      // only its horizontal bounds change, even with multiline labels.
+      for (const band of drag.bands) {
+        if (band.preview?.parentNode !== controls) {
+          const top = rows[band.first].querySelector('[id^="wavelane_draw_"]') || rows[band.first];
+          const bottom = rows[band.last].querySelector('[id^="wavelane_draw_"]') || rows[band.last];
+          const y = point(top, 0, -2).y;
+          const preview = document.createElementNS(svg.namespaceURI, 'rect');
+          preview.setAttribute('class', 'wave-data-fill-preview');
+          preview.setAttribute('visibility', 'visible');
+          preview.setAttribute('y', y);
+          preview.setAttribute('height', Math.max(1, point(bottom, 0, waveBandHeight(bottom) + 2).y - y));
+          controls.prepend(preview);
+          band.preview = preview;
+          band.root = top;
+          band.matrix = waveLocalMatrix(top, svg);
+        }
+        const x0 = getBoundaryXForColumn(band.root, range.start, unit);
+        const x1 = getBoundaryXForColumn(band.root, range.end + 1, unit);
+        band.preview.setAttribute('x', band.matrix.e + band.matrix.a * x0);
+        band.preview.setAttribute('width', band.matrix.a * (x1 - x0));
+      }
     }
 
     function beginWaveDataFillDrag(event, side) {
-      if (event.button !== 0 || waveDataFillDrag) return;
+      if (event.button !== 0 || event.isPrimary === false || waveDataFillDrag) return;
       const block = getSelectedWaveBlock();
       if (!block || inlineEditActive || isVisibleModalOpen() || isTextEditModeActive()
           || app.classList.contains('reading-mode') || wavePaintModeActive || groupPickActive
@@ -8352,36 +9577,80 @@ ${lines.join('\n')}`;
       event.stopPropagation();
       hideWaveCellTooltip();
       setWaveClipboardShortcutActive(true, 'data-fill');
+      const scroller = getWavePreviewScroller(waveContainer);
+      const initialLeft = scroller.scrollLeft;
+      const initialWindow = bigWaveViewportState.window?.start || 0;
+      const originalText = editor.value;
+      const unit = getWaveUnitWidth(originalText);
+      const sourceMap = buildSignalSourceMap(originalText);
+      // One rectangle spans consecutive rows only when their cell grids agree.
+      const bands = [];
+      for (let index = block.startRow; index <= block.endRow; index++) {
+        const signal = sourceMap[index]?.signal;
+        const period = Number(signal?.period) || 1;
+        const phase = Number(signal?.phase) || 0;
+        const last = bands[bands.length - 1];
+        if (last && last.period === period && last.phase === phase) last.last = index;
+        else bands.push({ first: index, last: index, period, phase });
+      }
       const state = {
-        block, side, pointerId: event.pointerId, originalText: editor.value,
-        documentName: editingWaveDocumentName, clientX: event.clientX, startX: event.clientX,
+        block, bands, side, pointerId: event.pointerId, captured: false,
+        documentName: editingWaveDocumentName, libraryId: currentWaveLibraryId,
+        revision: waveInteractionRevision, clientX: event.clientX, startX: event.clientX,
         currentColumn: side === 'left' ? block.start : block.end,
-        maxColumn: Math.max(0, getMaxWaveBoundaryIndex(buildSignalSourceMap(editor.value)) - 1),
+        maxColumn: Math.max(0, getMaxWaveBoundaryIndex(sourceMap) - 1),
         frame: 0, moved: false
       };
       waveDataFillDrag = state;
-      const scroller = getWavePreviewScroller(waveContainer);
+      const isCurrent = () => state.revision === waveInteractionRevision
+        && state.documentName === editingWaveDocumentName && state.libraryId === currentWaveLibraryId;
+      // Firefox can defer lostpointercapture until the next pointer event.
+      // Check before each scroll step, but keep the window-listener fallback.
+      const canPreview = () => {
+        if (!isCurrent() || (state.captured && !wavePanel.hasPointerCapture(state.pointerId))) {
+          finish(true);
+          return false;
+        }
+        state.moved = state.moved || hasMoved();
+        return state.moved;
+      };
+      const hasMoved = () => Math.abs(state.clientX - state.startX) >= 3
+        || Math.abs(scroller.scrollLeft - initialLeft) >= 3
+        || (bigWaveViewportState.window?.start || 0) !== initialWindow;
       const updateColumn = () => {
         const svg = waveContainer.querySelector('svg');
         const lane = svg && getWaveLaneGroups(svg)[block.endRow];
-        if (!lane) return;
+        if (!lane) return false;
         const origin = lane.querySelector('[id^="wavelane_draw_"]') || lane;
         const matrix = origin.getScreenCTM();
-        if (!matrix) return;
+        if (!matrix || !matrix.a || !matrix.d) return false;
+        const x = visibleWaveDragX(state.clientX, scroller, svg);
+        if (x === null) return false;
         const point = svg.createSVGPoint();
-        point.x = state.clientX;
+        point.x = x;
         point.y = matrix.f;
-        const start = bigWaveViewportState.enabled && bigWaveViewportState.window ? bigWaveViewportState.window.start : 0;
-        const column = Math.floor(columnAtLocalX(origin, point.matrixTransform(matrix.inverse()).x, getWaveUnitWidth(editor.value))) + start;
+        const localX = point.matrixTransform(matrix.inverse()).x;
+        const page = bigWaveViewportState.enabled ? bigWaveViewportState.window : null;
+        const index = Math.max(0, Math.floor(columnAtLocalX(origin, localX, unit)));
+        const column = page ? page.start + Math.min(page.size - 1, index) : index;
+        if (!Number.isFinite(column)) return false;
         state.currentColumn = Math.max(0, Math.min(state.maxColumn, column));
         if (side === 'left') state.currentColumn = Math.min(block.start, state.currentColumn);
         else state.currentColumn = Math.max(block.end, state.currentColumn);
+        return true;
+      };
+      const updatePreview = () => {
+        const previous = state.currentColumn;
+        if (!updateColumn()) { finish(true); return; }
+        if (state.currentColumn !== previous) refreshWaveDataFillControls(null, unit);
+      };
+      // A virtual pan replaces columns without firing a native scroller event.
+      state.refreshWindow = () => {
+        if (canPreview()) updatePreview();
       };
       const tick = () => {
         state.frame = 0;
-        if (waveDataFillDrag !== state) return;
-        if (state.originalText !== editor.value || state.documentName !== editingWaveDocumentName) { finish(true); return; }
-        if (!state.moved) return;
+        if (waveDataFillDrag !== state || !canPreview()) return;
         const rect = scroller.getBoundingClientRect();
         const distance = state.clientX < rect.left + 20 ? state.clientX - rect.left - 20
           : state.clientX > rect.right - 20 ? state.clientX - rect.right + 20 : 0;
@@ -8396,21 +9665,27 @@ ${lines.join('\n')}`;
             scheduleBigWaveViewportStart(next, 'data-fill-drag', false);
           }
         } else if (distance) scroller.scrollLeft += Math.sign(distance) * Math.min(18, Math.abs(distance) / 3);
-        updateColumn();
-        refreshWaveDataFillControls();
-        if (keepScrolling || Math.abs(scroller.scrollLeft - previousLeft) > 0.1) state.frame = requestAnimationFrame(tick);
+        updatePreview();
+        if (waveDataFillDrag === state && (keepScrolling || Math.abs(scroller.scrollLeft - previousLeft) > 0.1)) schedule();
       };
       const schedule = () => { if (!state.frame) state.frame = requestAnimationFrame(tick); };
       const move = e => {
         if (e.pointerId !== state.pointerId) return;
+        if ((e.pointerType === 'mouse' || e.pointerType === 'pen') && !(e.buttons & 1)) {
+          finish(true);
+          return;
+        }
         state.clientX = e.clientX;
-        state.moved = state.moved || Math.abs(state.clientX - state.startX) >= 3;
+        state.moved = state.moved || hasMoved();
         schedule();
-        e.preventDefault();
+        if (e.cancelable) e.preventDefault();
       };
       const finish = cancelled => {
         if (waveDataFillDrag !== state) return;
-        if (state.moved) updateColumn();
+        // A short drag may deliver only down and up. Never infer a release
+        // from a later hover, or write a preview belonging to another chart.
+        const commit = !cancelled && isCurrent() && (state.moved || hasMoved())
+          && originalText === editor.value && updateColumn();
         waveDataFillDrag = null;
         if (state.frame) cancelAnimationFrame(state.frame);
         if (bigWaveViewportState.pendingReason === 'data-fill-drag') {
@@ -8423,25 +9698,31 @@ ${lines.join('\n')}`;
         window.removeEventListener('pointerup', up);
         window.removeEventListener('pointercancel', cancel);
         window.removeEventListener('blur', blur);
+        window.removeEventListener('resize', blur);
+        document.removeEventListener('visibilitychange', visibilityChanged);
         scroller.removeEventListener('scroll', schedule);
         wavePanel.removeEventListener('lostpointercapture', cancel);
         try { if (wavePanel.hasPointerCapture(state.pointerId)) wavePanel.releasePointerCapture(state.pointerId); } catch (_) { /* The window may be closing. */ }
-        refreshWaveDataFillControls();
-        if (!cancelled && state.moved && state.originalText === editor.value && state.documentName === editingWaveDocumentName) {
-          applyWaveDataFill(block, state.currentColumn, side);
-        }
+        refreshWaveDataFillControls(null, unit);
+        if (commit) applyWaveDataFill(block, state.currentColumn, side);
       };
       const up = e => { if (e.pointerId === state.pointerId) { state.clientX = e.clientX; finish(false); } };
       const cancel = e => { if (e.pointerId === state.pointerId) finish(true); };
       const blur = () => finish(true);
+      const visibilityChanged = () => { if (document.hidden) finish(true); };
       state.cancel = blur;
       window.addEventListener('pointermove', move, { passive: false });
       window.addEventListener('pointerup', up);
       window.addEventListener('pointercancel', cancel);
       window.addEventListener('blur', blur);
+      window.addEventListener('resize', blur);
+      document.addEventListener('visibilitychange', visibilityChanged);
       scroller.addEventListener('scroll', schedule, { passive: true });
       wavePanel.addEventListener('lostpointercapture', cancel);
-      try { wavePanel.setPointerCapture(state.pointerId); } catch (_) { /* Window listeners still finish the drag. */ }
+      try {
+        wavePanel.setPointerCapture(state.pointerId);
+        state.captured = wavePanel.hasPointerCapture(state.pointerId);
+      } catch (_) { /* Window listeners still finish the drag. */ }
     }
 
     function updateColumnHighlight(lane, drawGroup, wave, colIndex, unitWidth, highlightClass) {
@@ -8561,6 +9842,70 @@ ${lines.join('\n')}`;
       else delete source.edgeOptions;
     }
 
+    function prepareSignalRowChange(source, previousSignals, bindings) {
+      const unnamed = signal => String(signal.name ?? '') === '';
+      let ranges, before, rows;
+      if (previousSignals.some(row => unnamed(row) || /^signal_\d+$/.test(row.name))) {
+        rows = flattenSignals(source.signal);
+        const positions = new Map(rows.map((signal, index) => [signal, index]));
+        // A move or splice normally needs just two or three runs. Keep no row data
+        // in history: an oscilloscope may be opened between the edit and its undo.
+        ranges = [];
+        previousSignals.forEach((signal, from) => {
+          const to = positions.get(signal);
+          if (to == null) return;
+          const last = ranges.at(-1);
+          if (last && last.from + last.count === from && last.to + last.count === to) last.count++;
+          else ranges.push({ from, to, count: 1 });
+        });
+        const core = window.VisualWaveDromScopeWorkerCore;
+        if (scopeTransientStates.size || scopeWindowOpenStates.size) before = core.scopeSourceBindings(previousSignals);
+        const dependent = rows.filter(row => row.scope?.formula || row.scope?.multiWave);
+        const state = scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, editingWaveDocumentName));
+        if (dependent.length || state) {
+          // Resolve once against the original row objects. Replacing names in sequence
+          // would turn a swap into two references to the same signal.
+          const owners = signals => {
+            const result = new Map();
+            signals.forEach((signal, index) => {
+              const name = String(signal.name ?? '') || ('signal_' + (index + 1));
+              if (!result.has(name)) result.set(name, signal);
+            });
+            return result;
+          };
+          const current = owners(rows);
+          const renames = new Map(), ambiguous = new Map();
+          for (const [name, signal] of owners(previousSignals)) {
+            if (!unnamed(signal)) {
+              if (current.has(name) && unnamed(current.get(name))) ambiguous.set(name, '');
+              continue;
+            }
+            const position = positions.get(signal);
+            const next = position == null ? name : 'signal_' + (position + 1);
+            if (current.has(next) && current.get(next) !== signal) ambiguous.set(name, '');
+            else if (next !== name) renames.set(name, next);
+          }
+          // A deleted dependency must not silently start reading its successor.
+          if (ambiguous.size && (dependent.some(row => scopeReferenceEdits(row.scope, ambiguous))
+              || Object.values(state?.formulas || {}).some(formula => scopeReferenceEdits({ formula }, ambiguous))
+              || Object.values(state?.multiWaves || {}).some(multiWave => scopeReferenceEdits({ multiWave }, ambiguous)))) {
+            setStatus(false, '操作会使公式或多波形引用到另一行，请先为相关信号设置不重复的名称');
+            return false;
+          }
+          for (const row of dependent) {
+            const edits = scopeReferenceEdits(row.scope, renames);
+            if (edits) Object.assign(row.scope, edits);
+          }
+        }
+      }
+      restoreSignalConfigs(source, bindings);
+      adjustEdgeLabelOffsetsAfterRowChange(source, previousSignals);
+      pushUndoBeforeChange();
+      if (ranges && pendingEditorHistoryEntry) pendingEditorHistoryEntry.scopeRowRanges = ranges;
+      if (before) syncScopeRowBindings(before, rows, ranges);
+      return true;
+    }
+
     function adjustEdgeLabelOffsetsAfterRowChange(source, previousSignals) {
       if (!Array.isArray(source.edge)) return false;
       const endpoints = new Set();
@@ -8581,6 +9926,7 @@ ${lines.join('\n')}`;
         const centers = new Map();
         let top = 0;
         signals.forEach((signal) => {
+          if (centers.size === endpoints.size) return;
           if (!extras.has(signal)) {
             // Parameterized data strings are split into labels before WaveDrom renders them.
             const row = typeof signal.data === 'string' && signal.data.includes('{')
@@ -8629,7 +9975,7 @@ ${lines.join('\n')}`;
         ? viewBox.width
         : Math.max(1, parseFloat(svg && svg.getAttribute('width') || '1'));
       const height = viewBox && viewBox.height > 0
-        ? viewBox.height
+        ? viewBox.height + (svg.__vwdExtraHeight || 0)
         : Math.max(1, parseFloat(svg && svg.getAttribute('height') || '1'));
       return { x, y, width, height, right: x + width, bottom: y + height };
     }
@@ -8639,7 +9985,7 @@ ${lines.join('\n')}`;
         const rect = svg.getBoundingClientRect();
         return {
           x: rect.width > 0 ? viewport.width / rect.width : 1,
-          y: rect.height > 0 ? viewport.height / rect.height : 1
+          y: rect.height > 0 ? (svg.viewBox?.baseVal.height || viewport.height) / rect.height : 1
         };
       } catch (_e) {
         return { x: 1, y: 1 };
@@ -8649,17 +9995,19 @@ ${lines.join('\n')}`;
     function getEdgeLabelSafeBounds(svg) {
       const viewport = getSvgViewportMetrics(svg);
       const scale = getSvgUserUnitScale(svg, viewport);
-      const visibleLanes = getWaveLaneGroups(svg).filter((lane) => (
-        !lane.classList.contains('wave-lane-hidden') && lane.style.display !== 'none'
-      ));
-      const drawBounds = visibleLanes
-        .map((lane) => getWaveLaneDrawFrame(lane))
-        .filter(Boolean);
-      let left = viewport.x;
-      let right = viewport.right;
-      if (drawBounds.length) {
-        left = Math.max(left, Math.min(...drawBounds.map((bounds) => bounds.x)));
+      // Row culling already found the leftmost drawing. Re-read just that
+      // lane's current transform so zoom and viewport changes still apply.
+      const first = svg.__vwdRowRenderState?.leftmostLane;
+      let minX = first && !isNavFilteringActive() ? getWaveLaneDrawFrame(first)?.x : null;
+      if (!Number.isFinite(minX)) {
+        for (const lane of getWaveLaneGroups(svg)) {
+          if (lane.classList.contains('wave-lane-hidden') || lane.style.display === 'none') continue;
+          const frame = getWaveLaneDrawFrame(lane);
+          if (frame && (minX == null || frame.x < minX)) minX = frame.x;
+        }
       }
+      let left = Math.max(viewport.x, minX ?? viewport.x);
+      let right = viewport.right;
       const horizontalPadding = EDGE_LABEL_SAFE_MARGIN_PX * scale.x;
       const verticalPadding = EDGE_LABEL_SAFE_MARGIN_PX * scale.y;
       if (right - left <= horizontalPadding * 2) {
@@ -8739,7 +10087,10 @@ ${lines.join('\n')}`;
       let correctionX = 0;
       let correctionY = 0;
       if (labelWidth > availableWidth) {
-        correctionX = (safe.left + safe.right - bounds.x - bounds.right) / 2;
+        // A one-column export may be narrower than the label. Keep the
+        // name column clear and let the image grow, not the cycle range.
+        correctionX = labelText.closest('.wave-screenshot-render-host')
+          ? safe.left - bounds.x : (safe.left + safe.right - bounds.x - bounds.right) / 2;
       } else if (bounds.x < safe.left) {
         correctionX = safe.left - bounds.x;
       } else if (bounds.right > safe.right) {
@@ -8760,12 +10111,12 @@ ${lines.join('\n')}`;
       };
     }
 
-    function positionEdgeLabels(svg, labels) {
+    function positionEdgeLabels(svg, labels, dragBounds) {
       if (!labels.length) return;
       // Read every bounding box in the same layout pass, then move only
       // labels that would cross a boundary. Never persist the corrections.
       for (const { text, offset } of labels) setEdgeLabelTransform(text, offset);
-      const safe = getEdgeLabelSafeBounds(svg);
+      const safe = dragBounds || getEdgeLabelSafeBounds(svg);
       for (const { text, offset } of labels) {
         text.__vwdEdgeLabelStoredOffset = offset;
         text.__vwdEdgeLabelEffectiveOffset = clampedEdgeLabelOffset(text, offset, safe);
@@ -8773,14 +10124,6 @@ ${lines.join('\n')}`;
       for (const { text, offset } of labels) {
         if (text.__vwdEdgeLabelEffectiveOffset !== offset) setEdgeLabelTransform(text, text.__vwdEdgeLabelEffectiveOffset);
       }
-    }
-
-    function applyEdgeLabelPosition(svg, labelText, index, source, requestedOffset) {
-      const offset = requestedOffset == null
-        ? getEdgeLabelOffsetOption(source, index)
-        : normalizeEdgeLabelOffset(requestedOffset);
-      positionEdgeLabels(svg, [{ text: labelText, offset }]);
-      return labelText.__vwdEdgeLabelEffectiveOffset;
     }
 
     function getEdgePresentation(edgeStr, source, index) {
@@ -8802,7 +10145,7 @@ ${lines.join('\n')}`;
 
     function findPresetIndexForEdge(edgeStr) {
       let source = null;
-      try { source = JSON.parse(editor.value); } catch (e) { /* ignore */ }
+      try { source = readConnectionSource(); } catch (e) { /* ignore */ }
       const edges = source && Array.isArray(source.edge) ? source.edge : [];
       const index = edges.indexOf(edgeStr);
       return CONNECTION_LINE_STYLES.indexOf(getEdgePresentation(edgeStr, source, index).lineStyle);
@@ -8936,7 +10279,7 @@ ${lines.join('\n')}`;
         const mapRef = pendingHighlightSourceMap;
         pendingHighlightLanes = null;
         pendingHighlightSourceMap = null;
-        if (lanesRef && mapRef) {
+        if (lanesRef?.length && mapRef && waveContainer.contains(lanesRef[0])) {
           updateConnectionPointHighlights(lanesRef, mapRef);
         }
       });
@@ -8948,7 +10291,7 @@ ${lines.join('\n')}`;
       const lanes = getWaveLaneGroups(svg);
       let sourceMap = [];
       try {
-        sourceMap = buildSignalSourceMap(editor.value);
+        sourceMap = getValidatedSignalSourceMap(editor.value);
       } catch (e) { /* ignore */ }
       scheduleConnectionHighlightUpdate(lanes, sourceMap);
     }
@@ -9037,14 +10380,19 @@ ${lines.join('\n')}`;
       }
       if (updatedRows) {
         for (const { index } of updatedRows) updateLane(lanes[index], index);
+      } else if (lanes[0]?.ownerSVGElement?.__vwdRowRenderState) {
+        // Evicted rows have no glyphs. Their highlights are restored on reveal.
+        for (const idx of lanes[0].ownerSVGElement.__vwdRowRenderState.loaded) updateLane(lanes[idx], idx);
       } else {
         lanes.forEach(updateLane);
       }
       refreshWaveDataFillControls(lanes, unitWidth);
     }
 
-    function restoreWaveSelection(lanes, sourceMap) {
-      if (selectedSignalIndex < 0
+    function restoreWaveSelection(lanes, sourceMap, clearStale = false) {
+      // A horizontal window change can replace the SVG between the two picks.
+      if (groupPickActive) lanes[groupPickStartIndex]?.classList.add('wave-group-pick-start');
+      if (!clearStale && selectedSignalIndex < 0
           && selectedGroupIndex < 0
           && vimVisualRowAnchor < 0
           && !connectionFromPoint
@@ -9065,6 +10413,7 @@ ${lines.join('\n')}`;
         : -1;
       const selectedBlock = getSelectedWaveBlock();
       lanes.forEach((lane, idx) => {
+        if (clearStale && idx !== groupPickStartIndex) lane.classList.remove('wave-group-pick-start');
         lane.classList.toggle(
           'wave-lane-selected',
           !!selectedBlock && idx >= selectedBlock.startRow && idx <= selectedBlock.endRow
@@ -9191,15 +10540,13 @@ ${lines.join('\n')}`;
       }
       if (!Array.isArray(parsed.signal)) parsed.signal = [];
 
-      pushUndoBeforeChange();
       const previousSignals = flattenSignals(parsed.signal);
       const bindings = captureSignalConfigs(parsed);
       const hasSelectedRow = selectedSignalIndex >= 0 && selectedSignalIndex < previousSignals.length;
       const insertedAfterSelection = hasSelectedRow
         && insertSignalAfterFlatIndex(parsed.signal, selectedSignalIndex, tpl);
       if (!insertedAfterSelection) parsed.signal.push(tpl);
-      restoreSignalConfigs(parsed, bindings);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, previousSignals);
+      if (!prepareSignalRowChange(parsed, previousSignals, bindings)) return false;
 
       const newText = editJson.stringify(parsed, null, 2);
       const newMap = buildSignalSourceMap(newText);
@@ -9253,9 +10600,7 @@ ${lines.join('\n')}`;
         return false;
       }
 
-      pushUndoBeforeChange();
-      restoreSignalConfigs(parsed, bindings);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, previousSignals);
+      if (!prepareSignalRowChange(parsed, previousSignals, bindings)) return false;
       const newText = editJson.stringify(parsed, null, 2);
       const newIndex = sourceIndex + 1;
       const newMap = buildSignalSourceMap(newText);
@@ -9373,68 +10718,82 @@ ${lines.join('\n')}`;
       }).join('\n');
     }
 
-    function groupSelectedSignalRow() {
-      beginGroupPick();
-    }
-
     function clearSelectedGroupState() {
+      const hadGroup = selectedGroupIndex >= 0;
+      const wasPicking = groupPickActive;
+      const start = groupPickStartIndex;
       selectedGroupIndex = -1;
       setGroupDeleteShortcutActive(false, 'clear-group-selection');
       groupPickActive = false;
       groupPickStartIndex = -1;
+      if (!wasPicking && !hadGroup) return;
+      const svg = waveContainer.querySelector('svg');
+      if (svg && start >= 0) getWaveLaneGroups(svg)[start]?.classList.remove('wave-group-pick-start');
+      if (svg && hadGroup) refreshGroupSelection(svg, []);
+      updateLegendAvailability();
     }
 
-    function beginGroupPick() {
-      exitWavePaintMode('group-mode');
-      if (groupPickActive) {
-        clearSelectedGroupState();
-        updateLegendAvailability();
-        setStatus(true, '已重选分组起点，请选择结束行');
-        return;
-      }
-
-      try {
-        JSON.parse(editor.value);
-      } catch (e) {
-        setStatus(false, 'JSON 错误，删除失败');
-        return;
-      }
-
-      const sourceMap = buildSignalSourceMap(editor.value);
-      if (!sourceMap.length) {
-        setStatus(false, 'JSON 错误，删除失败');
-        return;
-      }
-
-      if (isConnectionPickFlow()) {
-        setConnectionPickActive(false);
-      }
+    function clearSourcePickState(reason) {
+      clearSelectedGroupState();
       if (connectionAddSessionActive) {
         endConnectionAddSession();
+        refreshConnectionHighlightsFromDom();
+      }
+      clearConnectionSelectionContext(reason);
+    }
+
+    function clearWaveSelectionForGroup() {
+      setWaveClipboardShortcutActive(false, 'group-mode');
+      if (selectedSignalIndex < 0) return;
+      setSelectedSignal(-1, -1);
+      waveContainer.querySelectorAll('.wave-lane-selected').forEach(lane => lane.classList.remove('wave-lane-selected'));
+      refreshConnectionHighlightsFromDom();
+    }
+
+    function cancelGroupPick() {
+      clearSelectedGroupState();
+      setStatus(true, '已取消分组选择');
+    }
+
+    function toggleGroupPick() {
+      exitWavePaintMode('group-mode');
+      if (groupPickActive) return cancelGroupPick();
+
+      let sourceMap;
+      try {
+        sourceMap = getValidatedSignalSourceMap(editor.value);
+      } catch (e) {
+        setStatus(false, '请先修正 JSON 错误再分组');
+        return;
       }
 
-      clearSelectedGroupState();
+      if (!sourceMap.length) {
+        setStatus(false, '请先添加信号行再分组');
+        return;
+      }
+
+      clearSourcePickState('group-mode');
+      clearWaveSelectionForGroup();
       groupPickActive = true;
-      selectedSignalIndex = -1;
-      selectedWaveColumnIndex = -1;
-      groupPickStartIndex = -1;
       updateLegendAvailability();
       setStatus(true, '已进入分组模式，请先点击起始行');
     }
 
     function setSelectedGroup(index) {
-      clearSelectedGroupState();
+      clearSourcePickState('select-group');
+      clearWaveSelectionForGroup();
       const groupIndex = Number.isFinite(index) ? index : -1;
       selectedGroupIndex = groupIndex;
-      selectedSignalIndex = -1;
-      selectedWaveColumnIndex = -1;
       const svg = waveContainer.querySelector('svg');
       if (svg && selectedGroupIndex >= 0) {
         const groupMap = buildGroupSourceMap(editor.value || '');
         const group = groupMap[selectedGroupIndex];
         if (group) {
           refreshGroupSelection(svg, groupMap);
-          requestAnimationFrame(() => scrollEditorToGroup(group));
+          const revision = waveInteractionRevision;
+          requestAnimationFrame(() => {
+            if (revision === waveInteractionRevision && selectedGroupIndex === groupIndex) scrollEditorToGroup(group);
+          });
         } else {
           selectedGroupIndex = -1;
           refreshGroupSelection(svg, groupMap);
@@ -9449,40 +10808,29 @@ ${lines.join('\n')}`;
       if (!groupPickActive) return;
       if (groupPickStartIndex < 0) {
         groupPickStartIndex = rowIndex;
-        if (lanes) {
-          lanes.forEach((lane, idx) => lane.classList.toggle('wave-group-pick-start', idx === rowIndex));
-        }
+        lanes?.[rowIndex]?.classList.add('wave-group-pick-start');
         setStatus(true, '已选择起始行: ' + (rowIndex + 1) + '，请点击结束行');
         return;
       }
 
       const start = Math.min(groupPickStartIndex, rowIndex);
       const end = Math.max(groupPickStartIndex, rowIndex);
-      clearGroupPickStartMark(lanes);
-      groupPickActive = false;
-      if (!app.classList.contains('reading-mode')) {
-        setStatus(true, '已选择起始行: ' + (Math.min(groupPickStartIndex, rowIndex) + 1) + ' 到 ' + (end + 1));
-      }
+      clearSelectedGroupState();
       createGroupFromSignalRows(start, end);
-    }
-
-    function clearGroupPickStartMark(lanes) {
-      if (!lanes) return;
-      lanes.forEach((lane) => lane.classList.remove('wave-group-pick-start'));
     }
 
     function createGroupFromSignalRows(startIndex, endIndex) {
       const text = editor.value;
       const sourceMap = buildSignalSourceMap(text);
       if (!sourceMap.length || startIndex < 0 || endIndex < 0) {
-        setStatus(false, 'JSON 错误，删除失败');
+        setStatus(false, '未找到分组范围，请重新选择行');
         return;
       }
 
       const startSignal = sourceMap[startIndex];
       const endSignal = sourceMap[endIndex];
       if (!startSignal || !endSignal) {
-        setStatus(false, 'JSON 错误，删除失败');
+        setStatus(false, '分组范围已变化，请重新选择行');
         return;
       }
 
@@ -9611,9 +10959,7 @@ ${lines.join('\n')}`;
         return;
       }
 
-      pushUndoBeforeChange();
-      restoreSignalConfigs(parsed, bindings);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, previousSignals);
+      if (!prepareSignalRowChange(parsed, previousSignals, bindings)) return;
       const newText = editJson.stringify(parsed, null, 2);
       const movedEntry = buildSignalSourceMap(newText)[toIndex];
       adjustConnectionPointAfterRowMove(fromIndex, toIndex);
@@ -9654,12 +11000,10 @@ ${lines.join('\n')}`;
 
       const signalName = entry.signal.name || ('row' + deletedIndex);
       const bindings = captureSignalConfigs(parsed);
-      pushUndoBeforeChange();
       entry.parent.splice(entry.index, 1);
       pruneEmptySignalGroups(parsed.signal, new Set([entry.parent]));
-      restoreSignalConfigs(parsed, bindings);
       const cleanup = cleanupConnectionsAfterRowDelete(parsed);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, locations.map(item => item.signal));
+      if (!prepareSignalRowChange(parsed, locations.map(item => item.signal), bindings)) return;
       const newText = editJson.stringify(parsed, null, 2);
 
       const newCount = flattenSignals(parsed.signal || []).length;
@@ -9681,6 +11025,97 @@ ${lines.join('\n')}`;
 
     function findEdgeArrayBounds(text) {
       return findTopLevelArrayBounds(text, 'edge');
+    }
+
+    function readConnectionSource(text = editor.value) {
+      return (text === jsonDocumentSourceText && jsonDocumentSource) || JSON.parse(text);
+    }
+
+    function beginConnectionEdit(text) {
+      const original = text.length >= JSON_LARGE_TEXT_THRESHOLD && text === jsonDocumentSourceText && jsonDocumentSource;
+      if (original && Array.isArray(original.signal)
+          && (original.edge == null || (Array.isArray(original.edge) && original.edge.every(item => typeof item === 'string')))) {
+        const rows = buildSignalSourceMap(text, original);
+        // Nonstandard numeric literals inside edgeOptions require the lossless codec.
+        const options = original.edgeOptions != null && findTopLevelPropertyValueRange(text, 'edgeOptions');
+        if (rows.every(row => row.path && !Array.isArray(row.signal.children))
+            && (!options || (!options.duplicate && waveEditJson(text.slice(options.valueStart, options.valueEnd)) === JSON))) {
+          // Only node is mutable on a signal. Keep long wave, data and scope values shared.
+          const source = { ...original, signal: copySignalTree(original.signal) };
+          if (Array.isArray(source.edge)) source.edge = source.edge.slice();
+          if (Array.isArray(source.edgeOptions)) source.edgeOptions = source.edgeOptions.slice();
+          return { source, finish: () => finishConnectionEdit(text, original, source, rows) };
+        }
+      }
+      const codec = waveEditJson(text);
+      const source = codec.parse(text);
+      return { source, finish() {
+        const next = codec.stringify(source, null, 2);
+        return { text: next, source: codec === JSON ? source : JSON.parse(next) };
+      } };
+    }
+
+    function finishConnectionEdit(text, original, source, rows) {
+      const parts = [], edits = [], historyOperations = [];
+      function field(target, fragment, key, updated, offset = 0, row = -1) {
+        const edit = planWaveFieldEdit(target, fragment, key, (_, duplicate) => {
+          // Keep a shadowed older key inactive in both the text and the prepared source.
+          if (duplicate && updated[key] === undefined) updated[key] = key === 'node' ? '' : [];
+          return updated[key];
+        });
+        if (!edit) return;
+        const before = edit.previousRange?.map(pos => pos + offset) || null;
+        edits.push({ start: offset + edit.start, end: offset + edit.end, inserted: edit.prefix + edit.encoded,
+          prefixLength: edit.prefix.length, key, row, before });
+      }
+      const before = flattenSignals(original.signal);
+      const after = flattenSignals(source.signal);
+      if (before.length !== rows.length || after.length !== rows.length) throw new Error('无法定位连接端点所在行');
+      before.forEach((row, index) => {
+        if (row.node === after[index].node) return;
+        const { start, end } = rows[index];
+        field(row, text.slice(start, end), 'node', after[index], start, index);
+      });
+      if (JSON.stringify(source.edge) !== JSON.stringify(original.edge)) field(original, text, 'edge', source);
+      if (JSON.stringify(source.edgeOptions) !== JSON.stringify(original.edgeOptions)) {
+        field(original, text, 'edgeOptions', source);
+      }
+      // Coordinates are in the original document. History uses sequential positions.
+      let cursor = 0, delta = 0;
+      edits.sort((a, b) => a.start - b.start);
+      for (const { start, end, inserted, prefixLength, key, row, before } of edits) {
+        if (start < cursor) throw new Error('连接字段位置重叠');
+        const removed = text.slice(start, end);
+        parts.push(text.slice(cursor, start), inserted);
+        const position = start + delta;
+        const after = inserted ? [position + prefixLength, position + inserted.length] : null;
+        historyOperations.push({ start: position, removed, inserted, field: { key, row, before, after } });
+        delta += inserted.length - removed.length;
+        cursor = end;
+      }
+      parts.push(text.slice(cursor));
+      const next = parts.join('');
+      reuseConnectionLabelIndex(original, text, source, next, edits);
+      if (compactEditorSources.get(original) === text) compactEditorSources.set(source, next);
+      if (hasNativeWaveNumbers(text)) jsonWindowProjections.set(source, { text: next, source, codec: JSON });
+      return { text: next, source, normalized: true, historyOperations };
+    }
+
+    // Ranges belong to the exact verified patch, not to a reformatted or
+    // rebased entry. Never retain old signal arrays in undo history.
+    function sourceForConnectionHistory(text, nextText, patch) {
+      const original = jsonDocumentSource;
+      if (!patch?.connectionFields || !original || jsonDocumentSourceText !== text) return null;
+      const source = { ...original, signal: copySignalTree(original.signal) };
+      const rows = flattenSignals(source.signal);
+      for (const { key, row, before } of patch.connectionFields) {
+        const target = row < 0 ? source : rows[row];
+        if (!target) return null;
+        if (before) target[key] = JSON.parse(nextText.slice(before[0], before[1]));
+        else delete target[key];
+      }
+      reuseConnectionLabelIndex(original, text, source, nextText, patch.steps);
+      return source;
     }
 
     const NODE_ID_POOL = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -9714,11 +11149,11 @@ ${lines.join('\n')}`;
         return false;
       }
       try {
-        const parsed = JSON.parse(editor.value);
+        const parsed = readConnectionSource();
         const edges = Array.isArray(parsed.edge) ? parsed.edge : [];
         if (selectedEdgeIndex >= edges.length) throw new Error('edge index out of range');
         const edge = parseEdgeString(edges[selectedEdgeIndex]);
-        const sourceMap = buildSignalSourceMap(editor.value);
+        const sourceMap = buildSignalSourceMap(editor.value, parsed);
         connectionFromPoint = findConnectionPointByNodeId(sourceMap, edge.from);
         connectionToPoint = findConnectionPointByNodeId(sourceMap, edge.to);
         updateConnectionPointStatusUI();
@@ -9779,7 +11214,7 @@ ${lines.join('\n')}`;
       if (!el) return;
       let sourceMap = [];
       try {
-        sourceMap = buildSignalSourceMap(editor.value);
+        sourceMap = getValidatedSignalSourceMap(editor.value);
       } catch (e) { /* ignore */ }
 
       const fromLabel = connectionFromPoint
@@ -9818,25 +11253,26 @@ ${lines.join('\n')}`;
       if (hint) el.appendChild(document.createTextNode(hint));
     }
 
-    function handleConnectionPointClick(rowIndex, colIndex, svgPoint) {
+    function handleConnectionPointClick(rowIndex, colIndex) {
       if (!connectionPickActive) return false;
       if (isInsertingEdge) return true;
 
+      // A scroll between clicks can replace the SVG. Only document coordinates survive it.
+      const point = { rowIndex, colIndex };
       if (connectionEndpointEditMode === 'from' || connectionEndpointEditMode === 'to') {
         const endpoint = connectionEndpointEditMode;
-        const point = Object.assign({ rowIndex, colIndex }, svgPoint || {});
         return modifySelectedEdgeEndpoint(endpoint, point) ? 'endpoint-updated' : true;
       }
 
       if (!connectionAddSessionActive) return false;
 
       if (!connectionFromPoint) {
-        connectionFromPoint = Object.assign({ rowIndex, colIndex }, svgPoint || {});
+        connectionFromPoint = point;
         setStatus(true, '已选连接起点 [' + rowIndex + ',' + colIndex + ']，请选择终点');
       } else if (!connectionToPoint) {
-        connectionToPoint = Object.assign({ rowIndex, colIndex }, svgPoint || {});
+        connectionToPoint = point;
       } else {
-        connectionFromPoint = Object.assign({ rowIndex, colIndex }, svgPoint || {});
+        connectionFromPoint = point;
         connectionToPoint = null;
         setStatus(true, '已重选连接起点，请选择终点');
       }
@@ -10025,11 +11461,12 @@ ${lines.join('\n')}`;
       if ((endpoint !== 'from' && endpoint !== 'to') || selectedEdgeIndex < 0 || !point) return false;
 
       const text = editor.value;
-      const codec = waveEditJson(text);
+      let edit;
       let parsed;
       let sourceMap;
       try {
-        parsed = codec.parse(text);
+        edit = beginConnectionEdit(text);
+        parsed = edit.source;
         sourceMap = collectSignalLocations(parsed.signal);
       } catch (e) {
         setStatus(false, 'JSON 错误，无法修改连接端点');
@@ -10083,7 +11520,7 @@ ${lines.join('\n')}`;
       const newFrom = endpoint === 'from' ? newNode : current.from;
       const newTo = endpoint === 'to' ? newNode : current.to;
       const newEdgeStr = formatEdgeFromParts(newFrom, newTo, current.prefix, current.arrow, current.label);
-      let newText;
+      let change;
       let orphanCleanup = { removedNodes: [], changedSignalCount: 0 };
       try {
         if (!existingNode) entry.signal.node = ensureNodeCharAtColumn(entry.signal, safeCol, newNode).node;
@@ -10093,13 +11530,13 @@ ${lines.join('\n')}`;
           throw new Error('endpoint replacement failed');
         }
         orphanCleanup = cleanupOrphanedNodesInParsedSource(parsed);
-        newText = codec.stringify(parsed, null, 2);
+        change = edit.finish();
       } catch (e) {
         setStatus(false, '连接端点修改后 JSON 校验失败');
         return false;
       }
 
-      const edgePosition = findEdgePositionInText(newText, selectedEdgeIndex);
+      const edgePosition = findEdgePositionInText(change.text, selectedEdgeIndex, change.historyOperations);
       if (!edgePosition) {
         setStatus(false, '无法定位修改后的连接线');
         return false;
@@ -10108,7 +11545,8 @@ ${lines.join('\n')}`;
       pushUndoBeforeChange();
       connectionEndpointEditMode = '';
       connectionPickActive = false;
-      applyEditorChange(newText, edgePosition.absStart, edgePosition.absEnd, {
+      applyEditorChange(change.text, edgePosition.absStart, edgePosition.absEnd, {
+        ...change,
         skipFocus: true,
         onRenderComplete: () => {
           syncConnectionPointsFromSelectedEdge();
@@ -10152,7 +11590,7 @@ ${lines.join('\n')}`;
     function updateEdgeLabelEditUI() {
       if (selectedEdgeIndex >= 0) {
         try {
-          const parsed = JSON.parse(editor.value);
+          const parsed = readConnectionSource();
           const edges = parsed.edge || [];
           if (selectedEdgeIndex < edges.length) {
             const presentation = getEdgePresentation(edges[selectedEdgeIndex], parsed, selectedEdgeIndex);
@@ -10165,8 +11603,9 @@ ${lines.join('\n')}`;
       updateConnectionPropertiesUI();
     }
 
-    function findEdgePositionInText(text, index) {
-      const bounds = findEdgeArrayBounds(text);
+    function findEdgePositionInText(text, index, operations) {
+      const range = operations?.find(op => op.field?.key === 'edge')?.field.after;
+      const bounds = range ? { arrStart: range[0] + 1, arrEnd: range[1] - 1 } : findEdgeArrayBounds(text);
       if (!bounds || !Number.isInteger(index) || index < 0) return null;
       // Match by array position. Identical labels, escaped characters and nested metadata are valid.
       let start = bounds.arrStart;
@@ -10183,14 +11622,8 @@ ${lines.join('\n')}`;
       return null;
     }
 
-    function replaceEdgeAtIndex(text, index, newEdgeStr) {
-      const pos = findEdgePositionInText(text, index);
-      if (!pos) return text;
-      const newEdgeJson = JSON.stringify(newEdgeStr);
-      return text.slice(0, pos.absStart) + newEdgeJson + text.slice(pos.absEnd);
-    }
-
     function selectEdge(index) {
+      clearSelectedGroupState();
       connectionEndpointEditMode = '';
       connectionPickActive = false;
       selectedEdgeIndex = index;
@@ -10201,7 +11634,7 @@ ${lines.join('\n')}`;
       highlightSelectedEdgeInSvg();
       if (index >= 0) {
         try {
-          const edges = JSON.parse(editor.value).edge || [];
+          const edges = readConnectionSource().edge || [];
           if (index < edges.length) {
             setStatus(true, '已选中连接: ' + edges[index]);
             vwdDebugLog('connection', { phase: 'edge-selected', index, edge: edges[index] });
@@ -10213,6 +11646,7 @@ ${lines.join('\n')}`;
     }
 
     function clearEdgeSelection() {
+      if (edgeLabelDragState) finishEdgeLabelDrag(null, true);
       selectedEdgeIndex = -1;
       connectionEndpointEditMode = '';
       if (!connectionAddSessionActive) connectionPickActive = false;
@@ -10270,11 +11704,11 @@ ${lines.join('\n')}`;
       }
     }
 
-    function positionEdgeLabelMoveHandle(svg, handle, labelText) {
+    function positionEdgeLabelMoveHandle(svg, handle, labelText, dragBounds) {
       const bounds = getEdgeLabelVisualBounds(labelText);
       if (!bounds) return false;
-      const viewport = getSvgViewportMetrics(svg);
-      const scale = getSvgUserUnitScale(svg, viewport);
+      const viewport = dragBounds?.viewport || getSvgViewportMetrics(svg);
+      const scale = dragBounds?.scale || getSvgUserUnitScale(svg, viewport);
       const handleWidth = EDGE_LABEL_MOVE_HANDLE_SIZE_PX * scale.x;
       const handleHeight = EDGE_LABEL_MOVE_HANDLE_SIZE_PX * scale.y;
       const halfWidth = handleWidth / 2;
@@ -10304,27 +11738,27 @@ ${lines.join('\n')}`;
     }
 
     function persistEdgeLabelOffset(index, offset) {
-      const editJson = waveEditJson(editor.value);
-      let parsed;
+      const content = editor.value;
+      let previous, next, updated;
       try {
-        parsed = editJson.parse(editor.value);
+        const source = readConnectionSource(content);
+        if (!Array.isArray(source?.edge) || index < 0 || index >= source.edge.length) return false;
+        previous = getEdgeLabelOffsetOption(source, index);
+        updated = rewriteWaveMetadata(source, content, 'edgeOptions', (options, duplicate) => {
+          const edit = { edgeOptions: options };
+          setEdgeLabelOffsetOption(edit, index, offset);
+          // Resetting the last offset must not expose a shadowed older value.
+          return edit.edgeOptions || (duplicate ? [] : undefined);
+        });
+        next = getEdgeLabelOffsetOption(updated.source, index);
       } catch (_e) {
         setStatus(false, 'JSON 错误，无法保存连接标签位置');
         return false;
       }
-      const edges = Array.isArray(parsed.edge) ? parsed.edge : [];
-      if (index < 0 || index >= edges.length) return false;
-      const previous = getEdgeLabelOffsetOption(parsed, index);
-      setEdgeLabelOffsetOption(parsed, index, offset);
-      const next = getEdgeLabelOffsetOption(parsed, index);
       if (Math.abs(previous.x - next.x) < 0.01 && Math.abs(previous.y - next.y) < 0.01) {
         return false;
       }
-      const newText = editJson.stringify(parsed, null, 2);
-      const selectionStart = editor.selectionStart;
-      const selectionEnd = editor.selectionEnd;
-      pushUndoBeforeChange(newText);
-      applyEditorChange(newText, selectionStart, selectionEnd);
+      applyWaveMetadataEdit(content, updated, 'edge-label-offset');
       setStatus(true, '已移动连接标签');
       vwdDebugLog('connection-label', {
         phase: 'position-commit',
@@ -10335,26 +11769,67 @@ ${lines.join('\n')}`;
       return true;
     }
 
+    function isCurrentEdgeLabelDrag(state) {
+      return state.revision === waveInteractionRevision && state.libraryId === currentWaveLibraryId
+        && state.documentName === editingWaveDocumentName && state.index === selectedEdgeIndex;
+    }
+
+    function updateEdgeLabelDrag(state) {
+      if (!isCurrentEdgeLabelDrag(state)) return false;
+      // Column paging can replace both the SVG and the label. Rebase the
+      // grab point on the same edge, never on another label with equal text.
+      if (!waveContainer.contains(state.handle) || !waveContainer.contains(state.labelText)) {
+        const svg = waveContainer.querySelector('svg');
+        const selector = '[data-vwd-edge-index="' + state.index + '"]';
+        const labelText = svg?.querySelector('.wave-edge-label-text' + selector);
+        const handle = svg?.querySelector('.wave-edge-label-move-handle' + selector);
+        if (!labelText || !handle) return false;
+        const rect = labelText.getBoundingClientRect();
+        state.svg = svg;
+        state.labelText = labelText;
+        state.handle = handle;
+        handle.classList.add('dragging');
+        state.startPoint = edgeLabelParentPointFromClient(labelText, rect.x + state.grabX, rect.y + state.grabY);
+        state.startOffset = labelText.__vwdEdgeLabelEffectiveOffset || state.original;
+        state.bounds = null;
+      }
+      const point = edgeLabelParentPointFromClient(state.labelText, state.clientX, state.clientY);
+      const dx = point.x - state.startPoint.x, dy = point.y - state.startPoint.y;
+      if (!state.moved && Math.hypot(dx, dy) < 2) return true;
+      state.moved = true;
+      const offset = { x: state.startOffset.x + dx, y: state.startOffset.y + dy };
+      // Neither the row origins nor the SVG viewport change on a native scroll.
+      if (!state.bounds) state.bounds = getEdgeLabelSafeBounds(state.svg);
+      positionEdgeLabels(state.svg, [{ text: state.labelText, offset }], state.bounds);
+      state.lastOffset = state.labelText.__vwdEdgeLabelEffectiveOffset;
+      positionEdgeLabelMoveHandle(state.svg, state.handle, state.labelText, state.bounds);
+      return true;
+    }
+
+    function scheduleEdgeLabelDrag() {
+      const state = edgeLabelDragState;
+      if (!state || state.frame) return;
+      state.frame = requestAnimationFrame(() => {
+        state.frame = 0;
+        if (state !== edgeLabelDragState) return;
+        if ((state.captured && !wavePanel.hasPointerCapture(state.pointerId)) || !updateEdgeLabelDrag(state)) {
+          finishEdgeLabelDrag(null, true);
+        }
+      });
+    }
+
     function moveEdgeLabelDrag(event) {
       const state = edgeLabelDragState;
       if (!state || event.pointerId !== state.pointerId) return;
-      event.preventDefault();
+      if ((event.pointerType === 'mouse' || event.pointerType === 'pen') && !(event.buttons & 1)) {
+        finishEdgeLabelDrag(event, true);
+        return;
+      }
+      if (event.cancelable) event.preventDefault();
       event.stopPropagation();
-      const point = edgeLabelParentPointFromClient(state.labelText, event.clientX, event.clientY);
-      const nextOffset = {
-        x: state.startOffset.x + point.x - state.startPoint.x,
-        y: state.startOffset.y + point.y - state.startPoint.y
-      };
-      state.lastOffset = applyEdgeLabelPosition(
-        state.svg,
-        state.labelText,
-        state.index,
-        state.source,
-        nextOffset
-      );
-      state.moved = state.moved
-        || Math.hypot(event.clientX - state.startClientX, event.clientY - state.startClientY) >= 2;
-      positionEdgeLabelMoveHandle(state.svg, state.handle, state.labelText);
+      state.clientX = event.clientX;
+      state.clientY = event.clientY;
+      scheduleEdgeLabelDrag();
     }
 
     function removeEdgeLabelDragDocumentListeners() {
@@ -10362,6 +11837,9 @@ ${lines.join('\n')}`;
       document.removeEventListener('pointerup', finishEdgeLabelDragFromDocument, true);
       document.removeEventListener('pointercancel', cancelEdgeLabelDragFromDocument, true);
       window.removeEventListener('blur', cancelEdgeLabelDragFromDocument);
+      window.removeEventListener('resize', cancelEdgeLabelDragFromDocument);
+      document.removeEventListener('visibilitychange', cancelEdgeLabelDragFromDocument);
+      wavePanel.removeEventListener('lostpointercapture', cancelEdgeLabelDragFromDocument);
     }
 
     function finishEdgeLabelDragFromDocument(event) {
@@ -10369,26 +11847,33 @@ ${lines.join('\n')}`;
     }
 
     function cancelEdgeLabelDragFromDocument(event) {
-      finishEdgeLabelDrag(event.type === 'blur' ? null : event, true);
+      if (event.type === 'visibilitychange' && !document.hidden) return;
+      if (event.type === 'lostpointercapture' && event.target !== wavePanel) return;
+      finishEdgeLabelDrag(event.pointerId == null ? null : event, true);
     }
 
     function finishEdgeLabelDrag(event, cancelled) {
       const state = edgeLabelDragState;
       if (!state || (event && event.pointerId !== state.pointerId)) return;
       edgeLabelDragState = null;
+      if (state.frame) cancelAnimationFrame(state.frame);
       removeEdgeLabelDragDocumentListeners();
+      if (!cancelled && event) {
+        state.clientX = event.clientX;
+        state.clientY = event.clientY;
+        cancelled = !updateEdgeLabelDrag(state);
+      }
       document.body.classList.remove('wave-edge-label-dragging');
       state.handle.classList.remove('dragging');
       try {
-        if (state.handle.hasPointerCapture(state.pointerId)) {
-          state.handle.releasePointerCapture(state.pointerId);
+        if (wavePanel.hasPointerCapture(state.pointerId)) {
+          wavePanel.releasePointerCapture(state.pointerId);
         }
       } catch (_e) { /* capture may already be gone */ }
-      if (!state.svg.isConnected || !waveContainer.contains(state.svg)) return;
-      if (cancelled || !state.moved || state.documentName !== editingWaveDocumentName
-          || state.sourceText !== editor.value || state.index !== selectedEdgeIndex) {
-        applyEdgeLabelPosition(state.svg, state.labelText, state.index, state.source);
-        if (state.handle.isConnected) positionEdgeLabelMoveHandle(state.svg, state.handle, state.labelText);
+      if (!waveContainer.contains(state.labelText)) return;
+      if (cancelled || !state.moved || !isCurrentEdgeLabelDrag(state) || state.sourceText !== editor.value) {
+        positionEdgeLabels(state.svg, [{ text: state.labelText, offset: state.original }], state.bounds);
+        if (state.handle.isConnected) positionEdgeLabelMoveHandle(state.svg, state.handle, state.labelText, state.bounds);
         vwdDebugLog('connection-label', { phase: 'position-cancel', edgeIndex: state.index });
         return;
       }
@@ -10402,34 +11887,38 @@ ${lines.join('\n')}`;
     }
 
     function startEdgeLabelDrag(event, svg, handle, labelText, index) {
-      if (event.button !== 0 || selectedEdgeIndex !== index || edgeLabelDragState) return;
+      if (event.button !== 0 || event.isPrimary === false || selectedEdgeIndex !== index || edgeLabelDragState) return;
+      const sourceText = editor.value;
       let source;
       try {
-        source = JSON.parse(editor.value);
+        source = readConnectionSource(sourceText);
       } catch (_e) {
         setStatus(false, 'JSON 错误，无法移动连接标签');
         return;
       }
       event.preventDefault();
       event.stopPropagation();
+      const rect = labelText.getBoundingClientRect();
       const startPoint = edgeLabelParentPointFromClient(labelText, event.clientX, event.clientY);
-      const startOffset = normalizeEdgeLabelOffset(
-        labelText.__vwdEdgeLabelEffectiveOffset || getEdgeLabelOffsetOption(source, index)
-      );
+      const original = getEdgeLabelOffsetOption(source, index);
+      const startOffset = labelText.__vwdEdgeLabelEffectiveOffset || original;
       edgeLabelDragState = {
         pointerId: event.pointerId,
+        libraryId: currentWaveLibraryId,
+        revision: waveInteractionRevision,
         documentName: editingWaveDocumentName,
-        sourceText: editor.value,
+        sourceText,
         svg,
         handle,
         labelText,
         index,
-        source,
+        original,
         startPoint,
         startOffset,
         lastOffset: startOffset,
-        startClientX: event.clientX,
-        startClientY: event.clientY,
+        clientX: event.clientX, clientY: event.clientY,
+        grabX: event.clientX - rect.x, grabY: event.clientY - rect.y,
+        frame: 0,
         moved: false
       };
       document.body.classList.add('wave-edge-label-dragging');
@@ -10438,7 +11927,14 @@ ${lines.join('\n')}`;
       document.addEventListener('pointerup', finishEdgeLabelDragFromDocument, true);
       document.addEventListener('pointercancel', cancelEdgeLabelDragFromDocument, true);
       window.addEventListener('blur', cancelEdgeLabelDragFromDocument);
-      try { handle.setPointerCapture(event.pointerId); } catch (_e) { /* use local events */ }
+      window.addEventListener('resize', cancelEdgeLabelDragFromDocument);
+      document.addEventListener('visibilitychange', cancelEdgeLabelDragFromDocument);
+      wavePanel.addEventListener('lostpointercapture', cancelEdgeLabelDragFromDocument);
+      // The panel survives virtual column changes, unlike the SVG handle.
+      try {
+        wavePanel.setPointerCapture(event.pointerId);
+        edgeLabelDragState.captured = wavePanel.hasPointerCapture(event.pointerId);
+      } catch (_e) { /* Document listeners still track the pointer. */ }
       vwdDebugLog('connection-label', {
         phase: 'position-start',
         edgeIndex: index,
@@ -10475,7 +11971,6 @@ ${lines.join('\n')}`;
       handle.addEventListener('pointerdown', (event) => {
         startEdgeLabelDrag(event, svg, handle, labelText, index);
       });
-      handle.addEventListener('lostpointercapture', cancelEdgeLabelDragFromDocument);
       handle.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -10573,7 +12068,7 @@ ${lines.join('\n')}`;
 
       let edges;
       try {
-        edges = JSON.parse(editor.value).edge || [];
+        edges = readConnectionSource().edge || [];
       } catch (_e) {
         setStatus(false, 'JSON 错误，无法编辑连接标签');
         return false;
@@ -10642,7 +12137,7 @@ ${lines.join('\n')}`;
 
         let currentEdges;
         try {
-          currentEdges = JSON.parse(editor.value).edge || [];
+          currentEdges = readConnectionSource().edge || [];
         } catch (_e) {
           setStatus(false, 'JSON 错误，无法更新连接标签');
           return;
@@ -10670,7 +12165,7 @@ ${lines.join('\n')}`;
         vwdDebugLog('connection-label', { phase: 'cancel', edgeIndex: index });
       };
       overlay.__vwdCommit = commit;
-      overlay.addEventListener('blur', () => commit('blur'));
+      onInlineEditorBlur(overlay, commit);
       overlay.addEventListener('keydown', (event) => {
         event.stopPropagation();
         if (event.isComposing || event.keyCode === 229) return;
@@ -10692,15 +12187,16 @@ ${lines.join('\n')}`;
     }
 
     function modifyEdgeAtIndex(index, newEdgeStr, lineStyle, arrowStyle) {
-      let parsed;
+      let edit;
       try {
-        parsed = JSON.parse(editor.value);
+        edit = beginConnectionEdit(editor.value);
       } catch (e) {
         setStatus(false, 'JSON 错误，无法修改连接');
         return false;
       }
 
-      const edges = parsed.edge || [];
+      const updated = edit.source;
+      const edges = updated.edge || [];
       if (index < 0 || index >= edges.length) return false;
 
       const originalEdge = parseEdgeString(edges[index]);
@@ -10719,18 +12215,10 @@ ${lines.join('\n')}`;
         );
       }
 
-      const text = editor.value;
-      const edgeTextChanged = newEdgeStr !== edges[index];
-      let newText = edgeTextChanged ? replaceEdgeAtIndex(text, index, newEdgeStr) : text;
-      if (edgeTextChanged && newText === text) {
-        setStatus(false, 'JSON 错误，无法修改连接');
-        return false;
-      }
-
+      let change;
       let orphanCleanup = { removedNodes: [], changedSignalCount: 0 };
       try {
-        const codec = waveEditJson(newText);
-        const updated = codec.parse(newText);
+        edges[index] = newEdgeStr;
         if (lineStyle || arrowStyle) {
           setEdgeLineStyleOption(updated, index, lineStyle || connectionLineStyle, arrowStyle || connectionArrowStyle);
         }
@@ -10746,20 +12234,20 @@ ${lines.join('\n')}`;
           return false;
         }
         orphanCleanup = cleanupOrphanedNodesInParsedSource(updated);
-        newText = codec.stringify(updated, null, 2);
+        change = edit.finish();
       } catch (e) {
         setStatus(false, '连接修改后 JSON 校验失败');
         return false;
       }
 
-      pushUndoBeforeChange();
-      const pos = findEdgePositionInText(newText, index);
+      const pos = findEdgePositionInText(change.text, index, change.historyOperations);
       if (!pos) {
         setStatus(false, 'JSON 错误，无法修改连接');
         return false;
       }
-      applyEditorChange(newText, pos.absStart, pos.absEnd);
-      scrollEditorToEdge(newText, index, pos);
+      pushUndoBeforeChange();
+      applyEditorChange(change.text, pos.absStart, pos.absEnd, change);
+      scrollEditorToEdge(change.text, index, pos);
       vwdDebugLog('connection', {
         phase: 'edge-modified',
         index,
@@ -10783,7 +12271,7 @@ ${lines.join('\n')}`;
 
       let parsed;
       try {
-        parsed = JSON.parse(editor.value);
+        parsed = readConnectionSource();
       } catch (e) {
         setStatus(false, 'JSON 错误，无法修改连接');
         return false;
@@ -10891,6 +12379,7 @@ ${lines.join('\n')}`;
     function beginEdgeAddSession() {
       exitWavePaintMode('connection-add');
       if (isInsertingEdge) return;
+      clearSelectedGroupState();
       endConnectionAddSession();
       connectionSelectActive = false;
       app.classList.remove('connection-select-mode');
@@ -10915,6 +12404,7 @@ ${lines.join('\n')}`;
     function beginEdgeSelectSession() {
       exitWavePaintMode('connection-select');
       if (isInsertingEdge) return;
+      clearSelectedGroupState();
       endConnectionAddSession();
       connectionSelectActive = true;
       app.classList.add('connection-select-mode');
@@ -10976,28 +12466,17 @@ ${lines.join('\n')}`;
       return screenPoint.matrixTransform(svg.getScreenCTM().inverse()).y;
     }
 
-    function getOptimisticEdgePoint(point, sourceMap) {
+    function getOptimisticEdgePoint(point, localColumn) {
       const svg = waveContainer.querySelector('svg');
       if (!svg || !point) return null;
       const lane = getWaveLaneGroups(svg)[point.rowIndex];
       if (!lane) return null;
       const laneCenterY = getLaneCenterSvgY(svg, lane);
-      if (Number.isFinite(point.svgX) && Number.isFinite(point.svgY)) {
-        return {
-          x: point.svgX,
-          y: Number.isFinite(laneCenterY) ? laneCenterY : point.svgY
-        };
-      }
       const drawGroup = lane.querySelector('[id^="wavelane_draw_"]');
       const coordinateGroup = drawGroup || lane;
-      if (!coordinateGroup.getCTM) return null;
-
-      const signal = sourceMap && sourceMap[point.rowIndex] && sourceMap[point.rowIndex].signal;
-      const fullWave = signal ? (signal.wave || '') : '';
-      const renderContext = getBigWaveRowRenderContext(point.rowIndex, fullWave);
-      const localColumn = bigWaveViewportState.enabled && bigWaveViewportState.window
-        ? Math.max(0, Math.min(bigWaveViewportState.window.size, point.colIndex - renderContext.start))
-        : point.colIndex;
+      const matrix = coordinateGroup.getScreenCTM();
+      const root = svg.getScreenCTM();
+      if (!matrix || !root) return null;
       const unitWidth = getWaveUnitWidth(editor.value);
       const x = getBoundaryXForColumn(drawGroup, localColumn, unitWidth);
 
@@ -11010,7 +12489,7 @@ ${lines.join('\n')}`;
       const svgPoint = svg.createSVGPoint();
       svgPoint.x = x;
       svgPoint.y = y;
-      const resolved = svgPoint.matrixTransform(coordinateGroup.getCTM());
+      const resolved = svgPoint.matrixTransform(matrix).matrixTransform(root.inverse());
       return {
         x: resolved.x,
         y: Number.isFinite(laneCenterY) ? laneCenterY : resolved.y
@@ -11047,22 +12526,60 @@ ${lines.join('\n')}`;
       return 'M ' + fromPt.x + ',' + fromPt.y + ' ' + toPt.x + ',' + toPt.y;
     }
 
-    function optimisticEdgeStyle(edgeStr, lineStyle, arrowStyle) {
+    let edgeMarkerSequence = 0;
+
+    function edgeMarkerUrl(svg, name) {
+      // WebKit can draw shared glyphs but drops markers owned by another SVG.
+      // Keep each used marker local and give it a document-unique fragment ID.
+      const skin = svg?.__vwdPreviewSkin;
+      if (!skin) return 'url(#' + name + ')';
+      const markers = svg.__vwdEdgeMarkers ||= new Map();
+      if (!markers.has(name)) {
+        const original = skin.getElementById(name);
+        if (!original) return 'url(#' + name + ')';
+        const marker = original.cloneNode(true);
+        marker.id = 'vwd-' + name + '-' + (++edgeMarkerSequence);
+        let defs = svg.querySelector('defs');
+        if (!defs) {
+          defs = document.createElementNS(svg.namespaceURI, 'defs');
+          svg.prepend(defs);
+        }
+        defs.appendChild(marker);
+        markers.set(name, 'url(#' + marker.id + ')');
+      }
+      return markers.get(name);
+    }
+
+    function optimisticEdgeStyle(edgeStr, lineStyle, arrowStyle, svg) {
       const parsed = parseEdgeString(edgeStr);
       const parts = ['stroke:#0041c4', 'stroke-width:1', 'fill:none'];
       const effectiveArrow = arrowStyle || (parsed.arrow.includes('<') ? 'both' : 'end');
-      if (effectiveArrow === 'end' || effectiveArrow === 'both') parts.push('marker-end:url(#arrowhead)');
-      if (effectiveArrow === 'start' || effectiveArrow === 'both') parts.push('marker-start:url(#arrowtail)');
+      if (effectiveArrow === 'end' || effectiveArrow === 'both') parts.push('marker-end:' + edgeMarkerUrl(svg, 'arrowhead'));
+      if (effectiveArrow === 'start' || effectiveArrow === 'both') parts.push('marker-start:' + edgeMarkerUrl(svg, 'arrowtail'));
       if (lineStyle === 'dashed') parts.push('stroke-dasharray:6 4');
-      if (parsed.arrow === '+') parts.push('marker-end:url(#tee)', 'marker-start:url(#tee)', 'stroke:#00F');
+      if (parsed.arrow === '+') {
+        const tee = edgeMarkerUrl(svg, 'tee');
+        parts.push('marker-end:' + tee, 'marker-start:' + tee, 'stroke:#00F');
+      }
       return parts.join(';');
     }
 
-    function appendOptimisticEdge(edgeStr, fromPoint, toPoint, edgeIndex, sourceMap, lineStyle, arrowStyle) {
+    function appendOptimisticEdge(source, fromPoint, toPoint, edgeIndex, lineStyle, arrowStyle) {
       const svg = waveContainer.querySelector('svg');
       if (!svg) return;
-      const fromSvg = getOptimisticEdgePoint(fromPoint, sourceMap);
-      const toSvg = getOptimisticEdgePoint(toPoint, sourceMap);
+      const edgeStr = source.edge[edgeIndex];
+      const parsed = parseEdgeString(edgeStr);
+      const viewport = bigWaveViewportState.enabled && bigWaveViewportState.window;
+      const start = viewport ? viewport.start : 0;
+      const column = point => viewport
+        ? Math.max(0, Math.min(viewport.size, point.colIndex - start)) : point.colIndex;
+      const fromCol = column(fromPoint), toCol = column(toPoint);
+      // A clipped edge touching only one boundary has no visible span.
+      // Real vertical edges on either boundary are still visible.
+      if (viewport && fromCol === toCol && (fromPoint.colIndex !== toPoint.colIndex
+          || fromCol + start !== fromPoint.colIndex)) return;
+      const fromSvg = getOptimisticEdgePoint(fromPoint, fromCol);
+      const toSvg = getOptimisticEdgePoint(toPoint, toCol);
       if (!fromSvg || !toSvg) return;
       if (fromPoint.rowIndex === toPoint.rowIndex) {
         const sharedY = (fromSvg.y + toSvg.y) / 2;
@@ -11077,11 +12594,10 @@ ${lines.join('\n')}`;
         svg.appendChild(arcGroup);
       }
 
-      const parsed = parseEdgeString(edgeStr);
       const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       path.setAttribute('id', 'gmark_' + parsed.from + '_' + parsed.to);
       path.setAttribute('d', buildOptimisticEdgePath(edgeStr, fromSvg, toSvg));
-      path.setAttribute('style', optimisticEdgeStyle(edgeStr, lineStyle, arrowStyle));
+      path.setAttribute('style', optimisticEdgeStyle(edgeStr, lineStyle, arrowStyle, svg));
       path.classList.add('wave-edge-interactive');
       path.dataset.vwdEdgeIndex = String(edgeIndex);
       path.dataset.vwdEdgeBound = '1';
@@ -11122,8 +12638,8 @@ ${lines.join('\n')}`;
         try {
           if (editingWaveDocumentName !== documentName || editor.value !== sourceText
               || (fromPickFlow && !connectionAddSessionActive)) return;
-          const codec = waveEditJson(sourceText);
-          const updatedSource = codec.parse(sourceText);
+          const edit = beginConnectionEdit(sourceText);
+          const updatedSource = edit.source;
           const sourceMap = collectSignalLocations(updatedSource.signal);
           const prepared = prepareEdgeEndpoints(updatedSource, endpoints.from, endpoints.to, sourceMap);
           if (prepared.error) {
@@ -11148,8 +12664,9 @@ ${lines.join('\n')}`;
             connectionArrowStyle
           );
           const orphanCleanup = cleanupOrphanedNodesInParsedSource(updatedSource);
-          const newText = codec.stringify(updatedSource, null, 2);
-          const newEdgePos = findEdgePositionInText(newText, newEdgeIndex);
+          const change = edit.finish();
+          const newText = change.text;
+          const newEdgePos = findEdgePositionInText(newText, newEdgeIndex, change.historyOperations);
           if (!newEdgePos) {
             setStatus(false, '连接写入失败：无法定位新连接');
             return;
@@ -11158,17 +12675,16 @@ ${lines.join('\n')}`;
           const selEnd = newEdgePos.absEnd;
           statusMsg = '已插入连接: ' + edgeStr + '（node ' + prepared.fromNode + ' → ' + prepared.toNode + '）';
 
-          pushUndoBeforeChange(newText);
+          pushUndoBeforeChange();
           vwdMark('commitEdgeInsert:beforeApply');
 
-          applyEdgeInsertTextFast(newText, selStart, selEnd, fromPickFlow);
+          applyEdgeInsertTextFast(change, selStart, selEnd, fromPickFlow);
 
           appendOptimisticEdge(
-            edgeStr,
+            change.source,
             endpoints.from,
             endpoints.to,
             newEdgeIndex,
-            sourceMap,
             lineStyle || connectionLineStyle,
             connectionArrowStyle
           );
@@ -11243,7 +12759,7 @@ ${lines.join('\n')}`;
       return used;
     }
 
-    function cleanupOrphanedNodesInParsedSource(parsed) {
+    function cleanupOrphanedNodesInParsedSource(parsed, candidates) {
       const used = getNodeIdsFromEdges(parsed && parsed.edge ? parsed.edge : []);
       const removedNodes = new Set();
       let changedSignalCount = 0;
@@ -11251,7 +12767,7 @@ ${lines.join('\n')}`;
         if (!signal.node) return;
         let changed = false;
         const node = String(signal.node).replace(/[a-zA-Z0-9]/g, char => {
-          if (used.has(char)) return char;
+          if (used.has(char) || (candidates && !candidates.has(char))) return char;
           changed = true;
           removedNodes.add(char);
           return '.';
@@ -11270,30 +12786,40 @@ ${lines.join('\n')}`;
       };
     }
 
-    function cleanupConnectionsAfterRowDelete(parsed) {
+    function cleanupConnectionsAfterRowDelete(parsed, removedNodes) {
       const nodes = getSignalNodeIds(parsed.signal);
       const edges = Array.isArray(parsed.edge) ? parsed.edge : [];
+      // Reimport owns only the removed rows' connections, not the user's
+      // other unconnected marks or incomplete edges.
+      const affected = removedNodes && new Set();
+      const lost = id => !nodes.has(id) && (!removedNodes || removedNodes.has(id));
       const kept = edges.map((text, index) => ({ text, index, ...parseEdgeString(text) }))
-        .filter(({ from, to }) => !from || !to || (nodes.has(from) && nodes.has(to)));
+        .filter(({ from, to }) => {
+          if (!from || !to) return true;
+          if (!lost(from) && !lost(to)) return true;
+          affected?.add(from);
+          affected?.add(to);
+          return false;
+        });
       const removed = edges.length - kept.length;
       if (removed) {
         parsed.edge = kept.map((edge) => edge.text);
         if (Array.isArray(parsed.edgeOptions)) parsed.edgeOptions = kept.map((edge) => parsed.edgeOptions[edge.index] || null);
       }
-      const cleanup = cleanupOrphanedNodesInParsedSource(parsed);
+      const cleanup = cleanupOrphanedNodesInParsedSource(parsed, affected);
       return { removed, changed: removed > 0 || cleanup.changedSignalCount > 0 };
     }
 
     function deleteEdgeAtIndex(index) {
-      const editJson = waveEditJson(editor.value);
-      let parsed;
+      let edit;
       try {
-        parsed = editJson.parse(editor.value);
+        edit = beginConnectionEdit(editor.value);
       } catch (e) {
         setStatus(false, '未找到要删除的连接');
         return false;
       }
 
+      const parsed = edit.source;
       if (!Array.isArray(parsed.edge) || !Number.isInteger(index) || index < 0 || index >= parsed.edge.length) {
         setStatus(false, '未找到要删除的连接');
         return false;
@@ -11309,9 +12835,9 @@ ${lines.join('\n')}`;
         if (!parsed.edgeOptions.length) delete parsed.edgeOptions;
       }
       const orphanCleanup = cleanupOrphanedNodesInParsedSource(parsed);
-      const text = editJson.stringify(parsed, null, 2);
-      pushUndoBeforeChange(text);
-      applyEditorChange(text, editor.selectionStart, editor.selectionEnd);
+      const change = edit.finish();
+      pushUndoBeforeChange();
+      applyEditorChange(change.text, editor.selectionStart, editor.selectionEnd, change);
       if (wasSelected) {
         clearEdgeSelection();
       } else if (selectedEdgeIndex > index) {
@@ -11354,7 +12880,7 @@ ${lines.join('\n')}`;
 
       let parsed = parsedSource;
       try {
-        if (!parsed) parsed = JSON.parse(editor.value);
+        if (!parsed) parsed = readConnectionSource();
       } catch (e) {
         const empty = document.createElement('div');
         empty.className = 'connection-edge-empty';
@@ -11460,10 +12986,10 @@ ${lines.join('\n')}`;
       targets.forEach((target) => {
         target.style.strokeDasharray = presentation.lineStyle === 'dashed' ? '6 4' : '';
         target.style.markerStart = presentation.arrowStyle === 'start' || presentation.arrowStyle === 'both'
-          ? 'url(#arrowtail)'
+          ? edgeMarkerUrl(target.ownerSVGElement, 'arrowtail')
           : '';
         target.style.markerEnd = presentation.arrowStyle === 'end' || presentation.arrowStyle === 'both'
-          ? 'url(#arrowhead)'
+          ? edgeMarkerUrl(target.ownerSVGElement, 'arrowhead')
           : '';
       });
     }
@@ -11649,27 +13175,72 @@ ${lines.join('\n')}`;
     const WAVE_ROW_OVERSCAN = 320;
     const WAVE_ROW_CACHE_LIMIT = 128;
 
-    function projectActiveWaveRows(source, viewport) {
-      const key = getBigWaveDocumentKey();
-      if (key !== activeWaveRowWindow.documentKey) {
-        // Draw the screen first. The measured culling pass fills overscan and
-        // corrects this 30-unit estimate for tall rows and scaled diagrams.
-        const top = Math.max(0, viewport.panel.top) - viewport.top;
-        const bottom = Math.min(window.innerHeight, viewport.panel.bottom) - viewport.top;
-        const start = Math.max(0, Math.floor(top / 30) - 8);
-        Object.assign(activeWaveRowWindow, { documentKey: key, start, end: Math.ceil(bottom / 30) + 3 });
-      }
-      return projectWaveRows(source, activeWaveRowWindow);
+    function planActiveWaveRows(viewport, key = getBigWaveDocumentKey(), replacementRows = 0) {
+      // A replacement has no reusable glyphs. Don't draw the previous
+      // scroll buffer in the same frame as the newly imported data.
+      if (!replacementRows && key === activeWaveRowWindow.documentKey) return { ...activeWaveRowWindow };
+      // Draw the screen first. The measured culling pass fills overscan and
+      // corrects this 30-unit estimate for tall rows and scaled diagrams.
+      const top = Math.max(0, viewport.panel.top) - viewport.top;
+      const bottom = Math.min(window.innerHeight, viewport.panel.bottom) - viewport.top;
+      // If the new chart is shorter, removing the height guard can clamp
+      // the panel to its new bottom. Preload the last screen in that case.
+      const lastStart = replacementRows ? replacementRows - Math.ceil((bottom - top) / 30) : Infinity;
+      const start = Math.max(0, Math.min(Math.floor(top / 30), lastStart) - 8);
+      return { documentKey: key, start, end: Math.ceil(bottom / 30) + 3 };
     }
 
-    function projectWaveRows(source, rowWindow, labelLimit) {
+    function projectActiveWaveRows(source, viewport, frame) {
+      Object.assign(activeWaveRowWindow, planActiveWaveRows(viewport, getBigWaveDocumentKey(), frame?.replacementRows));
+      if (frame?.svg && frame.skin === wavePreviewSkin) {
+        if (frame.rows.start === activeWaveRowWindow.start && frame.rows.end === activeWaveRowWindow.end) {
+          return frame.projection;
+        }
+        // The column window has already been matched. A late vertical scroll
+        // can reuse the prepared lanes and fill just the missing visible rows.
+        if (frame.replacementRows && frame.window && frame.layout && frame.svg.__vwdCullingRows
+            && !frame.source.parameterTables?.length) return frame.projection;
+      }
+      return projectWaveRows(source, { rowWindow: activeWaveRowWindow, windowRows: bigWaveViewportState.window?.rows });
+    }
+
+    const WAVE_TEMPLATE_LIMIT = 12;
+
+    // The presenter sees the whole page up front. Reserve its bounded
+    // template cache for repeated shapes, not the first few unique lanes.
+    function collectPresenterCopies(rows, columns, repeated) {
+      const geometry = window.VisualWaveDromWaveGeometry;
+      const groups = new Map();
+      rows.forEach((row, index) => {
+        if (!row.wave || row.wave.length < 8 || !geometry.canTemplateRow(row, columns)) return;
+        const key = geometry.rowTemplateKey(row);
+        const group = groups.get(key);
+        if (group) group.push(index);
+        else groups.set(key, [index]);
+      });
+      const popular = Array.from(groups.values()).filter(group => group.length > 1)
+        .sort((a, b) => b.length - a.length).slice(0, WAVE_TEMPLATE_LIMIT);
+      for (const group of popular) {
+        for (let i = 1; i < group.length; i++) repeated.set(group[i], group[0]);
+      }
+    }
+
+    function projectWaveRows(source, { rowWindow, presentationColumns, windowRows, screenshot = false } = {}) {
       let index = 0;
       const flat = flattenSignals(source.signal);
       const patterns = new Map();
       const repeated = new Map();
+      const exportBuses = [];
+      if (presentationColumns) {
+        if (!source.config?.hbounds) collectPresenterCopies(flat, presentationColumns, repeated);
+        if (!repeated.size) return null;
+      }
       // A stretched row modifies stroke styles inside its own skin.
       const shareSkin = !flat.some(row => row._vwdDataLineCount > 1
         || Array.isArray(row.data) && row.data.some(value => Array.isArray(value) || /[\r\n]/.test(value)));
+      const compactBuses = screenshot && shareSkin && flat.length >= 120
+        && (!source.config?.skin || source.config.skin === 'default')
+        && typeof window.VisualWaveDromWaveGeometry.drawScreenshotBus === 'function';
       const widest = flat.reduce((best, row, position) => String(row.wave || '').length * (Number(row.period) || 1)
         > String(flat[best]?.wave || '').length * (Number(flat[best]?.period) || 1) ? position : best, 0);
       function project(items) {
@@ -11678,21 +13249,33 @@ ${lines.join('\n')}`;
           if (!item || typeof item !== 'object') return item;
           const children = Array.isArray(item.children);
           const row = !children || ['name', 'wave', 'node', 'data', 'period', 'phase'].some(key => Object.hasOwn(item, key));
-          const visible = !rowWindow || !row || index === widest || index >= rowWindow.start && index < rowWindow.end;
+          let visible = !rowWindow || !row || index === widest || index >= rowWindow.start && index < rowWindow.end;
           const position = row ? index++ : -1;
           // Keep each lane and its endpoints, but build identical visible
           // wave shapes only once in this horizontal window.
-          if (visible && row && !source.config?.hbounds && item.wave?.length >= 8
-              && window.VisualWaveDromWaveGeometry.canTemplateRow(item, labelLimit)) {
+          if (!presentationColumns && visible && row && !source.config?.hbounds && item.wave?.length >= 8
+              && window.VisualWaveDromWaveGeometry.canTemplateRow(item)) {
             const key = window.VisualWaveDromWaveGeometry.rowTemplateKey(item);
             const first = patterns.get(key);
             if (first !== undefined) repeated.set(position, first);
-            else if (patterns.size < 12) patterns.set(key, position);
+            else if (patterns.size < WAVE_TEMPLATE_LIMIT) patterns.set(key, position);
+            else if (compactBuses && position !== widest && !item._vwdLeadingGap && /^[=2-9][=2-9.]*$/.test(item.wave)) {
+              // Keep the widest lane for WaveDrom's grid and preserve every
+              // label and endpoint. Build only the bus interiors separately.
+              exportBuses.push(position);
+              visible = false;
+            }
           }
           // The renderer locates edge endpoints from node, period and phase.
           // Keep those fields, not the offscreen row's glyphs and data labels.
           if (!visible || repeated.has(position)) {
             const copy = { ...item, wave: '', _vwdDeferredRow: !visible };
+            // Even an empty string makes WaveDrom construct two glyphs and a
+            // gap layer. Reserve that layer only for lanes that can need it,
+            // including a gap reached later by scrolling horizontally.
+            const fullWave = windowRows?.[position]?.fullWave;
+            if (!visible && !item._vwdLeadingGap && !String(item.wave || '').includes('|')
+                && !fullWave?.includes('|')) delete copy.wave;
             delete copy.data; delete copy.scope;
             if (children) copy.children = project(item.children);
             return copy;
@@ -11700,7 +13283,7 @@ ${lines.join('\n')}`;
           return children ? { ...item, children: project(item.children) } : item;
         });
       }
-      return { source: { ...source, signal: project(source.signal || []) }, repeated, shareSkin, labelLimit };
+      return { source: { ...source, signal: project(source.signal || []) }, repeated, shareSkin, labelLimit: presentationColumns, exportBuses };
     }
 
     let waveRowRenderSequence = 0;
@@ -11714,20 +13297,63 @@ ${lines.join('\n')}`;
       };
     }
 
+    function initializeActiveWaveRows(svg, source, projected, original) {
+      initializeWaveRows(svg, source, projected);
+      // Limit pattern surfaces per editor, including after scrolling through many distinct shapes.
+      if (!source.config?.skin || source.config.skin === 'default') svg.__vwdRowRenderState.rowTilesLeft = 4;
+      const lanes = getWaveLaneGroups(svg);
+      const state = svg.__vwdRowRenderState;
+      // Reopening, resizing and restoring history can build a fresh live SVG
+      // instead of a detached import frame. Use the same numeric label layout.
+      if (source._vwdAxis && svg.__vwdPreviewSkin) state.sampleStrips = true;
+      const deferNames = lanes.length >= 120 && !isNavFilteringActive();
+      const signals = deferNames && original?.parameterTables?.length ? flattenSignals(original.signal) : state.rows;
+      lanes.forEach((lane, index) => {
+        lane.classList.add('wave-lane-interactive');
+        // Keep the lane and its transform available for jumps. Only skip
+        // layout of ordinary offscreen names, never editable blanks or links.
+        if (!deferNames || !index || index === lanes.length - 1 || state.loaded.has(index)
+            || index === selectedSignalIndex || index === pendingNameEditSignalIndex
+            || index === connectionFromPoint?.rowIndex || index === connectionToPoint?.rowIndex) return;
+        const raw = signals[index]?.name;
+        if (typeof raw !== 'string' || !raw.trim() || raw.includes('{')) return;
+        const name = lane.querySelector('text.info');
+        if (!name || name.hasAttribute('display') || !name.textContent.trim()) return;
+        // Keep the text outside the live SVG until it is visible. An empty
+        // group scrolls to the document origin in Firefox, so leave an anchor.
+        const anchor = document.createElementNS(svg.namespaceURI, 'rect');
+        anchor.setAttribute('width', '1');
+        anchor.setAttribute('height', '20');
+        anchor.setAttribute('visibility', 'hidden');
+        anchor.setAttribute('pointer-events', 'none');
+        lane.__vwdDeferredName = { name, anchor };
+        name.replaceWith(anchor);
+      });
+    }
+
+    function revealWaveLaneName(lane) {
+      if (!lane.__vwdDeferredName) return;
+      const { name, anchor } = lane.__vwdDeferredName;
+      anchor.replaceWith(name);
+      delete lane.__vwdDeferredName;
+      return name;
+    }
+
     function releaseActiveWaveRow(svg, state, lanes, index) {
-      // Retain the lane anchor, connection geometry and per-row event handlers.
+      // Inline editors live outside the drawing and keep their lane anchor.
+      // Only discard glyphs, never the lane, connections or event handlers.
       const draw = lanes[index]?.querySelector('[id^="wavelane_draw_"]');
       if (draw) {
         draw.replaceChildren();
         draw.removeAttribute('data-vwd-highlight-signature');
         delete draw.__vwdFitOnReveal;
       }
-      svg.querySelector('#wavegap_' + index + '_0')?.replaceChildren();
+      svg.getElementById('wavegap_' + index + '_0')?.replaceChildren();
       state.loaded.delete(index);
     }
 
-    function renderWaveFragment(source) {
-      const renderIndex = 100000 + (++waveRowRenderSequence);
+    function renderWaveFragment(source, firstFrame = false) {
+      const renderIndex = firstFrame ? 0 : 100000 + (++waveRowRenderSequence);
       const prefix = 'vwd-row-render-';
       const host = document.createElement('div');
       host.id = prefix + renderIndex;
@@ -11735,7 +13361,8 @@ ${lines.join('\n')}`;
       document.body.appendChild(host);
       try {
         // Reuse the main SVG's glyph definitions; duplicate defs invalidate every live use.
-        WaveDrom.RenderWaveForm(renderIndex, source, prefix, true);
+        const layout = window.VisualWaveDromWaveGeometry.prepareClockSource(source);
+        WaveDrom.RenderWaveForm(renderIndex, layout, prefix, !firstFrame || !!wavePreviewSkin);
       } finally {
         host.remove();
       }
@@ -11744,47 +13371,58 @@ ${lines.join('\n')}`;
 
     function populateWaveRows(svg, state, rows, refreshArcs) {
       const signal = [];
-      if (refreshArcs) {
-        // Keep original y positions up to the last endpoint or changed lane.
-        // Omitting wave avoids rendering an unknown cell on every spacer.
-        let last = 0;
-        for (const { index } of rows) last = Math.max(last, index);
-        for (let i = state.rows.length - 1; i > last; i--) {
-          const node = state.rows[i].node;
-          if (node && /[^.]/.test(node)) { last = i; break; }
+      // A connection near the bottom of a long chart must not instantiate
+      // every preceding lane. Keep node rows in source order (including
+      // offscreen ones) and retain the period/phase used for their x positions.
+      const slots = refreshArcs ? new Map(rows.map(row => [row.index, 0])) : null;
+      if (slots) {
+        state.rows.forEach(({ node, period, phase }, index) => {
+          if (!slots.has(index) && !(node && /[^.]/.test(node))) return;
+          slots.set(index, signal.length);
+          signal.push({ node, period, phase });
+        });
+        if (!signal.length) {
+          svg.querySelector('[id^="wavearcs_"]')?.replaceChildren();
+          return null;
         }
-        for (let i = 0; i <= last; i++) signal.push({ node: state.rows[i].node });
       }
       rows.forEach(({ signal: item, index }, local) => {
         const row = { ...item };
         if (!refreshArcs) delete row.node;
         delete row.children;
-        signal[refreshArcs ? index : local] = row;
+        signal[slots ? slots.get(index) : local] = row;
       });
       const { rendered, renderIndex } = renderWaveFragment({
-        config: state.source.config, signal, edge: refreshArcs ? state.source.edge : undefined
+        config: state.source.config, signal, edge: refreshArcs ? state.source.edge : undefined,
+        _vwdBoundaryNodes: state.source._vwdBoundaryNodes
       });
-      rows.forEach(({ draw, index }, position) => {
-        const local = refreshArcs ? index : position;
-        const next = rendered?.querySelector('#wavelane_draw_' + local + '_' + renderIndex);
+      rows.forEach((row, position) => {
+        const { draw, index } = row;
+        const local = slots ? slots.get(index) : position;
+        const next = rendered?.getElementById('wavelane_draw_' + local + '_' + renderIndex);
         if (!next) throw new Error('Missing rendered wave row ' + index);
-        draw.replaceChildren(...Array.from(next.childNodes));
-        const gap = svg.querySelector('#wavegap_' + index + '_0');
-        const nextGap = rendered.querySelector('#wavegap_' + local + '_' + renderIndex);
+        // Keep the old strokes live until their replacements have been aligned.
+        if (row.pan && !row.templates) row.pendingDraw = next;
+        else draw.replaceChildren(...Array.from(next.childNodes));
+        const gap = svg.getElementById('wavegap_' + index + '_0');
+        const nextGap = rendered.getElementById('wavegap_' + local + '_' + renderIndex);
         // A row ending before this window has no gap group in the fragment.
         // Clear its old markers but keep their positioned host for the return trip.
         if (gap) gap.replaceChildren(...Array.from(nextGap?.childNodes || []));
       });
-      if (refreshArcs) return window.VisualWaveDromWaveGeometry.refreshWaveArcs(svg, state.source, rendered);
+      if (refreshArcs) return window.VisualWaveDromWaveGeometry.refreshWaveArcs(svg, state.source, rendered, slots, renderIndex);
     }
 
     function drawWaveRowBatch(svg, state, batch, initialLayout = false, refreshArcs = false) {
       const geometry = window.VisualWaveDromWaveGeometry;
       const labels = [];
       const fresh = [], repeated = [];
+      // Rows with the same data symbols share the rail geometry for this
+      // pan only. Text, interaction targets and later frames stay independent.
+      const bands = batch.length > 1 && batch[0].pan != null ? new Map() : null;
       let pending;
       for (const row of batch) {
-        if (geometry.restoreRowTemplate(row, labels)) continue;
+        if (geometry.restoreRowTemplate(row, labels, bands)) continue;
         if (row.templates) {
           const key = geometry.rowTemplateKey(row.signal);
           if (pending?.has(key)) {
@@ -11806,44 +13444,64 @@ ${lines.join('\n')}`;
       } else {
         geometry.alignRows(fresh, labels, initialLayout, edgeLabels);
       }
-      batch.forEach(({ draw, index, texts }) => {
+      batch.forEach(({ draw, index, texts, firstSlot, retainedLabels }) => {
         draw.removeAttribute('data-vwd-highlight-signature');
-        if (draw.__vwdBindDataTexts) draw.__vwdBindDataTexts(texts);
+        if (draw.__vwdBindDataTexts) draw.__vwdBindDataTexts(texts, firstSlot, retainedLabels);
         state.loaded.add(index);
       });
     }
 
-    function fillRepeatedWaveRows(svg, repeated) {
+    function planRepeatedWaveRows(svg, repeated) {
       const state = svg.__vwdRowRenderState;
       const batch = [];
-      for (const first of new Set(repeated.values())) {
+      const copies = new Map();
+      for (const first of repeated.values()) copies.set(first, (copies.get(first) || 0) + 1);
+      for (const [first, count] of copies) {
         const draw = svg.getElementById('wavelane_draw_' + first + '_0');
-        if (draw) window.VisualWaveDromWaveGeometry.cacheVisibleRow(draw, state.rows[first]);
+        if (draw) window.VisualWaveDromWaveGeometry.cacheVisibleRow(draw, state.rows[first], count);
       }
       for (const index of repeated.keys()) {
         const draw = svg.getElementById('wavelane_draw_' + index + '_0');
         if (draw) batch.push({ draw, index, signal: state.rows[index] });
       }
+      return batch;
+    }
+
+    function fillRepeatedWaveRows(svg, repeated) {
       // The normal row renderer also handles skins that cannot be cached.
-      drawWaveRowBatch(svg, state, batch, true);
+      drawWaveRowBatch(svg, svg.__vwdRowRenderState, planRepeatedWaveRows(svg, repeated), true);
     }
 
     // A label edit or insertion/deletion can resize a row's JSON. Prove the edit
     // lies in this one object and leave layout, names and connection nodes alone.
     function editedWaveRow(previous, text, entry) {
       const end = entry.end + text.length - previous.length;
-      if (end <= entry.start || text[entry.start] !== '{' || text[end - 1] !== '}'
-          || previous.slice(0, entry.start) !== text.slice(0, entry.start)
+      if (previous.slice(0, entry.start) !== text.slice(0, entry.start)
           || previous.slice(entry.end) !== text.slice(end)) return null;
-      let row;
-      try { row = JSON.parse(text.slice(entry.start, end)); } catch (_) { return null; }
+      return readEditedWaveRow(text, entry, end);
+    }
+
+    function readEditedWaveRow(text, entry, end) {
+      if (end <= entry.start || text[entry.start] !== '{' || text[end - 1] !== '}') return null;
+      // A restored document often already contains this parsed row. The
+      // first closing brace must also be its last: replacing a row with
+      // several siblings must never pass the single-row redraw check.
+      let row, cached = false;
+      if (entry.path?.length && jsonDocumentSourceText === text && text.indexOf('}', entry.start) === end - 1) {
+        row = jsonDocumentSource?.signal;
+        for (const index of entry.path) row = row?.[index];
+        cached = !!row && typeof row === 'object' && !Array.isArray(row);
+      }
+      if (!cached) {
+        try { row = JSON.parse(text.slice(entry.start, end)); } catch (_) { return null; }
+      }
       if (typeof row.wave !== 'string'
           || (row.wave !== entry.signal.wave && row.wave.length === entry.signal.wave.length)
           || !/^[01xzpPnN.=2-9|]+$/.test(row.wave)) return null;
       for (const key of new Set([...Object.keys(entry.signal), ...Object.keys(row)])) {
         if (key !== 'wave' && key !== 'data' && !Object.is(entry.signal[key], row[key])) return null;
       }
-      return row;
+      return cached ? { ...row } : row;
     }
 
     function shiftWaveRowRanges(svg, context, index, delta) {
@@ -11861,15 +13519,37 @@ ${lines.join('\n')}`;
         group.labelStart += delta;
         group.labelEnd += delta;
       }
-      if (groupMap.length) svg.querySelectorAll('[data-vwd-group-label]').forEach(el => {
+      refreshGroupLabelOffsets(svg, groupMap, index);
+    }
+
+    function refreshGroupLabelOffsets(svg, groupMap, index) {
+      if (!groupMap.length) return;
+      const sync = el => {
         const group = groupMap[Number(el.dataset.vwdGroupIndex)];
         if (!group || group.rowStart <= index) return;
         el.dataset.vwdGroupLabelStart = String(group.labelStart);
         el.dataset.vwdGroupLabelEnd = String(group.labelEnd);
-      });
+      };
+      svg.querySelectorAll('[data-vwd-group-label]').forEach(sync);
+      svg.__vwdFrozenLabelController?.layer?.querySelectorAll('[data-vwd-group-label]').forEach(sync);
     }
 
-    function waveRowRedrawCandidate(text, parameterRevision, editOffset) {
+    function refreshFormattedWaveRanges(svg, context, text, source, edits, targets) {
+      // Removing or restoring indentation shifts each row by a different
+      // amount. Update the objects held by the existing click handlers.
+      const rows = buildSignalSourceMap(text, source);
+      const groups = buildGroupSourceMap(text);
+      if (rows.length !== context.sourceMap.length || groups.length !== context.groupMap.length
+          || edits.some(({ index }, i) => rows[index]?.start !== targets[i]?.start
+            || rows[index].end !== targets[i].end)) return false;
+      rows.forEach(({ start, end }, i) => Object.assign(context.sourceMap[i], { start, end }));
+      groups.forEach(({ start, end, labelStart, labelEnd }, i) =>
+        Object.assign(context.groupMap[i], { start, end, labelStart, labelEnd }));
+      refreshGroupLabelOffsets(svg, context.groupMap, -1);
+      return true;
+    }
+
+    function waveRowRedrawCandidate(text, parameterRevision, editOffset, ranges, syncedRows) {
       const previous = lastRenderedWaveText;
       const viewport = bigWaveViewportState.window;
       if (!viewport || !previous || !lastRenderedWaveShape
@@ -11880,59 +13560,162 @@ ${lines.join('\n')}`;
           || groupPickActive || isConnectionPickFlow() || selectedGroupIndex >= 0 || selectedEdgeIndex >= 0) return null;
       const svg = waveContainer.querySelector('svg');
       const state = svg?.__vwdRowRenderState;
-      // Undo can affect a different row from the cursor. The offset is only
-      // a hint: the checks below still verify the entire surrounding document.
-      const index = Number.isInteger(editOffset)
-        ? waveInteractionContext.sourceMap.findIndex(row => row.start <= editOffset && editOffset < row.end)
-        : selectedSignalIndex;
+      // A verified formatting edit applies to the immediately preceding
+      // document only. Never skip an intervening edit queued before paint.
+      const synced = !ranges && syncedRows?.previous === previous;
+      let indices;
+      if (ranges) {
+        if (waveInteractionContext.revision + 1 !== waveInteractionRevision || jsonDocumentSourceText !== text) return null;
+        indices = waveRowIndexes(waveInteractionContext.sourceMap, ranges[0]);
+        if (!indices?.length || indices.length !== ranges[1].length) return null;
+      } else if (synced) {
+        indices = syncedRows.indices;
+      } else {
+        indices = [Number.isInteger(editOffset)
+          ? waveInteractionContext.sourceMap.findIndex(row => row.start <= editOffset && editOffset < row.end)
+          : selectedSignalIndex];
+      }
+      const edits = [];
+      for (const index of indices) {
+        const target = synced && syncedRows.targets?.[edits.length];
+        const edit = waveRowUpdate(index, previous, text, state, viewport, !!ranges, target);
+        if (!edit) return null;
+        edits.push(edit);
+      }
+      const targets = synced && syncedRows.shifted ? syncedRows.targets : ranges?.[1];
+      return { svg, state, viewport, edits, targets };
+    }
+
+    function waveRowUpdate(index, previous, text, state, viewport, verified, target) {
       const entry = waveInteractionContext.sourceMap[index];
       const oldWave = entry?.signal.wave;
+      const period = Number(entry?.signal.period ?? 1);
       if (!state?.refreshSource || !oldWave || typeof oldWave !== 'string'
           || entry.path === null || oldWave !== viewport.rows[index]?.fullWave || entry.signal.scope || entry.signal.children
-          || state.source.config?.hbounds || Number(entry.signal.period ?? 1) !== 1 || Number(entry.signal.phase ?? 0)) return null;
+          || state.source.config?.hbounds || !(period > 0 && Number.isSafeInteger(period * 2))
+          || Number(entry.signal.phase ?? 0)) return null;
+      // A label-only edit keeps the time axis even on half-cycle and
+      // multi-cycle rows. The waveform edit shortcuts below assume period 1.
+      if (target || period !== 1) {
+        if (verified) return null;
+        const row = target ? readEditedWaveRow(text, { ...entry, start: target.start }, target.end)
+          : editedWaveRow(previous, text, entry);
+        return row?.wave === oldWave ? { index, wave: oldWave, row } : null;
+      }
       const changedObject = () => {
         const row = editedWaveRow(previous, text, entry);
-        return row && { svg, state, index, wave: row.wave, viewport, row };
+        return row && { index, wave: row.wave, row };
       };
-      if (previous.length !== text.length) return changedObject();
-      const field = findTopLevelPropertyValueRange(previous.slice(entry.start, entry.end), 'wave');
-      if (!field) return null;
-      const start = entry.start + field.valueStart + 1;
-      const end = entry.start + field.valueEnd - 1;
-      const wave = text.slice(start, end);
-      if (oldWave === wave) return changedObject();
-      if (previous.slice(start, end) !== oldWave || !/^[01xzpPnN.=2-9|]+$/.test(wave)
-          || previous.slice(0, start) !== text.slice(0, start) || previous.slice(end) !== text.slice(end)) return null;
-      // Data colours may change, but extending a label could change the row height.
-      const hasData = /[2-9=]/.test(oldWave);
-      for (let i = 0; i < wave.length; i++) {
-        if (wave[i] === oldWave[i]) continue;
-        if (wave[i] === '|' || oldWave[i] === '|' || /[2-9=]/.test(wave[i]) !== hasData
-            || (hasData && !/[2-9=]/.test(oldWave[i]))) return null;
+      let wave;
+      if (verified) {
+        if (!entry.path) return null;
+        wave = entry.path.reduce((rows, i) => rows?.[i], jsonDocumentSource?.signal)?.wave;
+        if (typeof wave !== 'string' || wave.length !== oldWave.length || wave === oldWave) return null;
+      } else {
+        if (previous.length !== text.length) return changedObject();
+        const field = findTopLevelPropertyValueRange(previous.slice(entry.start, entry.end), 'wave');
+        if (!field) return null;
+        const start = entry.start + field.valueStart + 1;
+        const end = entry.start + field.valueEnd - 1;
+        wave = text.slice(start, end);
+        if (oldWave === wave) return changedObject();
+        if (previous.slice(start, end) !== oldWave || !/^[01xzpPnN.=2-9|]+$/.test(wave)
+            || previous.slice(0, start) !== text.slice(0, start) || previous.slice(end) !== text.slice(end)) return null;
       }
-      return { svg, state, index, wave, viewport };
+      // Data colours may change, but extending a label could change the row height.
+      const data = /[2-9=]/;
+      let hasData;
+      for (let start = 0; start < wave.length; start += 4096) {
+        const end = Math.min(start + 4096, wave.length);
+        if (wave.slice(start, end) === oldWave.slice(start, end)) continue;
+        for (let i = start; i < end; i++) {
+          if (wave[i] === oldWave[i]) continue;
+          if (wave[i] === '|' || oldWave[i] === '|'
+              || data.test(wave[i]) !== data.test(oldWave[i])
+              || ((wave[i] === '.' || oldWave[i] === '.') && (hasData ??= data.test(oldWave)))) return null;
+        }
+      }
+      return { index, wave };
     }
 
     function shiftWaveColumnNumbers(svg, previous, next) {
-      const starts = [];
-      for (const key of ['head', 'foot']) {
-        for (const mark of ['tick', 'tock']) {
-          const start = previous.source[key]?.[mark];
-          if (start == null) continue;
-          if (!Number.isSafeInteger(start) || previous.source[key].every) return false;
-          starts.push(start);
+      const axis = next.source._vwdAxis, old = previous.source._vwdAxis;
+      const resize = previous.size !== next.size;
+      if (!axis || !old) return false;
+      if (resize) {
+        if (axis.span !== next.size || old.span !== previous.size) return false;
+      } else if (axis.span !== old.span) return false;
+      const shifted = axis.origin % 1 !== old.origin % 1;
+      const { head, foot } = next.source;
+      if (!resize && !shifted && head?.tick == null && head?.tock == null
+          && foot?.tick == null && foot?.tock == null) return true;
+      const marks = svg.querySelector('[id^="gmarks_"]');
+      const step = Number(marks?.getAttribute('data-cycle-step'));
+      const priorWidth = Number(marks?.getAttribute('data-cycle-width'));
+      if (!step || !priorWidth || !WaveDrom.columnMarks) return false;
+      if (resize && (priorWidth !== old.span || svg.viewBox.baseVal.width !== Number(svg.getAttribute('width')))) return false;
+      const width = resize ? axis.span : priorWidth;
+      const { groups, count, shift } = WaveDrom.columnMarks(next.source, axis, width, step);
+      const nodes = marks.querySelectorAll('g.muted');
+      if (nodes.length !== groups.length) return false;
+      for (let i = 0; i < groups.length; ++i) {
+        const group = nodes[i], labels = groups[i].labels;
+        // Rich text still needs WaveDrom's markup parser.
+        if (!group.hasAttribute('data-cycle-y')) return false;
+        if (labels.some(([, value]) => value != null && (typeof value === 'object' || /[<&">]/.test(value)))) return false;
+      }
+      if ((shifted || resize) && next.source.config?.marks !== false) {
+        const tile = marks.querySelector('pattern');
+        if (tile) {
+          const left = shift * step - 0.5;
+          tile.setAttribute('x', left - step / 2);
+          tile.nextElementSibling.setAttribute('x', left);
+          tile.nextElementSibling.setAttribute('width', (count - 1) * step + 1);
+        } else {
+          const first = marks.querySelector('line');
+          if (!first) return false;
+          const lines = first.parentNode;
+          while (lines.childElementCount > count) lines.lastElementChild.remove();
+          for (let i = 0; i < count; ++i) {
+            let line = lines.children[i];
+            if (!line) {
+              line = first.cloneNode(false);
+              line.id = first.id.replace('gmark_0_', 'gmark_' + i + '_');
+              lines.appendChild(line);
+            }
+            line.setAttribute('x1', (i + shift) * step);
+            line.setAttribute('x2', (i + shift) * step);
+          }
         }
       }
-      if (!starts.length) return true;
-      const groups = svg.querySelectorAll('[id^="gmarks_"] > g.muted');
-      if (groups.length !== starts.length) return false;
-      const delta = next.start - previous.start;
+      if (resize) {
+        // Both a host resize and the last page can change the column
+        // count. Preserve the lane origins and update captions in SVG units.
+        const delta = (width - priorWidth) * step;
+        const size = svg.viewBox.baseVal.width + delta;
+        marks.setAttribute('data-cycle-width', width);
+        for (const node of marks.children) {
+          if (node.localName === 'text') node.setAttribute('x', width * step / 2);
+        }
+        svg.viewBox.baseVal.width = size;
+        svg.setAttribute('width', size);
+        svg.__vwdRowRenderState.resizeColumns(next.size);
+        syncWaveDocumentDescriptionWidth(waveContainer);
+      }
       for (let i = 0; i < groups.length; ++i) {
-        let value = starts[i];
-        for (const label of groups[i].children) {
-          if (label.childElementCount || label.textContent !== String(value)) return false;
-          label.firstChild.data = String(value + delta);
-          value++;
+        const group = nodes[i], labels = groups[i].labels;
+        while (group.childElementCount > labels.length) group.lastElementChild.remove();
+        for (let j = 0; j < labels.length; ++j) {
+          const [x, value] = labels[j];
+          let text = group.children[j];
+          if (!text) {
+            text = document.createElementNS(group.namespaceURI, 'text');
+            text.setAttribute('y', group.getAttribute('data-cycle-y'));
+            group.appendChild(text);
+          }
+          if (text.getAttribute('x') !== String(x)) text.setAttribute('x', x);
+          if (!text.childElementCount && text.firstChild) text.firstChild.data = String(value ?? '');
+          else text.textContent = value ?? '';
         }
       }
       return true;
@@ -11941,15 +13724,17 @@ ${lines.join('\n')}`;
     function redrawWaveColumnWindow(previous, renderSource) {
       const next = bigWaveViewportState.window;
       const context = waveInteractionContext;
-      if (!next || next.size !== previous.size || next.start === previous.start
+      if (!next || (next.start === previous.start && next.size === previous.size)
           || !context || context.revision !== waveInteractionRevision || isNavFilteringActive()
-          || inlineEditActive || pendingNameEditSignalIndex >= 0 || waveSelectionDrag
+          || inlineEditActive || pendingNameEditSignalIndex >= 0
           || groupPickActive || isConnectionPickFlow() || selectedEdgeIndex >= 0
           || renderSource.config?.hbounds) return false;
       const svg = waveContainer.querySelector('svg');
       const state = svg?.__vwdRowRenderState;
       const lanes = svg?.__vwdCullingRows;
       if (!state?.refreshSource || lanes?.length !== next.rows.length) return false;
+      const resize = next.size !== previous.size;
+      if (resize && (!state.resizeColumns || next.columnGrid !== previous.columnGrid)) return false;
       const rows = flattenSignals(renderSource.signal);
       if (rows.length !== state.rows.length || rows.length !== lanes.length) return false;
 
@@ -11957,6 +13742,14 @@ ${lines.join('\n')}`;
       // Rows evicted during vertical scrolling still have live hit handlers.
       let arcsChanged = previous.edgeIndexes.length !== next.edgeIndexes.length
         || next.edgeIndexes.some((edge, i) => edge !== previous.edgeIndexes[i]);
+      // Focus can scroll the column field into view before its scroll event.
+      // Cull here, in the same frame that will fill the newly visible lanes.
+      const jumped = Math.abs(next.start - previous.start) >= next.size / 2;
+      const catchUp = jumped || !!waveRowCullingFrame;
+      if (catchUp) {
+        wavePanelScrollSample.top = wavePanel.scrollTop;
+        updateActiveWaveRowCulling(svg);
+      }
       const batch = [];
       const wanted = new Set(state.wanted);
       let lengthChanged = false;
@@ -11965,26 +13758,42 @@ ${lines.join('\n')}`;
         const row = rows[index], old = state.rows[index];
         if (!arcsChanged && row.node !== old.node
             && (/[^.]/.test(row.node || '') || /[^.]/.test(old.node || ''))) arcsChanged = true;
-        if (row.scope?.arrayGroup
-            || Number(row.period ?? 1) !== 1 || Number(row.phase ?? 0)
+        if (row.period !== old.period || row.phase !== old.phase
             || row.children || row._vwdDataLineCount !== old._vwdDataLineCount) return false;
+        // Integer and half-integer periods have fixed cell widths after
+        // clock alignment. Subcycle escapes still change the rendered span.
+        const period = Number(row.period ?? 1);
+        const standard = period === 1 && !Number(row.phase ?? 0);
+        if (resize && !standard) return false;
+        if (row.wave !== old.wave) {
+          if (period <= 0 || !Number.isInteger(period * 2)) return false;
+          if (/[<>]/.test(row.wave || '') || /[<>]/.test(old.wave || '')) return false;
+        }
         if (row.wave?.length !== old.wave?.length) {
+          if (!standard) return false;
           lengthChanged = true;
-          // A row initially rendered blank may not have a positioned gap host.
-          if (row.wave && !old.wave && !svg.getElementById('wavegap_' + index + '_0')) return false;
-        } else if (row.wave?.length === next.size) {
+          if (!old.wave && (row._vwdLeadingGap || row.wave?.includes('|'))
+              && !svg.getElementById('wavegap_' + index + '_0')) return false;
+        } else if (standard && row.wave?.length === next.size) {
           stableFullWidth = true;
         }
-        if (!state.loaded.has(index) || !wanted.has(index)) continue;
+        if (!state.loaded.has(index)) {
+          // A column jump and a vertical reveal can land in one frame.
+          // Draw the new visible lanes with this batch, not the old window.
+          if (catchUp && index >= state.visibleFirst && index <= state.visibleLast) batch.push({ draw, index, signal: row });
+          continue;
+        }
+        if (!wanted.has(index)) continue;
         if (!draw.__vwdRenderContext || !draw.__vwdBindDataTexts) return false;
         if (row.wave !== old.wave || row._vwdLeadingGap !== old._vwdLeadingGap
+            || (row.node !== old.node && row.data?.length)
             || row.data?.length !== old.data?.length
             || (Array.isArray(row.data) && row.data.some((v, i) => v !== old.data?.[i]))) {
-          batch.push({ draw, index, signal: row, previousSignal: old });
+          batch.push({ draw, index, signal: row, previousSignal: old, pan: next.start - previous.start });
         }
       }
       // Shorter lanes may enter or leave the window without changing the grid.
-      if (lengthChanged && !stableFullWidth) return false;
+      if (lengthChanged && !stableFullWidth && !resize) return false;
       if (!shiftWaveColumnNumbers(svg, previous, next)) return false;
       hideWaveCellTooltip();
       state.source = renderSource;
@@ -11994,62 +13803,110 @@ ${lines.join('\n')}`;
         if (draw.__vwdRenderContext) Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index));
         if (state.loaded.has(index) && !wanted.has(index)) releaseActiveWaveRow(svg, state, groups, index);
       }
-      // Equal values do not imply equal source columns: retarget the labels
-      // even when the wave shape and its displayed text are unchanged.
+      window.VisualWaveDromWaveGeometry.trimRowTemplates(state, next.size, jumped);
+      // A short pan by a whole signal period can leave every label unchanged.
+      // Keep the SVG still, but retarget indices and formula hints just as on a jump.
       const changed = new Set(batch.map(item => item.index));
       for (const index of state.loaded) {
-        if (!changed.has(index)) lanes[index].draw.__vwdBindDataTexts();
+        if (!changed.has(index)) lanes[index].draw.__vwdBindDataTexts(null, 0, true);
       }
       if (batch.length || arcsChanged) drawWaveRowBatch(svg, state, batch, false, arcsChanged);
+      if (resize) svg.__vwdFrozenLabelController?.update(true);
       if (arcsChanged) {
         attachEdgeInteractivity(jsonDocumentSourceText, bigWaveViewportState.fullSource, jsonDocumentSource);
       }
-      restoreWaveSelection(groups, context.sourceMap);
+      // A held pointer is reprojected after the viewport settles. Painting
+      // the previous range here would leave its trailing edge a frame behind.
+      if (!waveSelectionDrag) restoreWaveSelection(groups, context.sourceMap);
       renderBigWaveNavigator(previous);
       return true;
     }
 
     function redrawActiveWaveRow(candidate, text, source, fullSource, renderSource) {
-      const { svg, state, index, wave, viewport } = candidate;
+      const { svg, state, edits, targets, viewport } = candidate;
       const next = bigWaveViewportState.window;
-      if (!next || viewport.start !== next.start || viewport.end !== next.end
-          || next.rows[index]?.fullWave !== wave) return false;
+      if (!next || viewport.start !== next.start || viewport.end !== next.end) return false;
       const lanes = getWaveLaneGroups(svg);
-      const draw = lanes[index]?.querySelector('[id^="wavelane_draw_"]');
       const rows = flattenSignals(renderSource.signal);
-      const loaded = state.loaded.has(index);
-      if (!draw || (loaded && !draw.__vwdRenderContext) || rows.length !== state.rows.length) return false;
-      if (candidate.row) {
+      if (rows.length !== state.rows.length) return false;
+      const batch = [];
+      let heights;
+      for (const edit of edits) {
+        const { index, wave } = edit;
+        const draw = lanes[index]?.querySelector('[id^="wavelane_draw_"]');
+        if (!draw || next.rows[index]?.fullWave !== wave) return false;
+        edit.draw = draw;
+        if (state.loaded.has(index)) {
+          if (!draw.__vwdRenderContext) return false;
+          const editedFrom = edit.row && wave === viewport.rows[index].fullWave && waveBandHeight(draw) === 20
+            ? state.rows[index] : null;
+          batch.push({ index, draw, signal: rows[index], editedFrom });
+        }
+        if (!edit.row) continue;
         const row = rows[index];
-        const height = Number(draw.getAttribute('data-vwd-data-height')) || 20;
-        if (height !== 20 + window.VisualWaveDromWaveGeometry.dataRowExtraHeight(row)) return false;
+        // A length-changing edit may have introduced the lane's first gap.
+        if (wave.includes('|') && !svg.getElementById('wavegap_' + index + '_0')) return false;
+        const height = 20 + window.VisualWaveDromWaveGeometry.dataRowExtraHeight(row);
+        if (height !== waveBandHeight(draw)) {
+          if (svg.__vwdCullingRows?.[index]?.draw !== draw || waveSelectionDrag || waveDataFillDrag) return false;
+          (heights ||= new Map()).set(index, height);
+        }
         if (row.wave.length !== state.rows[index].wave.length && !rows.some((other, i) =>
             i !== index && other.wave?.length === next.size && Number(other.period ?? 1) === 1
               && !Number(other.phase))) return false;
       }
-      hideWaveCellTooltip();
       const context = waveInteractionContext;
-      const entry = context.sourceMap[index];
-      // A substring of the editor text can retain the entire previous document.
-      entry.signal = candidate.row || { ...entry.signal, wave: next.rows[index].fullWave };
+      if (targets && !refreshFormattedWaveRanges(svg, context, text, source, edits, targets)) return false;
+      hideWaveCellTooltip();
+      for (const { index, row, wave, draw } of edits) {
+        const entry = context.sourceMap[index];
+        entry.signal = row || { ...entry.signal, wave: next.rows[index].fullWave };
+        if (draw.__vwdRenderContext) Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index, wave));
+      }
       state.source = renderSource;
       state.rows = rows;
       state.refreshSource(source, fullSource);
+      const refreshArcs = heights && !!svg.querySelector('[id^="wavearcs_"] > *');
+      if (heights) window.VisualWaveDromWaveGeometry.resizeDataRows(svg, heights);
       // Evicted rows keep their handlers. Unvisited rows bind to the new data
       // on first reveal; neither needs glyphs until it returns to the viewport.
-      if (draw.__vwdRenderContext) Object.assign(draw.__vwdRenderContext, getBigWaveRowRenderContext(index, wave));
-      if (loaded) drawWaveRowBatch(svg, state, [{ index, draw, signal: rows[index] }]);
-      if (text.length !== context.text.length) shiftWaveRowRanges(svg, context, index, text.length - context.text.length);
+      if (batch.length || refreshArcs) drawWaveRowBatch(svg, state, batch, false, refreshArcs);
+      if (!targets && text.length !== context.text.length) {
+        shiftWaveRowRanges(svg, context, edits[0].index, text.length - context.text.length);
+      }
       signalSourceMapCacheText = groupSourceMapCacheText = context.text = text;
       signalSourceMapCache = context.sourceMap;
       groupSourceMapCache = context.groupMap;
       context.revision = waveInteractionRevision;
+      if (heights) {
+        for (const index of heights.keys()) {
+          const lane = lanes[index];
+          if (lane.dataset.vwdLaneBound !== '1') continue;
+          addLaneHoverRect(lane, next.size, context.unitWidth, true);
+          if (lane.querySelector('rect.wave-name-click-zone')) ensureSignalNameClickZone(lane, lane.querySelector('text.info'));
+        }
+        if (refreshArcs) attachEdgeInteractivity(text, fullSource, source);
+        const frozen = svg.__vwdFrozenLabelController;
+        if (!frozen?.resizeRows(heights)) {
+          frozen?.dispose(true);
+          setupFrozenWaveLabels(waveContainer);
+        }
+      }
       restoreWaveSelection(lanes, context.sourceMap);
-      renderBigWaveNavigator();
+      // A verified data-only edit keeps the same column grid and card. Do not
+      // hit-test the whole library or reset a native scroll for a text change.
+      const card = waveLibraryCardCache.get(editingWaveDocumentName);
+      candidate.sameCard = card?.previewHost === waveContainer.parentNode
+        && card.card.isConnected && card.card.classList.contains('focused') && !waveContainer.hidden
+        && !pendingWaveActivation && edits.every(edit => edit.row && edit.wave === viewport.rows[edit.index].fullWave);
+      candidate.stableViewport = candidate.sameCard && !heights && viewport.pageSize > 0
+        && viewport.hostWidth === bigWaveViewportState.measuredHostWidth
+        && viewport.totalColumns === next.totalColumns && bigWaveViewportState.navigator?.isConnected;
+      renderBigWaveNavigator(heights || candidate.stableViewport ? viewport : null);
       return true;
     }
 
-    function renderActiveWaveRows(svg) {
+    function renderActiveWaveRows(svg, fillVisible = false) {
       const state = svg.__vwdRowRenderState;
       if (!state || !svg.isConnected) return;
       // A scroll can arrive after this batch was queued. Consume the new
@@ -12077,9 +13934,9 @@ ${lines.join('\n')}`;
         count++;
       }
       let batchSize = Math.max(8, count);
-      if (wavePanelWheelScroll) {
-        // One wheel frame can expose more than eight rows. Finish the visible
-        // strip before paint, leaving the overscan on the normal batch budget.
+      if (fillVisible || wavePanelWheelScroll || state.viewportMoved) {
+        // A scrollbar drag or page jump can replace the entire viewport.
+        // Finish its visible strip before paint, but keep overscan batched.
         for (let i = batchSize; i < pending.length; i++) {
           if (pending[i] >= state.visibleFirst && pending[i] <= state.visibleLast) batchSize = i + 1;
         }
@@ -12094,7 +13951,7 @@ ${lines.join('\n')}`;
         }));
         drawWaveRowBatch(svg, state, batch);
         // Keep rendered glyph memory bounded when traversing a very tall diagram.
-        if (state.loaded.size > WAVE_ROW_CACHE_LIMIT && !inlineEditActive && !waveSelectionDrag) {
+        if (state.loaded.size > WAVE_ROW_CACHE_LIMIT) {
           const wanted = new Set(state.wanted);
           for (const index of state.loaded) {
             if (state.loaded.size <= WAVE_ROW_CACHE_LIMIT) break;
@@ -12139,26 +13996,38 @@ ${lines.join('\n')}`;
           adjustWavePanelForLayout(top - panel.top - oldTop);
         }
       }
-      svg.__vwdCullingGeometry = { top, height: rect.height, panel,
-        viewHeight: Number(svg.getAttribute('viewBox').trim().split(/\s+/)[3]) };
+      const extra = svg.__vwdExtraHeight || 0;
+      // Include the inline SVG's baseline clearance in the editor block.
+      const displayHeight = svg.parentElement.getBoundingClientRect().height;
+      svg.__vwdCullingGeometry = { top, height: rect.height + extra, displayHeight, panel,
+        viewHeight: svg.viewBox.baseVal.height + extra };
       svg.__vwdLayoutPending = false;
+    }
+
+    function prepareWaveRowBands(svg, lanes, state) {
+      let left = Infinity;
+      svg.__vwdCullingRows = lanes.map((lane, index) => {
+        const draw = lane.querySelector('[id^="wavelane_draw_"]');
+        if (!draw) return null;
+        // Keep positioned lanes, but discard any placeholder glyphs for gap rows.
+        if (state && !state.loaded.has(index) && draw.firstChild) draw.replaceChildren();
+        draw.setAttribute('data-vwd-culled', '');
+        if (!state) draw.style.display = 'none';
+        const origin = waveLocalMatrix(draw, svg);
+        if (state && origin.e < left) {
+          left = origin.e;
+          state.leftmostLane = lane;
+        }
+        return { draw, index, top: origin.f, height: waveBandHeight(draw) };
+      }).filter(Boolean);
     }
 
     function updateActiveWaveRowCulling(svg, initialViewport, renderNow = false) {
       const lanes = getWaveLaneGroups(svg);
       const state = svg.__vwdRowRenderState;
       if (!state && lanes.length < 120) return;
-      const rows = svg.__vwdCullingRows || (svg.__vwdCullingRows = lanes.map((lane, index) => {
-        const draw = lane.querySelector('[id^="wavelane_draw_"]');
-        if (!draw) return null;
-        // Even an empty wave creates two SVG use trees. Keep the lane anchor
-        // but avoid constructing shadow trees for every offscreen placeholder.
-        if (state && !state.loaded.has(index)) draw.replaceChildren();
-        draw.setAttribute('data-vwd-culled', '');
-        if (!state) draw.style.display = 'none';
-        return { draw, index, top: waveLocalMatrix(draw, svg).f,
-          height: waveBandHeight(draw) };
-      }).filter(Boolean));
+      if (!svg.__vwdCullingRows) prepareWaveRowBands(svg, lanes, state);
+      const rows = svg.__vwdCullingRows;
       if (initialViewport) {
         svg.__vwdCullingGeometry = { top: initialViewport.top + initialViewport.scrollTop, height: Number(svg.getAttribute('height')),
           viewHeight: Number(svg.getAttribute('viewBox').trim().split(/\s+/)[3]),
@@ -12169,7 +14038,7 @@ ${lines.join('\n')}`;
       const geometry = svg.__vwdCullingGeometry;
       // A programmatic wheel step is already visible before its scroll event
       // arrives. Use the position accepted by the browser in this frame.
-      const scrollTop = wavePanelWheelScroll?.lastTop ?? wavePanelScrollSample.top;
+      const scrollTop = initialViewport?.scrollTop ?? wavePanelWheelScroll?.lastTop ?? wavePanelScrollSample.top;
       const box = { top: geometry.top - scrollTop, height: geometry.height };
       if (!(box.height > 0) || !geometry.viewHeight) return;
       const panel = geometry.panel;
@@ -12181,6 +14050,8 @@ ${lines.join('\n')}`;
       let first = -1, last = -1, visibleFirst = -1, visibleLast = -1;
       const wanted = [];
       const revealedLabels = [];
+      const revealedNames = [];
+      const lanesToBind = [];
       rows.forEach(({ draw, index, top, height }) => {
         const hidden = top + height < start || top > end;
         if (!hidden) {
@@ -12199,21 +14070,35 @@ ${lines.join('\n')}`;
         } else {
           draw.removeAttribute('data-vwd-culled');
           if (!state) draw.style.removeProperty('display');
-          // Bind before the frozen name is cloned or deferred glyphs are filled.
-          state?.bindLane?.(index);
+          const name = revealWaveLaneName(lanes[index]);
+          if (state?.bindLane) {
+            if (name) revealedNames.push(name);
+            lanesToBind.push(index);
+          }
           if (draw.__vwdFitOnReveal) {
             delete draw.__vwdFitOnReveal;
             draw.querySelectorAll('text').forEach(text => revealedLabels.push(text));
           }
         }
       });
+      // Measure the whole batch before creating hit targets or frozen copies.
+      // A name stays live once visited, even if its wave glyphs are evicted.
+      for (const name of revealedNames) cacheSignalNameBounds(name);
+      for (const index of lanesToBind) state.bindLane(index);
       // Let the viewport clip nearby rows: toggling display on thousands of SVG
-      // labels forces a full layout on large jumps. Split spare slots between
-      // both scroll directions without drawing any extra rows.
-      if (state && !initialViewport && !inlineEditActive && !waveSelectionDrag) {
-        const spare = Math.max(0, Math.floor((WAVE_ROW_CACHE_LIMIT - wanted.length) / 2));
+      // labels forces a full layout on large jumps. Lend unused slots to
+      // the other side so a short reversal can reuse the rows just drawn.
+      if (state && !initialViewport) {
+        const spare = Math.max(0, WAVE_ROW_CACHE_LIMIT - wanted.length);
+        let above = 0, below = 0;
         for (const index of state.loaded) {
-          if (first < 0 || index < first - spare || index > last + spare) {
+          if (index < first) above++;
+          else if (index > last) below++;
+        }
+        const keepAbove = Math.min(above, Math.max(Math.floor(spare / 2), spare - below));
+        const keepBelow = spare - keepAbove;
+        for (const index of state.loaded) {
+          if (first < 0 || index < first - keepAbove || index > last + keepBelow) {
             releaseActiveWaveRow(svg, state, lanes, index);
           }
         }
@@ -12227,15 +14112,20 @@ ${lines.join('\n')}`;
         svg.__vwdFrozenLabelController?.syncRows?.(first, last);
         // Center on actual visible rows, not the asymmetric preload area
         // at the beginning and end of the chart.
+        state.viewportMoved = !initialViewport && state.visibleFirst !== undefined
+          && (visibleFirst !== state.visibleFirst || visibleLast !== state.visibleLast);
         state.visibleFirst = visibleFirst;
         state.visibleLast = visibleLast;
         const center = visibleFirst < 0 ? (first + last) / 2 : (visibleFirst + visibleLast) / 2;
         state.wanted = wanted.sort((left, right) => Math.abs(left - center) - Math.abs(right - center));
-        if (!state.frame) {
-          const next = state.wanted.find(index => !state.loaded.has(index));
-          if (next === undefined) return;
-          if (renderNow && next >= visibleFirst && next <= visibleLast) renderActiveWaveRows(svg);
-          else state.frame = requestAnimationFrame(() => renderActiveWaveRows(svg));
+        if (state.frame && !renderNow) return;
+        const next = state.wanted.find(index => !state.loaded.has(index));
+        if (next === undefined) return;
+        if (renderNow && next >= visibleFirst && next <= visibleLast) {
+          if (state.frame) cancelAnimationFrame(state.frame);
+          renderActiveWaveRows(svg);
+        } else if (!state.frame) {
+          state.frame = requestAnimationFrame(() => renderActiveWaveRows(svg));
         }
       }
     }
@@ -12253,10 +14143,17 @@ ${lines.join('\n')}`;
     function invalidateActiveWaveRowLayout() {
       const svg = waveContainer.querySelector('svg');
       if (!svg?.__vwdCullingGeometry) return;
+      if (svg.__vwdRowRenderState) {
+        delete svg.__vwdRowRenderState.busDigits;
+        delete svg.__vwdRowRenderState.numberFits;
+        delete svg.__vwdRowRenderState.arrayLabelMetrics;
+      }
       svg.__vwdLayoutPending = true;
       scheduleActiveWaveRowCulling();
     }
     window.addEventListener('resize', invalidateActiveWaveRowLayout, { passive: true });
+    window.addEventListener('vwd-ui-font-change', invalidateActiveWaveRowLayout);
+    document.fonts?.addEventListener?.('loadingdone', invalidateActiveWaveRowLayout);
     // Toggling or resizing the JSON pane changes the visible rows without a window resize.
     if (wavePanel && typeof ResizeObserver === 'function') {
       new ResizeObserver(invalidateActiveWaveRowLayout).observe(wavePanel);
@@ -12266,7 +14163,8 @@ ${lines.join('\n')}`;
       const draw = lane && lane.querySelector('[id^="wavelane_draw_"]');
       if (!draw) return null;
       try {
-        const transform = local ? draw.transform.baseVal.consolidate() : null;
+        const list = local && draw.transform.baseVal;
+        const transform = list && (list.numberOfItems === 1 ? list.getItem(0) : list.consolidate());
         const matrix = local
           ? (transform ? transform.matrix : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 })
           : draw.getCTM();
@@ -12335,6 +14233,10 @@ ${lines.join('\n')}`;
       });
     }
 
+    function handleFrozenWaveLabelScroll(event) {
+      scheduleFrozenWaveLabelUpdate(event.currentTarget);
+    }
+
     function updateFrozenWaveLabelsForScroller(scroller) {
       const controller = scroller && scroller.__vwdFrozenLabelController;
       if (controller && typeof controller.update === 'function') controller.update(true);
@@ -12379,7 +14281,12 @@ ${lines.join('\n')}`;
       if (!allLanes.length) return false;
       const visibleLanes = allLanes.filter((lane) => !lane.classList.contains('wave-lane-hidden') && lane.style.display !== 'none');
       const lanes = visibleLanes.length ? visibleLanes : allLanes;
-      const drawBounds = lanes
+      // Unfiltered virtual rows are already in vertical order. Only the two
+      // ends and the leftmost origin can affect the frozen column's bounds.
+      const rowState = lanes.length === allLanes.length && svg.__vwdRowRenderState;
+      const extremes = rowState?.leftmostLane && svg.__vwdCullingRows?.length === lanes.length
+        ? [lanes[0], lanes[lanes.length - 1], rowState.leftmostLane] : lanes;
+      const drawBounds = extremes
         .map((lane) => getWaveLaneDrawFrame(lane))
         .filter(Boolean);
       if (!drawBounds.length) return false;
@@ -12387,9 +14294,7 @@ ${lines.join('\n')}`;
       const viewBox = svg.viewBox && svg.viewBox.baseVal;
       const viewX = viewBox && Number.isFinite(viewBox.x) ? viewBox.x : 0;
       const viewY = viewBox && Number.isFinite(viewBox.y) ? viewBox.y : 0;
-      const viewHeight = viewBox && viewBox.height > 0
-        ? viewBox.height
-        : Math.max(1, parseFloat(svg.getAttribute('height') || '1'));
+      const viewHeight = getSvgViewportMetrics(svg).height;
       const waveStartX = Math.min(...drawBounds.map((bounds) => bounds.x));
       let frozenBackgroundX = viewX;
       let userUnitsPerPixel = 1;
@@ -12408,18 +14313,10 @@ ${lines.join('\n')}`;
       const waveformClearance = Math.max(2, 4 * userUnitsPerPixel);
       const boundaryX = Math.max(viewX + 1, waveStartX - waveformClearance);
       const groupRoot = svg.querySelector('[id^="groups_"]');
-      const verticalBounds = drawBounds.concat(lanes
+      const verticalBounds = drawBounds.concat(lanes.filter(lane => !lane.__vwdDeferredName)
         .map((lane) => getSvgElementBounds(lane.querySelector('text.info'))).filter(Boolean));
-      const groupBounds = getSvgElementBounds(groupRoot);
-      // WaveDrom keeps an empty groups container at the SVG origin. Including
-      // it extends the frozen background over the first cycle number.
-      if (groupBounds && groupBounds.bottom > groupBounds.y) verticalBounds.push(groupBounds);
-      const backgroundY = verticalBounds.length
-        ? Math.min(...verticalBounds.map((bounds) => bounds.y)) - 4
-        : viewY;
-      const backgroundBottom = verticalBounds.length
-        ? Math.max(...verticalBounds.map((bounds) => bounds.bottom)) + 4
-        : viewY + viewHeight;
+      const laneTop = Math.min(...verticalBounds.map(bounds => bounds.y));
+      const laneBottom = Math.max(...verticalBounds.map(bounds => bounds.bottom));
 
       const svgNs = 'http://www.w3.org/2000/svg';
       const layer = document.createElementNS(svgNs, 'g');
@@ -12429,9 +14326,7 @@ ${lines.join('\n')}`;
       const background = document.createElementNS(svgNs, 'rect');
       background.setAttribute('class', 'vwd-frozen-label-background');
       background.setAttribute('x', String(frozenBackgroundX));
-      background.setAttribute('y', String(backgroundY));
       background.setAttribute('width', String(Math.max(1, boundaryX - frozenBackgroundX)));
-      background.setAttribute('height', String(Math.max(1, backgroundBottom - backgroundY)));
       layer.appendChild(background);
 
       const clipId = 'vwd-frozen-label-clip-' + (++frozenWaveLabelClipSequence);
@@ -12440,9 +14335,7 @@ ${lines.join('\n')}`;
       clipPath.setAttribute('clipPathUnits', 'userSpaceOnUse');
       const clipRect = document.createElementNS(svgNs, 'rect');
       clipRect.setAttribute('x', String(frozenBackgroundX));
-      clipRect.setAttribute('y', String(backgroundY));
       clipRect.setAttribute('width', String(Math.max(1, boundaryX - frozenBackgroundX)));
-      clipRect.setAttribute('height', String(Math.max(1, backgroundBottom - backgroundY)));
       clipPath.appendChild(clipRect);
       layer.appendChild(clipPath);
 
@@ -12455,10 +14348,23 @@ ${lines.join('\n')}`;
       divider.setAttribute('class', 'vwd-frozen-label-divider');
       divider.setAttribute('x1', String(boundaryX));
       divider.setAttribute('x2', String(boundaryX));
-      divider.setAttribute('y1', String(backgroundY));
-      divider.setAttribute('y2', String(backgroundBottom));
+      // An empty groups container starts at the SVG origin, above the first row.
+      const groupBounds = () => groupRoot?.childElementCount && getSvgElementBounds(groupRoot);
+      function fitFrozenColumn(height, group) {
+        const hasGroup = group && group.bottom > group.y;
+        const bottom = laneBottom + (height - viewHeight);
+        const y1 = (hasGroup ? Math.min(laneTop, group.y) : laneTop) - 4;
+        const y2 = (hasGroup ? Math.max(bottom, group.bottom) : bottom) + 4;
+        for (const rect of [background, clipRect]) {
+          rect.setAttribute('y', String(y1));
+          rect.setAttribute('height', String(Math.max(1, y2 - y1)));
+        }
+        divider.setAttribute('y1', String(y1));
+        divider.setAttribute('y2', String(y2));
+      }
+      fitFrozenColumn(viewHeight, groupBounds());
 
-      if (groupRoot) {
+      function createFrozenGroups() {
         const groupClone = groupRoot.cloneNode(true);
         const groupMatrix = groupRoot.getCTM ? groupRoot.getCTM() : null;
         stripFrozenLabelCloneIds(groupClone);
@@ -12475,10 +14381,11 @@ ${lines.join('\n')}`;
           cloneTarget.setAttribute('pointer-events', 'all');
           cloneTarget.addEventListener('click', (event) => invoke(event, cloneTarget));
         });
-        labelContent.appendChild(groupClone);
+        return groupClone;
       }
+      let frozenGroups = groupRoot && createFrozenGroups();
+      if (frozenGroups) labelContent.appendChild(frozenGroups);
 
-      const rowState = lanes.length === allLanes.length && svg.__vwdRowRenderState;
       function createFrozenRow(lane, index) {
         const nameText = lane.querySelector('text.info');
         if (!nameText) return;
@@ -12524,8 +14431,8 @@ ${lines.join('\n')}`;
       // Keep frozen names in the same overscanned window as their waveforms.
       // Reuse overlapping rows so an ordinary scroll only adds the new names.
       let syncRows = null;
-      if (rowState) {
-        const copies = new Map();
+      const copies = rowState ? new Map() : null;
+      if (copies) {
         let start, end;
         syncRows = (first, last) => {
           if (start === first && end === last) return;
@@ -12561,10 +14468,49 @@ ${lines.join('\n')}`;
       const overlay = document.createElement('div');
       overlay.className = 'vwd-frozen-label-overlay';
       const overlaySvg = document.createElementNS(svgNs, 'svg');
-      overlaySvg.setAttribute('viewBox', svg.getAttribute('viewBox') || '0 0 1 1');
+      overlaySvg.setAttribute('viewBox', svg.__vwdExtraHeight
+        ? [viewX, viewY, viewBox.width, viewHeight].join(' ')
+        : svg.getAttribute('viewBox') || '0 0 1 1');
       overlaySvg.setAttribute('preserveAspectRatio', svg.getAttribute('preserveAspectRatio') || 'xMinYMin meet');
       overlaySvg.appendChild(layer);
       overlay.appendChild(overlaySvg);
+
+      // WaveDrom centers captions on the entire time axis, including columns
+      // outside the viewport. Tick/tock numbers live in separate nested groups.
+      const marks = svg.querySelector('[id^="gmarks_"]');
+      const captions = marks ? Array.from(marks.children).filter(node => node.localName === 'text') : [];
+      let captionLayout = [];
+      let captionRange = 0;
+      function measureCaptions(rect, labelWidth) {
+        if (!captions.length) return;
+        const width = scroller.clientWidth;
+        captionRange = rect.width - width;
+        captionLayout = [];
+        if (!(width > 0)) return;
+        const matrix = marks.getScreenCTM();
+        if (!matrix || !(matrix.a > 0)) return;
+        const origin = scroller.getBoundingClientRect().left + scroller.clientLeft - scroller.scrollLeft;
+        for (const node of captions) {
+          const box = node.getBBox();
+          const natural = matrix.e - origin + (box.x + box.width / 2) * matrix.a;
+          const inset = box.width * matrix.a / 2 + 8;
+          const available = width - 2 * inset;
+          // Keep short charts centered on their own time axis unless the text
+          // would be clipped. Longer captions pan without shrinking the font.
+          const center = rect.width <= width + 0.5
+            ? Math.max(inset, Math.min(natural, width - inset))
+            : Math.max(inset, (width + Math.min(labelWidth, available)) / 2);
+          captionRange = Math.max(captionRange, -available);
+          captionLayout.push({ node, offset: center - natural,
+            travel: Math.min(0, available), scale: matrix.a });
+        }
+        // Overflow from translated SVG text alone does not extend scrollWidth.
+        if (captionRange > 0 && captionRange > rect.width - width) {
+          renderHost.style.setProperty('--vwd-caption-width', Math.ceil(width + captionRange) + 'px');
+        } else {
+          renderHost.style.removeProperty('--vwd-caption-width');
+        }
+      }
 
       const controller = {
         svg,
@@ -12578,12 +14524,54 @@ ${lines.join('\n')}`;
         measuredUserWidth: 0,
         userUnitsPerPixel: 1,
         lastTranslateX: null,
+        resizeRows(heights) {
+          // For interior edits at native scale, the first band stays fixed and
+          // the last moves by the height delta. Retain the scroll and row bindings.
+          const geometry = svg.__vwdCullingGeometry;
+          if (!copies || rowState !== svg.__vwdRowRenderState || !geometry || geometry.height !== geometry.viewHeight
+              || heights.has(0) || heights.has(lanes.length - 1)
+              || this.geometryDirty || svg.__vwdLayoutPending || this.userUnitsPerPixel !== 1
+              || userUnitsPerPixel !== 1) return false;
+          // Read plot and group geometry before mutating any attached copies.
+          // Otherwise each read can force another SVG layout in WebKit.
+          const view = getSvgViewportMetrics(svg);
+          const bounds = groupBounds();
+          const groups = frozenGroups && groupRoot.childElementCount && createFrozenGroups();
+          this.update(true);
+          fitFrozenColumn(view.height, bounds);
+          if (groups) {
+            frozenGroups.replaceWith(groups);
+            frozenGroups = groups;
+          }
+          overlaySvg.setAttribute('viewBox', [view.x, view.y, view.width, view.height].join(' '));
+          for (const [index, copy] of copies) {
+            if (heights.has(index)) {
+              const next = createFrozenRow(lanes[index], index);
+              if (!next) return false;
+              copy.replaceWith(next);
+              copies.set(index, next);
+            } else {
+              const matrix = getSvgMatrixValue(waveLocalMatrix(lanes[index], svg));
+              if (copy.getAttribute('transform') !== matrix) copy.setAttribute('transform', matrix);
+            }
+          }
+          return true;
+        },
+        panCaptions(start, maxStart) {
+          if (!captionLayout.length) return;
+          const progress = maxStart > 0 ? Math.min(1, Math.max(0, start / maxStart)) : 0;
+          for (const { node, offset, travel, scale } of captionLayout) {
+            const dx = (offset + (this.lastTranslateX || 0) + travel * progress) / scale;
+            node.style.setProperty('--vwd-caption-x', dx + 'px');
+          }
+        },
         resume() {
           const previous = scroller.__vwdFrozenLabelController;
           if (previous && previous !== this) previous.dispose();
           renderHost.classList.add('vwd-frozen-label-host');
           svg.__vwdFrozenLabelController = this;
           scroller.__vwdFrozenLabelController = this;
+          scroller.addEventListener('scroll', handleFrozenWaveLabelScroll, { passive: true });
           this.geometryDirty = true;
           this.lastTranslateX = null;
           if (typeof ResizeObserver === 'function') {
@@ -12618,42 +14606,49 @@ ${lines.join('\n')}`;
               scheduleActiveWaveRowCulling();
             }
             this.userUnitsPerPixel = rect.width > 0 ? userWidth / rect.width : 1;
+            if (overlaySvg.viewBox.baseVal.width !== userWidth) overlaySvg.viewBox.baseVal.width = userWidth;
             this.measuredUserWidth = userWidth;
             this.geometryDirty = !(rect.width > 0);
+            measureCaptions(rect, (waveStartX - viewX) / this.userUnitsPerPixel);
+            this.lastTranslateX = null;
             overlay.style.left = (rect.left - hostRect.left) + 'px';
             overlay.style.top = (rect.top - hostRect.top) + 'px';
             overlay.style.width = Math.max(1, (boundaryX - viewX) / this.userUnitsPerPixel) + 'px';
-            overlay.style.height = Math.max(1, rect.height) + 'px';
+            const height = Math.max(1, rect.height + (svg.__vwdExtraHeight || 0));
+            overlay.style.height = height + 'px';
             overlaySvg.setAttribute('width', String(Math.max(1, rect.width)));
-            overlaySvg.setAttribute('height', String(Math.max(1, rect.height)));
+            overlaySvg.setAttribute('height', String(height));
           }
           const translateX = Math.max(0, scroller.scrollLeft);
           if (translateX === this.lastTranslateX) return;
           this.lastTranslateX = translateX;
+          if (captionLayout.length) {
+            const page = renderHost === waveContainer && bigWaveViewportState.window;
+            if (page) this.panCaptions(page.start, page.maxStart);
+            else this.panCaptions(translateX, captionRange);
+          }
           overlay.style.transform = 'translateX(' + translateX + 'px)';
         },
-        dispose() {
+        dispose(keepHost = false) {
           if (this.updateRaf !== null) cancelAnimationFrame(this.updateRaf);
           this.updateRaf = null;
           if (this.resizeObserver) this.resizeObserver.disconnect();
           this.resizeObserver = null;
           if (this.overlay) this.overlay.remove();
-          renderHost.classList.remove('vwd-frozen-label-host');
+          if (!keepHost) {
+            renderHost.classList.remove('vwd-frozen-label-host');
+            renderHost.style.removeProperty('--vwd-caption-width');
+          }
           if (this.svg && this.svg.__vwdFrozenLabelController === this) {
             delete this.svg.__vwdFrozenLabelController;
           }
           if (this.scroller && this.scroller.__vwdFrozenLabelController === this) {
+            this.scroller.removeEventListener('scroll', handleFrozenWaveLabelScroll);
             this.scroller.__vwdFrozenLabelController = null;
           }
         }
       };
 
-      svg.__vwdFrozenLabelController = controller;
-      scroller.__vwdFrozenLabelController = controller;
-      if (!scroller.__vwdFrozenLabelScrollBound) {
-        scroller.addEventListener('scroll', () => scheduleFrozenWaveLabelUpdate(scroller), { passive: true });
-        scroller.__vwdFrozenLabelScrollBound = true;
-      }
       controller.resume();
       vwdDebugLog('wave-scroll', {
         phase: 'freeze-labels-setup',
@@ -12669,13 +14664,20 @@ ${lines.join('\n')}`;
       return true;
     }
 
+    function cacheSignalNameBounds(name) {
+      if (name.__vwdNameBounds?.text === name.textContent) return;
+      try { name.__vwdNameBounds = { text: name.textContent, box: name.getBBox() }; }
+      catch (_) { delete name.__vwdNameBounds; }
+    }
+
     function getSignalNameBounds(name) {
       const measured = name && name.__vwdNameBounds;
       return measured && measured.text === name.textContent ? measured.box : name.getBBox();
     }
 
-    function addLaneHoverRect(lane, maxBoundaryIndex, unitWidth) {
-      if (lane.querySelector('rect.lane-hover-bg')) return;
+    function addLaneHoverRect(lane, maxBoundaryIndex, unitWidth, resize) {
+      const existing = lane.querySelector('rect.lane-hover-bg');
+      if (existing && !resize) return;
       try {
         const name = lane.querySelector('text.info');
         const bbox = name ? getSignalNameBounds(name) : { x: 0, y: 0, width: 0, height: 20 };
@@ -12683,7 +14685,7 @@ ${lines.join('\n')}`;
         const left = Math.min(bbox.x, band.x);
         const top = Math.min(bbox.y, band.y);
         const bottom = Math.max(bbox.y + bbox.height, band.bottom);
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        const rect = existing || document.createElementNS('http://www.w3.org/2000/svg', 'rect');
         rect.setAttribute('class', 'lane-hover-bg');
         rect.setAttribute('x', left - 4);
         rect.setAttribute('y', top - 2);
@@ -12693,7 +14695,7 @@ ${lines.join('\n')}`;
         rect.setAttribute('height', Math.max(20, bottom - top + 4));
         rect.setAttribute('fill', 'transparent');
         rect.setAttribute('pointer-events', 'all');
-        lane.insertBefore(rect, lane.firstChild);
+        if (!existing) lane.insertBefore(rect, lane.firstChild);
       } catch (e) { /* getBBox may fail if hidden */ }
     }
 
@@ -12847,12 +14849,10 @@ ${lines.join('\n')}`;
       return slots;
     }
 
-    // Label remapping and clipboard reads visit columns in order. Scan the
-    // source once per operation instead of rebuilding every slot for each label.
-    function createWaveDataSlotReader(wave) {
+    // A remap may start after an unchanged prefix. A continuation of a
+    // prefix label is already bound and must not claim its text twice.
+    function createWaveDataSlotReader(wave, next = 0, dataIdx = 0) {
       const value = String(wave || '');
-      let next = 0;
-      let dataIdx = 0;
       let slot = null;
       return (col) => {
         if (!Number.isInteger(col) || col < 0 || col >= value.length) return null;
@@ -12880,7 +14880,7 @@ ${lines.join('\n')}`;
         const text = value == null ? '' : String(value);
         if (!text.trim() || /^(x|z)$/i.test(text)
             || (!signal.scope.sparseImport.data && /^[01]$/.test(text))) return null;
-        return api.scopeDataLabel(signal, columnIndex);
+        return api.formatScopeLabel(signal, value);
       }
       const slot = api ? api.dataSlotAtColumn(signal, columnIndex)
         : getWaveDataSlotAtColumn(signal.wave, columnIndex);
@@ -12888,10 +14888,17 @@ ${lines.join('\n')}`;
       const text = flattenWaveText(value);
       if (!text.trim()) return null;
       if (api && signal.scope) {
+        // A generated label already came from this head's sample.
+        if (signal.data == null) {
+          return columnIndex === slot.col ? text : (api.scopeDataLabel(signal, columnIndex) ?? text);
+        }
         // Only follow per-cycle samples if the head label hasn't been overridden.
         const head = api.scopeValueAtColumn(signal, slot.col);
-        if (head !== undefined && (text === String(head) || text === api.scopeDataLabel(signal, slot.col))) {
-          return api.scopeDataLabel(signal, columnIndex) ?? text;
+        if (head !== undefined) {
+          const mapped = api.formatScopeLabel(signal, head);
+          if (text === String(head) || text === mapped) {
+            return columnIndex === slot.col ? mapped : (api.scopeDataLabel(signal, columnIndex) ?? text);
+          }
         }
       }
       return text;
@@ -13084,7 +15091,14 @@ ${lines.join('\n')}`;
       };
     }
 
-    function attachDataLabelTextEditHandler(lane, drawGroup, entry, svg, renderContext) {
+    function keepDataEditorFocus(event) {
+      return event.button === 0 && event.isPrimary !== false && isTextEditModeActive()
+        && document.activeElement?.classList.contains('wave-data-edit-overlay')
+        && event.target.closest?.('#wave-container .wave-lane-interactive')
+        && event.target.closest('[id^="wavelane_draw_"], .lane-hover-bg');
+    }
+
+    function attachDataLabelTextEditHandler(lane, drawGroup, boundEntry, svg, renderContext, rowIndex) {
       if (lane.dataset.vwdDataTextEditBound === '1') return;
       lane.dataset.vwdDataTextEditBound = '1';
       const context = renderContext;
@@ -13097,7 +15111,7 @@ ${lines.join('\n')}`;
             return renderedSlots[localDataIndex];
           }
         }
-        const fullSlot = getWaveDataSlots(entry.signal.wave || '')[fullDataIndex];
+        const fullSlot = getWaveDataSlots(boundEntry.signal.wave || '')[fullDataIndex];
         if (!fullSlot) return null;
         return {
           dataIdx: fullDataIndex,
@@ -13109,10 +15123,18 @@ ${lines.join('\n')}`;
       lane.addEventListener('click', (e) => {
         if (!isTextEditModeActive()) return;
         if (!drawGroup.contains(e.target) && !e.target.classList?.contains('lane-hover-bg')) return;
+        // Commit only after the browser has delivered the click. The edited
+        // label may have shifted this row's source offsets, even on the same row.
+        let entry = boundEntry;
+        if (document.activeElement?.classList.contains('wave-data-edit-overlay')) {
+          document.activeElement.blur();
+          entry = buildSignalSourceMap(editor.value, scheduledRenderAnalysis?.source)[rowIndex];
+          if (!entry) return;
+        }
         const fullWave = entry.signal.wave || '';
         const renderedWave = context.wave || '';
         const targetText = e.target && typeof e.target.closest === 'function'
-          ? e.target.closest('text.wave-data-text')
+          ? e.target.closest('.wave-data-text')
           : null;
         const explicitDataIdx = Number.parseInt(targetText?.dataset.vwdDataIndex || '', 10);
         const hasLabel = Number.isInteger(explicitDataIdx) && explicitDataIdx >= 0;
@@ -13158,7 +15180,7 @@ ${lines.join('\n')}`;
         e.stopPropagation();
         e.preventDefault();
         const dataText = drawGroup.querySelector(
-          'text.wave-data-text[data-vwd-data-index="' + slot.dataIdx + '"]'
+          '.wave-data-text[data-vwd-data-index="' + slot.dataIdx + '"]'
         );
         const renderedSlot = getRenderedDataSlot(slot.dataIdx) || {
           dataIdx: slot.dataIdx,
@@ -13492,14 +15514,30 @@ ${lines.join('\n')}`;
       state.target = Math.max(0, Math.min(state.target, wavePanel.scrollHeight - wavePanel.clientHeight));
       const elapsed = Math.max(1, Math.min(64, now - state.time));
       const distance = state.target - current;
-      const step = distance * (1 - Math.exp(-elapsed / 70));
+      let step = distance * (1 - Math.exp(-elapsed / 70));
+      // A slow paint must not accelerate the next step into another full
+      // screen of new SVG rows. Keep the target exact, even for long flicks.
+      if (state.windowed) {
+        const limit = Math.max(1.5 * WAVE_ROW_OVERSCAN, Math.abs(distance) / 7);
+        step = Math.max(-limit, Math.min(limit, step));
+      }
       const finished = Math.abs(distance) <= 1;
       if (!finished) wavePanel.scrollTop = current + step;
       state.lastTop = wavePanel.scrollTop;
+      // The native scroll event arrives after this animation frame. Reproject
+      // the held pointer before newly visible rows paint their selection.
+      if (state.lastTop !== current) waveSelectionDrag?.refresh(null, 'vertical');
+      // On the first step there is no preceding scroll event to queue the
+      // visible rows. Fill them before paint, even if overscan was pending.
+      if (state.windowed && state.lastTop !== current && !waveRowCullingFrame) {
+        const svg = waveContainer.querySelector('svg');
+        if (svg?.__vwdRowRenderState) updateActiveWaveRowCulling(svg, null, true);
+      }
       state.advanced = true;
       state.time = now;
       if (finished || (Math.abs(step) < 1 && state.lastTop === current)) {
         setWheelPosition(wavePanel, 'scrollTop', state.target);
+        waveSelectionDrag?.refresh(null, 'vertical');
         wavePanelWheelScroll = null;
         scheduleWaveLibraryPreviewWork();
       } else state.frame = requestAnimationFrame(animateWavePanelWheelScroll);
@@ -13540,7 +15578,8 @@ ${lines.join('\n')}`;
         if (reverse) state.advanced = false;
         state.target = clampedTop;
       } else {
-        wavePanelWheelScroll = { target: clampedTop, lastTop: current, time: performance.now(), frame: 0, advanced: false };
+        const windowed = !!waveContainer.querySelector('svg')?.__vwdRowRenderState;
+        wavePanelWheelScroll = { target: clampedTop, lastTop: current, time: performance.now(), frame: 0, advanced: false, windowed };
         wavePanelWheelScroll.frame = requestAnimationFrame(animateWavePanelWheelScroll);
       }
     }
@@ -13695,7 +15734,7 @@ ${lines.join('\n')}`;
           newVal
         });
         const returnToWave = document.activeElement === overlay;
-        overlay.remove();
+        removeWavePanelEditor(overlay);
         finishInlineEditing();
         finishVimInlineEdit(returnToWave);
         if (newVal === oldValue) return;
@@ -13834,7 +15873,8 @@ ${lines.join('\n')}`;
       };
       overlay.__vwdCommit = commit;
 
-      overlay.addEventListener('blur', () => {
+      onInlineEditorBlur(overlay, () => {
+        if (committed) return;
         if (!blurCommitArmed && performance.now() - openedAt < 80) {
           vwdDebugLog('group-label', {
             phase: 'inline-blur-suppressed',
@@ -13873,7 +15913,7 @@ ${lines.join('\n')}`;
         if (e.key === 'Enter' || e.key === 'NumpadEnter') { e.preventDefault(); commit(); }
         if (e.key === 'Escape') {
           committed = true;
-          overlay.remove();
+          removeWavePanelEditor(overlay);
           if (outsideClick) {
             document.removeEventListener('mousedown', outsideClick, true);
           }
@@ -13882,7 +15922,6 @@ ${lines.join('\n')}`;
           updateUndoRedoButtons();
         }
       });
-      overlay.addEventListener('change', commit);
     }
 
     function refreshGroupSelection(svg, groupMap) {
@@ -14002,26 +16041,7 @@ ${lines.join('\n')}`;
           return;
         }
 
-        selectedGroupIndex = selectableGroupIndex;
-        setGroupDeleteShortcutActive(true, 'open-group-editor');
-        setWaveClipboardShortcutActive(false, 'group-selected');
-        selectedSignalIndex = -1;
-        selectedWaveColumnIndex = -1;
-        const svg = waveContainer.querySelector('svg');
-        if (svg) {
-          refreshGroupSelection(svg, currentGroupMap);
-          const groupForHint = currentGroupMap[selectableGroupIndex];
-          requestAnimationFrame(() => {
-            if (!groupForHint || app.classList.contains('reading-mode')) return;
-            const sourceText = editor.value || '';
-            const before = sourceText.slice(0, groupForHint.start);
-            const line = before.split('\n').length;
-            const lineHeight = getEditorLineHeight();
-            setEditorScrollTop((line - 3) * lineHeight);
-            syncLineNumberScroll();
-          });
-        }
-        updateLegendAvailability();
+        if (selectedGroupIndex !== selectableGroupIndex && !setSelectedGroup(selectableGroupIndex)) return;
 
         inputEvent?.preventDefault?.();
         inputEvent?.stopPropagation?.();
@@ -14103,9 +16123,6 @@ ${lines.join('\n')}`;
 
       const handleGroupLabelAction = (inputEvent, idx, explicitStart, explicitEnd, labelEl, forceOpen) => {
         if (inlineEditActive || app.classList.contains('reading-mode')) return;
-        if (groupPickActive) {
-          clearSelectedGroupState();
-        }
         if (forceOpen === undefined) forceOpen = false;
 
         const resolvedIndex = resolveGroupIndexForLabelClick(idx, explicitStart, explicitEnd, labelEl);
@@ -14133,17 +16150,7 @@ ${lines.join('\n')}`;
         });
 
         const shouldOpenEditor = !!forceOpen && isTextEditModeActive();
-        selectedGroupIndex = resolvedIndex;
-        setGroupDeleteShortcutActive(true, 'group-label-click');
-        setWaveClipboardShortcutActive(false, 'group-selected');
-        selectedSignalIndex = -1;
-        selectedWaveColumnIndex = -1;
-        const svg = waveContainer.querySelector('svg');
-        if (svg) {
-          refreshGroupSelection(svg, freshGroupMap);
-          requestAnimationFrame(() => scrollEditorToGroup(freshGroupMap[resolvedIndex]));
-        }
-        updateLegendAvailability();
+        if (!setSelectedGroup(resolvedIndex)) return;
         if (!shouldOpenEditor) {
           setStatus(true, '已选中分组：' + (freshGroupMap[resolvedIndex].label || '分组'));
         }
@@ -14427,7 +16434,7 @@ ${lines.join('\n')}`;
         });
         const returnToWave = document.activeElement === overlay;
         if (stopDataEditorLayout) stopDataEditorLayout();
-        overlay.remove();
+        removeWavePanelEditor(overlay);
         finishInlineEditing();
         setActiveInlineEditState(null);
         finishVimInlineEdit(returnToWave);
@@ -14437,7 +16444,11 @@ ${lines.join('\n')}`;
           const laneIdx = mapBefore.findIndex(m => m.start === entry.start);
           const newText = replaceFieldInSource(currentText, entry, field, newVal, dataIdx, laneIdx);
           if (newText === currentText) return;
-          pushUndoBeforeChange(newText, field === 'name' ? 'signal-rename' : field === 'data' ? 'data-label' : undefined);
+          // Use the pending patch path for large charts so the check can run
+          // in slices. An immediate undo still finishes the check on demand.
+          const deferCheck = field === 'data' && newText.length >= EDITOR_HISTORY_MIB;
+          pushUndoBeforeChange(deferCheck ? undefined : newText,
+            field === 'name' ? 'signal-rename' : field === 'data' ? 'data-label' : undefined);
           if (field === 'data' && laneIdx >= 0 && mapBefore[laneIdx].end === entry.end) {
             const end = entry.end + newText.length - currentText.length;
             const source = sourceForLabelEdit(currentText, newText, mapBefore[laneIdx]);
@@ -14456,7 +16467,7 @@ ${lines.join('\n')}`;
       };
       overlay.__vwdCommit = commit;
 
-      overlay.addEventListener('blur', commit);
+      onInlineEditorBlur(overlay, commit);
       overlay.addEventListener('keydown', (e) => {
         e.stopPropagation();
         vwdDebugLog('inline-edit', {
@@ -14488,7 +16499,7 @@ ${lines.join('\n')}`;
         if (e.key === 'Escape') {
           committed = true;
           if (stopDataEditorLayout) stopDataEditorLayout();
-          overlay.remove();
+          removeWavePanelEditor(overlay);
           finishInlineEditing();
           setActiveInlineEditState(null);
           finishVimInlineEdit(true);
@@ -14558,7 +16569,7 @@ ${lines.join('\n')}`;
         if (committed) return;
         committed = true;
         const newVal = overlay.value;
-        overlay.remove();
+        removeWavePanelEditor(overlay);
         finishInlineEditing();
         if (newVal !== oldValue && documentName === editingWaveDocumentName) {
           const currentText = editor.value || '';
@@ -14577,7 +16588,7 @@ ${lines.join('\n')}`;
       };
       overlay.__vwdCommit = commit;
 
-      overlay.addEventListener('blur', commit);
+      onInlineEditorBlur(overlay, commit);
       overlay.addEventListener('keydown', (e) => {
         e.stopPropagation();
         if (e.isComposing || e.keyCode === 229) return;
@@ -14589,7 +16600,7 @@ ${lines.join('\n')}`;
         if (e.key === 'Enter') { e.preventDefault(); commit(); }
         if (e.key === 'Escape') {
           committed = true;
-          overlay.remove();
+          removeWavePanelEditor(overlay);
           finishInlineEditing();
           updateUndoRedoButtons();
         }
@@ -14723,7 +16734,7 @@ ${lines.join('\n')}`;
       };
       overlay.__vwdCommit = commit;
 
-      overlay.addEventListener('blur', commit);
+      onInlineEditorBlur(overlay, commit);
       overlay.addEventListener('keydown', (e) => {
         e.stopPropagation();
         if (e.isComposing || e.keyCode === 229) return;
@@ -14800,6 +16811,27 @@ ${lines.join('\n')}`;
       svg.appendChild(textEl);
     }
 
+    function bindWaveDataTexts(draw, texts, signal, indices, arraySlots, source, firstSlot = 0) {
+      const api = getBigWaveApi();
+      const offset = (draw.__vwdDataOffset || 0) + firstSlot;
+      for (let i = 0; i < texts.length; i++) {
+        const slot = arraySlots ? arraySlots[i + offset] : i + offset;
+        const index = Number.isInteger(indices?.[slot]) ? indices[slot] : slot;
+        const text = texts[i];
+        if (!arraySlots) {
+          const value = api.dataLabelAt(signal, index);
+          // Detached frames only prepare plain text. Decorate parameter or
+          // styled rows once the target document owns the editor.
+          if (!source && (Array.isArray(value) || (typeof value === 'string' && value.includes('{')))) return false;
+          if (source) window.VisualWaveDromParameters.decorateText(text, value, source);
+        }
+        const key = String(index);
+        if (text.getAttribute('data-vwd-data-index') !== key) text.setAttribute('data-vwd-data-index', key);
+        if (!text.classList.contains('wave-data-text')) text.classList.add('wave-data-text');
+      }
+      return true;
+    }
+
     function attachWaveInteractivity(jsonText, parsedSource, documentSource) {
       hideWaveCellTooltip();
       const svg = waveContainer.querySelector('svg');
@@ -14818,10 +16850,10 @@ ${lines.join('\n')}`;
         sourceMap, groupMap: context ? context.groupMap : buildGroupSourceMap(jsonText) };
       let maxWaveColumnCount = Math.max(1, getMaxWaveBoundaryIndex(sourceMap));
       let maxBoundaryIndex = Math.max(MIN_CONNECTION_PICK_BOUNDARIES, maxWaveColumnCount);
-      const renderedBoundaryIndex = bigWaveViewportState.enabled && bigWaveViewportState.window
+      let renderedBoundaryIndex = bigWaveViewportState.enabled && bigWaveViewportState.window
         ? bigWaveViewportState.window.size
         : maxBoundaryIndex;
-      const renderedWaveColumnCount = bigWaveViewportState.enabled && bigWaveViewportState.window
+      let renderedWaveColumnCount = bigWaveViewportState.enabled && bigWaveViewportState.window
         ? Math.max(1, bigWaveViewportState.window.size)
         : maxWaveColumnCount;
       const hasFilter = isNavFilteringActive();
@@ -14829,18 +16861,11 @@ ${lines.join('\n')}`;
 
       // Read all name geometry before adding hit areas or changing lane styles.
       lanes.forEach((lane) => {
+        if (lane.__vwdDeferredName) return;
         const name = lane.querySelector('text.info');
-        if (!name) return;
-        try {
-          if (!name.__vwdNameBounds || name.__vwdNameBounds.text !== name.textContent) {
-            name.__vwdNameBounds = { text: name.textContent, box: name.getBBox() };
-          }
-        }
-        catch (_error) { delete name.__vwdNameBounds; }
+        if (name) cacheSignalNameBounds(name);
       });
 
-      // After capture ends, Firefox can dispatch the drag's click on the release row.
-      let suppressRangeClickUntil = 0;
       function bindLane(lane, idx) {
         const entry = sourceMap[idx];
         const visible = !hasFilter || visibleSet.has(idx);
@@ -14855,13 +16880,17 @@ ${lines.join('\n')}`;
         const renderContext = getBigWaveRowRenderContext(idx, fullWave);
         const laneDrawGroup = lane.querySelector('[id^="wavelane_draw_"]');
 
-        function resolveLaneColumnIndex(clientX, inPickFlow) {
+        function resolveLaneColumnIndex(clientX, inPickFlow, rowIndex = idx) {
+          // Pointer capture stays on the anchor, but the other end of a
+          // selection follows the period and phase of the row under the pointer.
+          const targetLane = lanes[rowIndex];
+          const draw = rowIndex === idx ? laneDrawGroup : targetLane.querySelector('[id^="wavelane_draw_"]');
           const localPickMaxBoundaryIndex = inPickFlow ? renderedBoundaryIndex : 0;
           let localIndex;
-          if (laneDrawGroup) {
+          if (draw) {
             localIndex = inPickFlow
               ? boundaryIndexFromClick(
-                laneDrawGroup,
+                draw,
                 renderContext.wave,
                 svg,
                 clientX,
@@ -14869,8 +16898,7 @@ ${lines.join('\n')}`;
                 localPickMaxBoundaryIndex
               )
               : paintColumnIndexFromClick(
-                laneDrawGroup,
-                renderContext.wave,
+                draw,
                 svg,
                 clientX,
                 unitWidth,
@@ -14878,7 +16906,7 @@ ${lines.join('\n')}`;
               );
           } else {
             localIndex = virtualLaneIndexFromClick(
-              lane,
+              targetLane,
               svg,
               clientX,
               unitWidth,
@@ -14913,7 +16941,6 @@ ${lines.join('\n')}`;
             return;
           }
 
-          const drawGroup = laneDrawGroup;
           const wave = entry.signal.wave || '';
           const inPickFlow = isConnectionPickFlow();
           const colIndex = resolveLaneColumnIndex(e.clientX, inPickFlow);
@@ -14931,34 +16958,8 @@ ${lines.join('\n')}`;
           }
 
           if (inPickFlow) {
-            let svgPoint = null;
-            const coordinateGroup = drawGroup || lane;
-            if (coordinateGroup && svg && coordinateGroup.getScreenCTM && svg.getScreenCTM) {
-              try {
-                const boundaryX = getBoundaryXForColumn(drawGroup, colIndex - renderContext.start, unitWidth);
-                let boundaryY = 0;
-                try {
-                  const coordinateBox = coordinateGroup.getBBox();
-                  boundaryY = coordinateBox.y + coordinateBox.height / 2;
-                } catch (_e) { /* keep row-local center fallback */ }
-                const localPoint = svg.createSVGPoint();
-                localPoint.x = boundaryX;
-                localPoint.y = boundaryY;
-                const screenPoint = localPoint.matrixTransform(coordinateGroup.getScreenCTM());
-                const clientPoint = svg.createSVGPoint();
-                clientPoint.x = screenPoint.x;
-                clientPoint.y = screenPoint.y;
-                const svgCoords = clientPoint.matrixTransform(svg.getScreenCTM().inverse());
-                const laneCenterY = getLaneCenterSvgY(svg, lane);
-                svgPoint = {
-                  svgX: svgCoords.x,
-                  svgY: Number.isFinite(laneCenterY) ? laneCenterY : svgCoords.y
-                };
-              } catch (err) { /* fall back to lazy SVG measurement */ }
-            }
-            const pickResult = handleConnectionPointClick(idx, colIndex, Object.assign({}, svgPoint || {}, { entry }));
+            handleConnectionPointClick(idx, colIndex);
             scheduleConnectionHighlightUpdate(lanes, sourceMap);
-            if (pickResult === 'insert-queued') return;
             return;
           }
 
@@ -14984,9 +16985,11 @@ ${lines.join('\n')}`;
             return true;
           };
 
-          const resolveWaveSelectionRowIndex = (clientY) => {
-            const laneRects = waveSelectionDrag && waveSelectionDrag.laneRects || [];
+          const resolveWaveSelectionRowIndex = (drag, clientY) => {
+            const laneRects = drag.laneRects;
             if (!laneRects.length) return idx;
+            // The cached rectangles are in screen coordinates at pointerdown.
+            clientY += wavePanel.scrollTop - drag.scrollTop;
             let low = 0;
             let high = laneRects.length - 1;
             while (low <= high) {
@@ -15000,60 +17003,79 @@ ${lines.join('\n')}`;
             const after = low < laneRects.length ? laneRects[low] : null;
             if (!before) return after ? after.index : idx;
             if (!after) return before.index;
-            const beforeCenter = (before.rect.top + before.rect.bottom) / 2;
-            const afterCenter = (after.rect.top + after.rect.bottom) / 2;
-            return Math.abs(clientY - beforeCenter) <= Math.abs(clientY - afterCenter)
+            // Split the gutter at its midpoint, independent of multiline row heights.
+            return clientY - before.rect.bottom <= after.rect.top - clientY
               ? before.index
               : after.index;
           };
 
-          const moveWaveRangeSelection = (e) => {
-            if (!waveSelectionDrag
-                || waveSelectionDrag.pointerId !== e.pointerId
-                || waveSelectionDrag.anchorRow !== idx) return;
-            if (waveClassGesture?.opened) return;
-            const tap = waveSelectionDrag.tap;
-            if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 10) waveSelectionDrag.tap = null;
-            const colIndex = resolveLaneColumnIndex(e.clientX, false);
-            const rowIndex = resolveWaveSelectionRowIndex(e.clientY);
-            if (colIndex === waveSelectionDrag.currentCol
-                && rowIndex === waveSelectionDrag.currentRow) return;
-            const previousRow = waveSelectionDrag.currentRow;
-            waveSelectionDrag.currentCol = colIndex;
-            waveSelectionDrag.currentRow = rowIndex;
-            waveSelectionDrag.moved = true;
+          const ownsRange = (e) => waveSelectionDrag?.interrupt === interruptWaveRangeSelection
+            && waveSelectionDrag.pointerId === e.pointerId;
+          const refreshWaveRangeSelection = (point, reason) => {
+            const drag = waveSelectionDrag;
+            if (!drag || waveClassGesture?.opened) return;
+            if (point) {
+              drag.clientX = point.clientX;
+              drag.clientY = point.clientY;
+              if (drag.tap && Math.hypot(drag.clientX - drag.tap.x, drag.clientY - drag.tap.y) > 10) drag.tap = null;
+            }
+            const rowIndex = resolveWaveSelectionRowIndex(drag, drag.clientY);
+            const vertical = reason === 'vertical';
+            let colIndex = drag.currentCol;
+            if (vertical && rowIndex === drag.currentRow) return;
+            const previousSignal = sourceMap[drag.currentRow].signal;
+            const nextSignal = sourceMap[rowIndex].signal;
+            if (!vertical || previousSignal.period !== nextSignal.period || previousSignal.phase !== nextSignal.phase) {
+              colIndex = drag.columnAt(drag.clientX, rowIndex) ?? colIndex;
+            }
+            if (colIndex === drag.currentCol && rowIndex === drag.currentRow) return;
+            const columnChanged = colIndex !== drag.currentCol;
+            const previousRow = drag.currentRow;
+            drag.currentCol = colIndex;
+            drag.currentRow = rowIndex;
+            drag.moved = true;
             setSelectedWaveBlock(
-              waveSelectionDrag.anchorRow,
+              drag.anchorRow,
               rowIndex,
-              waveSelectionDrag.anchorCol,
+              drag.anchorCol,
               colIndex,
               { deferGroupRefresh: true, deferControls: true }
             );
-            const firstRow = Math.min(waveSelectionDrag.anchorRow, rowIndex);
-            const lastRow = Math.max(waveSelectionDrag.anchorRow, rowIndex);
-            const previousFirst = Math.min(waveSelectionDrag.anchorRow, previousRow);
-            const previousLast = Math.max(waveSelectionDrag.anchorRow, previousRow);
-            const updateFirst = Math.min(firstRow, previousFirst);
-            const updateLast = Math.max(lastRow, previousLast);
-            for (let laneIndex = updateFirst; laneIndex <= updateLast; laneIndex++) {
-              const currentLane = lanes[laneIndex];
+            const firstRow = Math.min(idx, rowIndex);
+            const lastRow = Math.max(idx, rowIndex);
+            const activeLanes = drag.getLanes();
+            const updateLast = Math.max(previousRow, rowIndex);
+            // A new end column also changes the width of already selected rows.
+            const changedRows = vertical && !columnChanged ? [] : null;
+            const loaded = vertical && activeLanes[0]?.ownerSVGElement?.__vwdRowRenderState?.loaded;
+            for (let laneIndex = Math.min(previousRow, rowIndex); laneIndex <= updateLast; laneIndex++) {
+              const currentLane = activeLanes[laneIndex];
               if (!currentLane) continue;
               currentLane.classList.toggle(
                 'wave-lane-selected',
                 laneIndex >= firstRow && laneIndex <= lastRow
               );
+              if (changedRows && (!loaded || loaded.has(laneIndex))) changedRows.push({ index: laneIndex });
             }
-            scheduleConnectionHighlightUpdate(lanes, sourceMap);
-            e.preventDefault();
+            if (vertical) updateConnectionPointHighlights(activeLanes, sourceMap, changedRows);
+            else if (reason !== 'viewport') scheduleConnectionHighlightUpdate(activeLanes, sourceMap);
+            return true;
+          };
+          const moveWaveRangeSelection = (e) => {
+            if (!ownsRange(e)) return;
+            if ((e.pointerType === 'mouse' || e.pointerType === 'pen') && !(e.buttons & 1)) {
+              interruptWaveRangeSelection();
+              return;
+            }
+            if (refreshWaveRangeSelection(e) && e.cancelable) e.preventDefault();
           };
 
           const finishWaveRangeSelection = (e, cancelled) => {
-            if (!waveSelectionDrag
-                || waveSelectionDrag.pointerId !== e.pointerId
-                || waveSelectionDrag.anchorRow !== idx) return;
+            if (!ownsRange(e)) return;
             const finished = waveSelectionDrag;
+            const activeLanes = finished.getLanes();
             waveSelectionDrag = null;
-            if (cancelled && finished.previous && waveContainer.contains(lane)) {
+            if (cancelled && finished.previous && waveContainer.contains(activeLanes[idx])) {
               const prev = finished.previous;
               if (prev.group >= 0) setSelectedGroup(prev.group);
               else if (prev.anchor >= 0 && prev.start >= 0 && prev.col >= 0) {
@@ -15062,7 +17084,7 @@ ${lines.join('\n')}`;
               setWaveClipboardShortcutActive(prev.clipboard, 'touch-cancel');
               setGroupDeleteShortcutActive(prev.groupDelete, 'touch-cancel');
               const range = getSelectedWaveBlock();
-              lanes.forEach((current, row) => current.classList.toggle('wave-lane-selected',
+              activeLanes.forEach((current, row) => current.classList.toggle('wave-lane-selected',
                 range ? row >= range.startRow && row <= range.endRow : row === selectedSignalIndex));
             }
             waveClassLastClick = !cancelled && !finished.moved && (!finished.previous || finished.tap)
@@ -15071,15 +17093,20 @@ ${lines.join('\n')}`;
             window.removeEventListener('pointermove', moveWaveRangeSelection);
             window.removeEventListener('pointerup', completeWaveRangeSelection);
             window.removeEventListener('pointercancel', cancelWaveRangeSelection);
-            suppressRangeClickUntil = finished.moved && !cancelled ? Date.now() + 600 : 0;
+            window.removeEventListener('blur', interruptWaveRangeSelection);
+            window.removeEventListener('resize', interruptWaveRangeSelection);
+            document.removeEventListener('visibilitychange', onRangeVisibilityChange);
+            suppressRangeClickUntil = finished.moved || cancelled ? Date.now() + 600 : 0;
             try {
               if (lane.hasPointerCapture(e.pointerId)) lane.releasePointerCapture(e.pointerId);
             } catch (_e) { /* ignore */ }
             updateLegendAvailability();
-            scheduleConnectionHighlightUpdate(lanes, sourceMap);
+            scheduleConnectionHighlightUpdate(activeLanes, sourceMap);
             const block = getSelectedWaveBlock();
             if (!cancelled && block) {
-              requestAnimationFrame(() => scrollEditorToSignal(entry));
+              requestAnimationFrame(() => {
+                if (waveContainer.contains(activeLanes[idx])) scrollEditorToSignal(entry);
+              });
               const columnCount = block.end - block.start + 1;
               const rowCount = block.endRow - block.startRow + 1;
               const count = columnCount * rowCount;
@@ -15101,12 +17128,20 @@ ${lines.join('\n')}`;
               moved: finished.moved
             });
           };
-          const completeWaveRangeSelection = (e) => finishWaveRangeSelection(e, false);
+          const completeWaveRangeSelection = (e) => {
+            if (!ownsRange(e)) return;
+            if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) refreshWaveRangeSelection(e);
+            finishWaveRangeSelection(e, false);
+          };
           const cancelWaveRangeSelection = (e) => finishWaveRangeSelection(e, true);
+          const interruptWaveRangeSelection = () => {
+            if (waveSelectionDrag) cancelWaveRangeSelection(waveSelectionDrag);
+          };
+          const onRangeVisibilityChange = () => {
+            if (document.hidden) interruptWaveRangeSelection();
+          };
           const loseWaveRangePointerCapture = (e) => {
-            if (!waveSelectionDrag
-                || waveSelectionDrag.pointerId !== e.pointerId
-                || waveSelectionDrag.anchorRow !== idx) return;
+            if (!ownsRange(e)) return;
             finishWaveRangeSelection(e, e.buttons !== 0);
           };
 
@@ -15165,6 +17200,16 @@ ${lines.join('\n')}`;
             }
           };
 
+          // Keep event ownership on the original drag, but hit-test against
+          // the current SVG if a virtual column window had to be rebuilt.
+          const rangeGeometry = {
+            getLanes: () => lanes,
+            columnAt(clientX, rowIndex) {
+              const x = visibleWaveDragX(clientX, getWavePreviewScroller(waveContainer), svg);
+              return x === null ? null : resolveLaneColumnIndex(x, false, rowIndex);
+            }
+          };
+          if (waveSelectionDrag?.anchorRow === idx) Object.assign(waveSelectionDrag, rangeGeometry);
           lane.addEventListener('pointerdown', (e) => {
             suppressRangeClickUntil = 0;
             hideWaveCellTooltip();
@@ -15181,7 +17226,7 @@ ${lines.join('\n')}`;
             if (svg.__vwdCullingRows && svg.__vwdCullingGeometry) {
               const geometry = svg.__vwdCullingGeometry;
               const viewBox = svg.viewBox.baseVal;
-              const scale = geometry.height / viewBox.height;
+              const scale = geometry.height / geometry.viewHeight;
               const origin = geometry.top - wavePanel.scrollTop;
               svg.__vwdCullingRows.forEach(({ index, top, height }) => {
                 if (!sourceMap[index] || lanes[index].style.display === 'none') return;
@@ -15200,6 +17245,18 @@ ${lines.join('\n')}`;
               ? { x: e.clientX, y: e.clientY, time: performance.now(), revision: waveInteractionRevision }
               : null;
             waveSelectionDrag = {
+              ...rangeGeometry,
+              interrupt: interruptWaveRangeSelection,
+              refresh: refreshWaveRangeSelection,
+              refreshWindow() {
+                const active = this.getLanes();
+                if (!waveContainer.contains(active[idx])) return;
+                refreshWaveRangeSelection(null, 'viewport');
+                updateConnectionPointHighlights(active, sourceMap);
+              },
+              scrollTop: wavePanel.scrollTop,
+              clientX: e.clientX,
+              clientY: e.clientY,
               pointerId: e.pointerId,
               tap,
               previous,
@@ -15218,6 +17275,9 @@ ${lines.join('\n')}`;
             window.addEventListener('pointermove', moveWaveRangeSelection, { passive: false });
             window.addEventListener('pointerup', completeWaveRangeSelection);
             window.addEventListener('pointercancel', cancelWaveRangeSelection);
+            window.addEventListener('blur', interruptWaveRangeSelection);
+            window.addEventListener('resize', interruptWaveRangeSelection);
+            document.addEventListener('visibilitychange', onRangeVisibilityChange);
             try { lane.setPointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
             if (e.pointerType !== 'mouse' && e.cancelable) e.preventDefault();
             // Touch taps may not produce mousedown or a reliable click count.
@@ -15256,7 +17316,7 @@ ${lines.join('\n')}`;
           // Deferred rows replace their glyphs during scrolling. One handler
           // on the persistent group also covers restored and decorated labels.
           laneDrawGroup?.addEventListener('click', (e) => {
-            if (isTextEditModeActive() || !e.target.closest?.('text.wave-data-text')) return;
+            if (isTextEditModeActive() || !e.target.closest?.('.wave-data-text')) return;
             e.stopPropagation();
             e.preventDefault();
             handleLanePointSelect(e);
@@ -15278,35 +17338,36 @@ ${lines.join('\n')}`;
 
         const drawGroup = laneDrawGroup;
         if (drawGroup) {
-          const arrayLabelSlots = entry.signal.scope?.arrayGroup
-            ? arrayDisplaySlots(renderContext.wave) : null;
-          const bindDataTexts = (texts = drawGroup.querySelectorAll('text')) => {
-            const parameterData = Array.isArray(entry.signal.data) ? entry.signal.data : normalizeWaveDataValues(entry.signal.data);
-            texts.forEach((textEl, dataIdx) => {
-              const localIndex = dataIdx + (drawGroup.__vwdDataOffset || 0);
-              const slot = arrayLabelSlots ? arrayLabelSlots[localIndex] : localIndex;
-              const fullDataIndex = renderContext.dataIndices
-                && Number.isInteger(renderContext.dataIndices[slot])
-                ? renderContext.dataIndices[slot]
-                : slot;
-              textEl.setAttribute('data-vwd-data-index', String(fullDataIndex));
-              if (!arrayLabelSlots) {
-                window.VisualWaveDromParameters.decorateText(
-                  textEl, parameterData[fullDataIndex], documentSource || parsedSource
-                );
-              }
-              if (!textEl.classList.contains('wave-data-text')) textEl.classList.add('wave-data-text');
-            });
+          const bindDataTexts = (texts, firstSlot, retained) => {
+            // Array members display both logic and data as "arr". The same
+            // visible shape can map to different source slots after a pan.
+            const array = entry.signal.scope?.arrayGroup;
+            if (array && retained && retargetArrayStrip(drawGroup, texts, renderContext)) return true;
+            const slots = array ? arrayDisplaySlots(renderContext.wave) : null;
+            const cells = texts || drawGroup.firstElementChild?.nextElementSibling?.__vwdSampleCells;
+            return bindWaveDataTexts(drawGroup, cells || drawGroup.querySelectorAll('text'),
+              entry.signal, renderContext.dataIndices, slots, documentSource || parsedSource, firstSlot);
           };
           drawGroup.__vwdBindDataTexts = bindDataTexts;
           if (rowState) drawGroup.__vwdRenderContext = renderContext;
-          bindDataTexts();
-          attachDataLabelTextEditHandler(lane, drawGroup, entry, svg, renderContext);
+          if (!drawGroup.__vwdPreparedIndices || drawGroup.__vwdPreparedIndices !== renderContext.dataIndices
+              || entry.signal.scope?.arrayGroup) bindDataTexts();
+          delete drawGroup.__vwdPreparedIndices;
+          attachDataLabelTextEditHandler(lane, drawGroup, entry, svg, renderContext, idx);
         }
       }
 
       const rowState = svg.__vwdRowRenderState;
       if (rowState && !hasFilter && svg.__vwdCullingRows?.length === lanes.length) {
+        rowState.resizeColumns = size => {
+          const delta = (size - renderedBoundaryIndex) * getWaveColumnWidth(unitWidth);
+          renderedBoundaryIndex = renderedWaveColumnCount = size;
+          for (const lane of lanes) {
+            if (lane.dataset.vwdLaneBound !== '1') continue;
+            const band = lane.querySelector('rect.lane-hover-bg');
+            if (band) band.setAttribute('width', Number(band.getAttribute('width')) + delta);
+          }
+        };
         rowState.refreshSource = (source, resolved) => {
           documentSource = source;
           parsedSource = resolved;
@@ -15321,12 +17382,16 @@ ${lines.join('\n')}`;
           if (lane.dataset.vwdLaneBound !== '1') bindLane(lane, idx);
         };
         const initial = new Set([...rowState.loaded, ...rowState.wanted]);
+        if (waveSelectionDrag) rowState.bindLane(waveSelectionDrag.anchorRow);
         lanes.forEach((lane, idx) => {
+          if (lane.__vwdDeferredName) return;
           // Empty names can widen the entire SVG; reserve their space up front.
           if (initial.has(idx) || idx === pendingNameEditSignalIndex || idx === selectedSignalIndex
               || idx === connectionFromPoint?.rowIndex || idx === connectionToPoint?.rowIndex
               || !hasVisibleSvgText(lane.querySelector('text.info'))) {
-            bindLane(lane, idx);
+            // A drag anchor may already own listeners. Rebinding it would
+            // separate their column context from the one updated on pan.
+            rowState.bindLane(idx);
           }
         });
       } else {
@@ -15601,6 +17666,7 @@ ${lines.join('\n')}`;
       });
       codeMirrorEditor.on('cursorActivity', syncNativeSelectionFromCodeMirror);
       codeMirrorEditor.on('focus', () => {
+        refreshPendingJsonView();
         setKeyboardInputScope('json', 'json-focus');
       });
       codeMirrorEditor.on('blur', () => {
@@ -15814,7 +17880,8 @@ ${lines.join('\n')}`;
 
     function normalizeSavedTag(raw) {
       if (!raw || typeof raw.name !== 'string' || !raw.name.trim()) return null;
-      const content = typeof raw.content === 'string' ? raw.content : typeof raw.json === 'string' ? raw.json : null;
+      const original = typeof raw.content === 'string' ? raw.content : typeof raw.json === 'string' ? raw.json : null;
+      const content = original == null ? null : normalizeWaveEditorText(original);
       const deferred = raw.deferred === true && content == null;
       if (content == null && !deferred) return null;
       return {
@@ -15829,7 +17896,7 @@ ${lines.join('\n')}`;
         deferred,
         titleCache: typeof raw.titleCache === 'string' ? raw.titleCache : '',
         descriptionCache: typeof raw.descriptionCache === 'string' ? raw.descriptionCache : '',
-        contentLength: Number.isFinite(raw.contentLength) ? raw.contentLength : (content ? content.length : 0)
+        contentLength: content?.length ?? (Number.isFinite(raw.contentLength) ? raw.contentLength : 0)
       };
     }
 
@@ -15848,7 +17915,16 @@ ${lines.join('\n')}`;
       return savedTagByName.get(String(name || '')) || null;
     }
 
-    function getWaveDocumentMeta(tag, preferEditor) {
+    function rememberNativeDocumentNumbers(tag, meta) {
+      if (!meta.source || meta.content.length < WAVE_PREVIEW_WORKER_PARSE_THRESHOLD
+          || nativeNumberDocuments.has(tag)) return;
+      const projection = jsonWindowProjections.get(meta.source);
+      if (projection?.codec === JSON && projection.text === meta.content && sameWaveText(meta.content, tag.content)) {
+        nativeNumberDocuments.set(tag, tag.content);
+      }
+    }
+
+    function getWaveDocumentMeta(tag, preferEditor, prepared) {
       if (!tag) return { content: '', source: null, renderSource: null, title: '', description: '', error: null };
       if (tag.deferred) {
         return {
@@ -15865,36 +17941,53 @@ ${lines.join('\n')}`;
       const content = useEditor ? (editor.value || '') : (tag.content || '');
       const cacheKey = (useEditor ? 'editor:' : 'saved:') + tag.name;
       const parameterRevision = window.VisualWaveDromParameters.getRevision();
-      const cached = waveDocumentMetaCache.get(cacheKey);
+      // Another preview may have evicted the parse used by the pending SVG.
+      // Keep its source identity only for this exact saved document and revision.
+      const staged = !useEditor && prepared?.library === currentWaveLibraryId
+        && prepared?.plan?.documentKey === tag.name && prepared.meta;
+      const cached = staged && staged.content === content && staged.parameterRevision === parameterRevision
+        ? staged : waveDocumentMetaCache.get(cacheKey);
       const alternateKey = (useEditor ? 'saved:' : 'editor:') + tag.name;
       const alternate = waveDocumentMetaCache.get(alternateKey);
-      const matching = cached && cached.content === content && cached.parameterRevision === parameterRevision ? cached
-        : alternate && alternate.content === content && alternate.parameterRevision === parameterRevision ? alternate : null;
+      // A card refresh reads the title, description and parameter source several
+      // times. Only the mirror tracks every write; a plain textarea still needs comparison.
+      const sameMirror = useEditor && editorMirrorRevision && cached?.editorRevision === editorMirrorRevision;
+      const matching = cached && cached.parameterRevision === parameterRevision && (sameMirror || sameWaveText(cached.content, content)) ? cached
+        : alternate && alternate.parameterRevision === parameterRevision && sameWaveText(alternate.content, content) ? alternate : null;
       if (matching) {
+        if (useEditor) matching.editorRevision = editorMirrorRevision;
         if (matching === alternate) waveDocumentMetaCache.delete(alternateKey);
         waveDocumentMetaCache.delete(cacheKey); waveDocumentMetaCache.set(cacheKey, matching);
+        rememberNativeDocumentNumbers(tag, matching);
         return matching;
       }
+      if (prepared?.cacheOnly) return null;
 
       let source = null;
       let error = null;
       try {
-        source = useEditor && jsonDocumentSourceText === content && jsonDocumentSource
+        if (prepared?.source && prepared.text === content) source = prepared.source;
+        else source = useEditor && jsonDocumentSourceText === content && jsonDocumentSource
           ? jsonDocumentSource
           : JSON.parse(content);
       } catch (parseError) {
         error = parseError;
       }
+      if (source && !jsonWindowProjections.has(source) && nativeNumberDocuments.get(tag) === content) {
+        jsonWindowProjections.set(source, { text: content, source, codec: JSON });
+      }
       const meta = {
         content,
         parameterRevision,
+        editorRevision: useEditor ? editorMirrorRevision : 0,
         source,
         renderSource: source ? getWaveRenderSource(source, false, false, content) : null,
         ...getWaveDocumentCaptions(source, content),
         error
       };
       waveDocumentMetaCache.set(cacheKey, meta);
-      if (source && content.length >= WAVE_PREVIEW_COMPACT_CHARS && content === tag.content) {
+      rememberNativeDocumentNumbers(tag, meta);
+      if (source && content.length >= WAVE_PREVIEW_COMPACT_CHARS && sameWaveText(content, tag.content)) {
         largeWaveCaptions.set(tag, { title: meta.title, description: meta.description,
           parameterTables: source.parameterTables });
       }
@@ -15926,6 +18019,23 @@ ${lines.join('\n')}`;
       }
     }
 
+    // A full strip already has its classes and one label per cell. Walk
+    // siblings directly; a displayed logic value does not consume a data slot.
+    function retargetArrayStrip(draw, texts, { wave, dataIndices }) {
+      const strip = texts ? texts[0]?.parentNode : draw.lastElementChild;
+      if (strip?.__vwdLabelOffset == null || draw.__vwdDataOffset
+          || strip.childElementCount !== wave.length || !/^[0-9=]+$/.test(wave)) return false;
+      let slot = 0;
+      let text = strip.firstElementChild;
+      for (let i = 0; i < wave.length; i++, text = text.nextElementSibling) {
+        const logic = wave[i] === '0' || wave[i] === '1';
+        const index = logic ? -1 : (dataIndices?.[slot] ?? slot);
+        if (!logic) slot++;
+        text.setAttribute('data-vwd-data-index', String(index));
+      }
+      return true;
+    }
+
     function arrayDisplaySlots(wave) {
       let index = 0;
       return (wave.match(/[0-9=]/g) || []).map((token) => /[01]/.test(token) ? -1 : index++);
@@ -15933,7 +18043,16 @@ ${lines.join('\n')}`;
 
     // WaveDrom parses XML. A single invalid character can truncate the entire SVG.
     function svgLabelText(value) {
-      if (Array.isArray(value)) return value.map(svgLabelText);
+      if (Array.isArray(value)) {
+        let labels = value;
+        for (let i = 0; i < value.length; i++) {
+          const cleaned = svgLabelText(value[i]);
+          if (cleaned === value[i]) continue;
+          if (labels === value) labels = value.slice();
+          labels[i] = cleaned;
+        }
+        return labels;
+      }
       return typeof value === 'string'
         ? value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/gu, '\ufffd') : value;
     }
@@ -15954,15 +18073,30 @@ ${lines.join('\n')}`;
             delete row.wave;
           }
           if (options.arrayLabels && signal.scope?.arrayGroup && typeof signal.wave === 'string' && signal.wave) {
-            const wave = signal.wave.replace(/[01]/g, '=');
+            const wave = /[01]/.test(signal.wave) ? signal.wave.replace(/[01]/g, '=') : signal.wave;
+            const count = /[^=2-9]/.test(wave) ? (wave.match(/[=2-9]/g) || []).length : wave.length;
             row = Object.assign({}, row, {
               wave,
-              data: (wave.match(/[=2-9]/g) || []).map(() => 'arr')
+              data: new Array(count).fill('arr')
             });
           } else if ((options.arrayLabels || (options.timing && !signal.scope?.sparseImport))
             && signal.scope && signal.data == null && signal.wave) {
             const labels = getBigWaveApi()?.dataLabelsFromScope(signal, signal.wave, 0);
             if (labels) row = Object.assign({}, row, { data: labels });
+          }
+          // WaveDrom needs a recognized predecessor for a bus transition.
+          // Otherwise the first label is silently assigned to the next bus.
+          // Normalize only display rows, never the editable or full window source.
+          if ((options.arrayLabels || options.timing) && typeof row.wave === 'string') {
+            let wave = row.wave;
+            if (/[XZ]/.test(wave)) wave = wave.replace(/[XZ]/g, token => token.toLowerCase());
+            // Only unresolved continuations reach here. A sliced run with a
+            // known head already carries its state and optional leading mask.
+            if (!options.timing && (wave[0] === '.' || wave[0] === '|')) {
+              if (wave[0] === '|') row = { ...row, _vwdLeadingGap: true };
+              wave = 'x' + wave.slice(1);
+            }
+            if (wave !== row.wave) row = { ...row, wave };
           }
           const numbers = options.numbers?.get(original);
           if (numbers || options.cleanText || (Array.isArray(row.data) && row.data.includes(null))) {
@@ -16007,6 +18141,28 @@ ${lines.join('\n')}`;
       return false;
     }
 
+    const unsafeWaveLabelText = /\\u(?:00[01][0-9a-f]|d[89a-f][0-9a-f]{2}|fff[ef])|[\ufffe\uffff]/i;
+
+    function reuseConnectionLabelIndex(original, text, source, nextText, edits) {
+      const cached = waveRenderLabelIndexes.get(original);
+      // Numeric label maps are keyed by the original row objects.
+      if (cached?.text !== text || cached.index.numbers || cached.index.cleanText
+          || edits.some(edit => unsafeWaveLabelText.test(edit.inserted ?? edit.insertText))) return;
+      waveRenderLabelIndexes.set(source, { text: nextText, index: cached.index });
+    }
+
+    function indexRowNumbers(index, text, entry) {
+      const numbers = exactWaveLabelNumbers(text, entry);
+      if (numbers) index.numbers.set(entry.signal, numbers);
+      const samples = exactWaveSamples(text, entry);
+      if (samples) index.samples.set(entry.signal, samples);
+    }
+
+    function hasSmallWaveLabels(text, rows) {
+      return text.length >= WAVE_PREVIEW_COMPACT_CHARS && text.length - rows.reduce((size, row) =>
+        size + (typeof row.wave === 'string' ? row.wave.length : 0), 0) <= 128 * 1024;
+    }
+
     // Index numeric labels before parameter resolution can replace the signal objects.
     function indexWaveRenderLabels(source, originalText, options) {
       let originals;
@@ -16018,9 +18174,11 @@ ${lines.join('\n')}`;
           Object.assign(options, cached.index);
           return options.numbers ? source.signal : undefined;
         }
-        options.cleanText = /\\u(?:00[01][0-9a-f]|d[89a-f][0-9a-f]{2}|fff[ef])|[\ufffe\uffff]/i.test(originalText);
-        if (flattenSignals(source.signal)
-            .some(row => (Array.isArray(row.data) && row.data.some(item => typeof item === 'number' || Array.isArray(item)))
+        const rows = flattenSignals(source.signal);
+        // If almost all of the document is wave codes, checking the labels
+        // directly costs less than scanning the full JSON for XML escapes.
+        options.cleanText = hasSmallWaveLabels(originalText, rows) || unsafeWaveLabelText.test(originalText);
+        if (rows.some(row => (Array.isArray(row.data) && row.data.some(item => typeof item === 'number' || Array.isArray(item)))
               || [row.scope?.values, row.scope?.samples, row.scope?.changePoints?.values]
                 .some(values => Array.isArray(values) && values.some(item => typeof item === 'number')))
             && hasExactWaveNumberTokens(originalText, source)) {
@@ -16028,10 +18186,7 @@ ${lines.join('\n')}`;
           options.numbers = new Map();
           options.samples = new Map();
           for (const entry of buildSignalSourceMap(originalText, source, true)) {
-            const numbers = exactWaveLabelNumbers(originalText, entry);
-            if (numbers) options.numbers.set(entry.signal, numbers);
-            const samples = exactWaveSamples(originalText, entry);
-            if (samples) options.samples.set(entry.signal, samples);
+            indexRowNumbers(options, originalText, entry);
           }
         }
         const { cleanText, numbers, samples } = options;
@@ -16040,11 +18195,42 @@ ${lines.join('\n')}`;
       return originals;
     }
 
+    function reuseLabelEditProjection(text, nextText, source, entry, edited) {
+      // editedWaveRow proved that only this data field changed. Plain string
+      // labels can be spliced into the full resolved chart, never a window slice.
+      const cached = waveRenderLabelIndexes.get(jsonDocumentSource);
+      if (cached?.text !== text || cached.index.numbers || cached.index.cleanText
+          || lastRenderedWaveText !== text || !Array.isArray(lastRenderedWaveSource?.signal)
+          || !lastRenderedWaveShape || lastRenderedWaveShape.document !== editingWaveDocumentName
+          || lastRenderedWaveShape.library !== currentWaveLibraryId
+          || lastRenderedParameterRevision !== window.VisualWaveDromParameters.getRevision()
+          || !Array.isArray(edited.data)
+          || !edited.data.every(value => typeof value === 'string' && !value.includes('{'))
+          || unsafeWaveLabelText.test(nextText.slice(entry.start, entry.end + nextText.length - text.length))) return;
+      const rendered = copyEditedSignalRows(lastRenderedWaveSource, [entry], row =>
+        row.wave === edited.wave ? { ...row, data: edited.data } : null);
+      if (rendered) waveRenderLabelIndexes.set(source, {
+        text: nextText, index: cached.index, rendered, revision: lastRenderedParameterRevision
+      });
+    }
+
     function getWaveRenderSource(source, parametersResolved, arrayLabels, originalText) {
       if (!source || typeof source !== 'object') return source;
+      if (originalText && !parametersResolved && !arrayLabels) {
+        const cached = waveRenderLabelIndexes.get(source);
+        if (cached?.rendered && cached.text === originalText
+            && cached.revision === window.VisualWaveDromParameters.getRevision()) return cached.rendered;
+      }
       const options = { arrayLabels };
       const originals = indexWaveRenderLabels(source, originalText, options);
-      if (!parametersResolved) source = window.VisualWaveDromParameters.resolve(source);
+      if (!parametersResolved) {
+        const projection = jsonWindowProjections.get(source);
+        const exactProjection = projection && projection.text === originalText;
+        if (!exactProjection || !projection.literal) {
+          source = window.VisualWaveDromParameters.resolve(source, exactProjection && projection.literalRows
+            ? { literalRows: projection.literalRows } : undefined);
+        }
+      }
       if (originalText) {
         for (const field of ['head', 'foot']) {
           const block = source[field];
@@ -16056,11 +18242,12 @@ ${lines.join('\n')}`;
       const signal = prepareWaveRowsForRender(source.signal, options, originals);
       if (signal !== source.signal) source = Object.assign({}, source, { signal });
       if (options.cleanText) {
-        source = { ...source };
         for (const key of ['title', 'head', 'foot', 'edge']) {
           const item = source[key];
-          if (item != null) source[key] = item.text == null ? svgLabelText(item)
-            : { ...item, text: svgLabelText(item.text) };
+          if (item == null) continue;
+          const text = item.text ?? item;
+          const cleaned = svgLabelText(text);
+          if (cleaned !== text) source = { ...source, [key]: item.text == null ? cleaned : { ...item, text: cleaned } };
         }
       }
       const title = typeof source.title === 'string' ? source.title.trim() : '';
@@ -16111,9 +18298,8 @@ ${lines.join('\n')}`;
       if (navTreeEl) {
         navTreeEl.querySelectorAll('.nav-tree-document-label').forEach((button) => {
           if (button.dataset.documentName !== documentName) return;
-          const caption = button.firstElementChild;
-          if (caption.textContent !== displayName) caption.textContent = displayName;
-          button.title = '打开波形图: ' + displayName;
+          button.dataset.documentNumber = getNavDocumentNumber(tag, parent);
+          setNavDocumentCaption(button, title);
         });
       }
       const cardEntry = waveLibraryCardCache.get(documentName);
@@ -16214,6 +18400,13 @@ ${lines.join('\n')}`;
       clearTimeout(savedTagsPersistTimer);
       if (opts.immediate) {
         flushPersistSavedTags();
+        return;
+      }
+      // The editor and SQLite write already coalesce successive edits. Don't
+      // make a live scope wait for a third debounce before it can refresh.
+      if (opts.liveScope) {
+        savedTagsPersistTimer = null;
+        schedulePersistSavedTagsDuringIdle();
         return;
       }
       savedTagsPersistTimer = setTimeout(() => {
@@ -16352,12 +18545,59 @@ ${lines.join('\n')}`;
       });
     }
 
+    // Negotiate per service. Old servers and batched library writes still
+    // receive JSON. Build the UTF-8 text in slices so a large edit never
+    // needs one synchronous structured clone of the entire document.
+    let waveDocumentPatchType = '';
+    function rememberDocumentPatchType(response) {
+      const type = getBigWaveApi()?.documentMediaType;
+      const accepts = response.headers.get('Accept-Patch') || '';
+      waveDocumentPatchType = type && accepts.split(',').some(value => value.trim() === type) ? type : '';
+    }
+
+    async function encodeWaveDocumentFrame(payload, type) {
+      const { content, ...metadata } = payload.document;
+      const parts = [];
+      let bytes = 0;
+      let deadline = performance.now() + 4;
+      for (let start = 0; start < content.length;) {
+        let end = Math.min(start + 1024 * 1024, content.length);
+        // Blob encodes each part separately; never split a surrogate pair.
+        const last = content.charCodeAt(end - 1);
+        if (end < content.length && last >= 0xd800 && last <= 0xdbff) end++;
+        const part = new Blob([content.slice(start, end)]);
+        parts.push(part);
+        bytes += part.size;
+        start = end;
+        if (start < content.length && performance.now() >= deadline) {
+          await yieldBrowserTask();
+          deadline = performance.now() + 4;
+        }
+      }
+      const header = new Blob([JSON.stringify({ ...payload, document: metadata, contentBytes: bytes }), '\n']);
+      if (header.size > 64 * 1024) return null;
+      return new Blob([header, ...parts], { type });
+    }
+
     async function patchWaveServer(url, payload, keepalive = false) {
       let body;
-      if (!keepalive && !pageExitStateFlushed && typeof Worker === 'function' && typeof Blob === 'function') {
+      let contentType = 'application/json';
+      if (!keepalive && !pageExitStateFlushed && typeof Blob === 'function') {
         const length = payload.document?.content?.length
           || payload.documents?.reduce((n, doc) => n + (doc.content?.length || 0), 0);
-        if (length >= WAVE_PATCH_WORKER_CHARS) body = await encodeLargeWavePatch(payload);
+        if (length >= WAVE_PATCH_WORKER_CHARS) {
+          if (waveDocumentPatchType && Number.isSafeInteger(payload.expectedRevision)
+              && typeof payload.document?.content === 'string') {
+            try {
+              body = await encodeWaveDocumentFrame(payload, waveDocumentPatchType);
+              if (body) contentType = body.type;
+            } catch (_error) {
+              // Nothing has been sent yet; a browser can reject composite blobs.
+              body = null;
+            }
+          }
+          if (!body && typeof Worker === 'function') body = await encodeLargeWavePatch(payload);
+        }
       }
       if (!body) {
         const json = JSON.stringify(payload);
@@ -16365,9 +18605,10 @@ ${lines.join('\n')}`;
           ? new Blob([json], { type: 'application/json' }) : json;
       }
       const response = await fetch(url, {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        method: 'PATCH', headers: { 'Content-Type': contentType },
         keepalive: !!keepalive, body
       });
+      if (payload.document) rememberDocumentPatchType(response);
       return { response, result: await response.json().catch(() => ({})) };
     }
 
@@ -16398,8 +18639,11 @@ ${lines.join('\n')}`;
         // Keep just the reverse edit for large, nearly identical versions.
         const { content, ...metadata } = earlier;
         const { start, deleteText, insertText } = createTextHistoryPatch(draft?.content, content);
+        // The exit journal serializes a large reverse edit directly. It never
+        // enters a long-lived history stack that would pin the original text.
         documents.push({ metadata, start, remove: deleteText.length,
-          insertText: insertText === content ? content : detachHistoryText(insertText) });
+          insertText: insertText === content || insertText.length >= WAVE_INLINE_DRAFT_CHARS
+            ? insertText : detachHistoryText(insertText) });
       }
       const directoryState = sent.directories && state.directories
         && sameHistoryValue(sent.expectedDirectoryState, state.expectedDirectoryState) ? directoryStateOf(sent) : null;
@@ -16439,7 +18683,7 @@ ${lines.join('\n')}`;
       return changed;
     }
 
-    function prepareWaveLibraryServerSave() {
+    function prepareWaveLibraryServerSave(inlineOnly = false) {
       if (!waveLibraryServerMode || applyingWaveLibraryBundle || waveLibraryInitializationPending || waveLibraryInitializationError
           || !currentWaveLibraryFile || !currentWaveLibraryId) return null;
       const pending = {
@@ -16451,14 +18695,23 @@ ${lines.join('\n')}`;
         markedAt: new Date().toISOString(),
         state: buildWaveLibraryStatePayload({ includeStructure: waveLibraryStructureDirty })
       };
+      // During editing a large marker would be discarded. On exit we still
+      // need the previous revision to recover a write that was in flight.
+      if (inlineOnly && serverExitJournal && pending.state.documents.reduce(
+          (size, doc) => size + doc.content.length, 0) >= WAVE_INLINE_DRAFT_CHARS) return null;
       pending.previous = precedingWaveWrite(pending.state);
       return pending;
     }
 
-    function markWaveLibraryServerSavePending(pending = prepareWaveLibraryServerSave()) {
+    function markWaveLibraryServerSavePending(pending = prepareWaveLibraryServerSave(true)) {
       if (!pending) return null;
-      // Avoid repeated, multi-megabyte stringify attempts for a full-size draft.
-      if (serverExitJournal && pending.state.documents.reduce((n, doc) => n + doc.content.length, 0) >= 5 * 1024 * 1024) return null;
+      // Redo can delete a chart while its restore is still being saved. In
+      // that case the reverse edit, not the current draft, holds the large JSON.
+      if (serverExitJournal) {
+        const currentSize = pending.state.documents.reduce((n, doc) => n + doc.content.length, 0);
+        const priorSize = pending.previous?.documents.reduce((n, doc) => n + doc.insertText.length, 0) || 0;
+        if (currentSize + priorSize >= WAVE_INLINE_DRAFT_CHARS) return null;
+      }
       if (!writeWindowState(WAVE_LIBRARY_PENDING_SAVE_KEY, JSON.stringify(pending))) {
         if (!pending.previous) return null;
         const { previous, ...current } = pending;
@@ -16739,46 +18992,67 @@ ${lines.join('\n')}`;
       return String(libraryId || '') + '\u0000' + String(documentName || '');
     }
 
-    // During an explicit rename row identity is positional. Name-based reconciliation
-    // would treat the renamed row as deleted and discard its temporary definitions.
-    function renameBoundScopeState(state, bindings) {
-      if (state.sourceBindings?.length !== bindings.length) return;
-      const renames = new Map(), seen = new Set();
-      state.sourceBindings.forEach(({ name }, index) => {
+    // Explicit edits know the original identities, even for repeated and empty names.
+    function renameBoundScopeState(state, bindings, order) {
+      if (state.sourceBindings?.length !== (order || bindings).length) return;
+      const names = [];
+      const replacements = new Map();
+      state.sourceBindings.forEach(({ name, importPreset }, index) => {
         const id = 'source:' + index;
         const fallback = 'signal_' + (index + 1);
         const alias = (state.signalNames?.[id] ?? name) || fallback;
-        const next = bindings[index].name || fallback;
+        const target = order ? order[index] : index;
+        if (target == null) return;
+        if (order) replacements.set(id, 'source:' + target);
+        const next = bindings[target].name || ('signal_' + (target + 1));
         if (state.signalNames) delete state.signalNames[id];
-        if (!seen.has(alias) && alias !== next) renames.set(alias, next);
-        seen.add(alias);
+        names.push({ name: alias, nextName: next, importPreset });
       });
-      window.VisualWaveDromScopeWorkerCore.renameTransientReferences(state, renames);
+      const core = window.VisualWaveDromScopeWorkerCore;
+      core.renameTransientReferences(state, core.scopeRenamePlan(names));
+      if (order) window.VisualWaveDromScopeWorkerCore.reindexScopeRows(state, replacements);
       state.sourceBindings = bindings;
     }
 
     function syncScopeSignalRename(before, after) {
+      if (before.length !== after.length || (!scopeTransientStates.size && !scopeWindowOpenStates.size)) return;
+      const previous = window.VisualWaveDromScopeWorkerCore.scopeSourceBindings(before.map(lane => lane.signal));
+      syncScopeRowBindings(previous, after.map(lane => lane.signal));
+    }
+
+    function syncScopeRowBindings(previous, rows, ranges) {
       const name = editingWaveDocumentName;
-      if (!name || before.length !== after.length) return;
+      if (!name) return;
       const state = scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, name));
       const windows = [...scopeWindowOpenStates.values()].filter(item => item.documentName === name
         && item.libraryId === currentWaveLibraryId && !item.opened.closed);
       if (!state && !windows.length) return;
       const core = window.VisualWaveDromScopeWorkerCore;
-      const source = before.map(lane => lane.signal);
-      const bindings = core.scopeSourceBindings(after.map(lane => lane.signal));
+      const bindings = core.scopeSourceBindings(rows);
+      const order = ranges && new Array(previous.length);
+      for (const { from, to, count } of ranges || []) {
+        if (from + count > previous.length || to + count > bindings.length) return;
+        for (let i = 0; i < count; i++) order[from + i] = to + i;
+      }
       if (state) {
-        core.bindScopeSourceRows(state, source);
-        renameBoundScopeState(state, bindings);
+        core.bindScopeRows(state, previous);
+        renameBoundScopeState(state, bindings, order);
       }
       // A still-open scope can post another draft based on the previous names.
-      // Keep only its original and latest bindings, never the waveform samples.
+      // Keep the initial and most recently published row mappings, not samples.
       if (windows.length) {
-        const previous = JSON.stringify(core.scopeSourceBindings(source));
+        const prior = JSON.stringify(previous);
+        const advance = old => old && order ? old.map(index => order[index]) : old || order;
         windows.forEach(item => {
           const pending = item.pendingRename;
-          const original = pending && JSON.stringify(pending.bindings) === previous ? pending.original : previous;
-          item.pendingRename = { original, bindings };
+          const chained = pending && JSON.stringify(pending.bindings) === prior;
+          const sent = chained && pending.sent;
+          item.pendingRename = {
+            original: chained ? pending.original : prior, bindings,
+            order: advance(chained && pending.order),
+            sent: chained && pending.published ? { original: prior, order }
+              : sent && { original: sent.original, order: advance(sent.order) }
+          };
         });
       }
     }
@@ -16786,8 +19060,11 @@ ${lines.join('\n')}`;
     function releaseScopeWindow(opened) {
       scopeComparisonSubscriptions.delete(opened);
       scopeWindowRefs.forEach((refs, name) => {
+        const wasSource = refs.values().next().value === opened;
         refs.delete(opened);
         if (!refs.size) scopeWindowRefs.delete(name);
+        // Comparisons may be showing the closed window's unsaved sampled draft.
+        if (wasSource) notifyScopeComparisonWindows(name, null);
       });
       scopeWindowOpenStates.forEach((state, token) => {
         if (state.opened === opened) scopeWindowOpenStates.delete(token);
@@ -16973,10 +19250,16 @@ ${lines.join('\n')}`;
       } catch (_error) { /* file-mode windows can have opaque origins; never reload them */ }
       if (existingDocument) return focusPresenterWindow(opened, documentName);
 
-      presenterWindowOpenStates.set(presenterToken, {
-        documentName, opened, libraryId: currentWaveLibraryId, libraryFile: currentWaveLibraryFile
-      });
       try {
+        const pending = pendingHistoryForWave(documentName);
+        if (pending) {
+          showSingleWindowLoadingPage(opened, documentName, '演讲者模式', true);
+          await requireRestoredWave(pending);
+          if (opened.closed) return false;
+        }
+        presenterWindowOpenStates.set(presenterToken, {
+          documentName, opened, libraryId: currentWaveLibraryId, libraryFile: currentWaveLibraryFile
+        });
         opened.location.replace(url);
       } catch (error) {
         presenterWindowRefs.delete(key);
@@ -17005,8 +19288,11 @@ ${lines.join('\n')}`;
       }
       const width = Math.max(960, Math.min(1500, (window.screen && window.screen.availWidth || 1400) - 80));
       const height = Math.max(650, Math.min(980, (window.screen && window.screen.availHeight || 900) - 80));
+      // Reserve the popup on the click, but do not start its source request
+      // or fallback timer while the selected document is still being restored.
+      const pending = pendingHistoryForWave(documentName);
       const opened = window.open(
-        url,
+        pending ? 'about:blank' : url,
         '_blank',
         'popup=yes,resizable=yes,scrollbars=yes,width=' + width + ',height=' + height
       );
@@ -17014,6 +19300,18 @@ ${lines.join('\n')}`;
         setStatus(false, '浏览器阻止了示波器窗口，请允许此页面打开弹出式窗口');
         vwdDebugLog('scope-view', { phase: 'open-blocked', documentName, url });
         return false;
+      }
+      if (pending) {
+        showSingleWindowLoadingPage(opened, documentName, '示波器', true);
+        try {
+          await requireRestoredWave(pending);
+          if (opened.closed) return false;
+          opened.location.replace(url);
+        } catch (error) {
+          try { opened.close(); } catch (_e) { /* already closed */ }
+          setStatus(false, '打开示波器失败：' + error.message);
+          return false;
+        }
       }
       scopeWindowOpenStates.set(scopeToken, {
         documentName, opened, libraryId: scopeLibraryId, libraryFile: currentWaveLibraryFile
@@ -17081,7 +19379,7 @@ ${lines.join('\n')}`;
 
     async function saveScopeDisplayInstance(payload) {
       const sourceWaveId = String(payload && payload.sourceWaveId || requestedWaveDocumentName || '');
-      const content = String(payload && payload.content || '');
+      const content = normalizeWaveEditorText(String(payload && payload.content || ''));
       JSON.parse(content);
       const title = getScopeDocumentTitle(content, payload && payload.title);
       const before = beginWaveLibraryChange();
@@ -17130,7 +19428,7 @@ ${lines.join('\n')}`;
       const documentName = requestedWaveDocumentName || editingWaveDocumentName;
       const existing = getSavedTagByName(documentName);
       if (!existing) throw new Error('原波形不存在');
-      const content = String(payload && payload.content || '');
+      const content = normalizeWaveEditorText(String(payload && payload.content || ''));
       JSON.parse(content);
       const before = beginWaveLibraryChange();
       if (!before) throw new Error(statusText.textContent || '请先修正当前波形图的 JSON');
@@ -17144,7 +19442,7 @@ ${lines.join('\n')}`;
       }
       editingWaveDocumentName = documentName;
       activeTagName = documentName;
-      setEditorValue(content, { clearCodeMirrorHistory: true });
+      setEditorValue(content, { replaceDocument: true });
       setEditorHistoryBaseline(content);
       pushWaveLibraryHistory(before, captureWaveLibrarySnapshot());
       const submitted = getSavedTagByName(documentName);
@@ -17167,11 +19465,16 @@ ${lines.join('\n')}`;
       return Object.assign({}, snapshot);
     }
 
-    function requestScopeSourceFromOpener() {
-      if (!requestedScopeToken || !window.opener || window.opener.closed) {
+    function requestWaveSourceFromOpener(presenter) {
+      const token = presenter ? requestedPresenterToken : requestedScopeToken;
+      const tokenKey = presenter ? 'presenterToken' : 'scopeToken';
+      const prefix = presenter ? 'visualwavedrom-presenter-source-' : 'visualwavedrom-scope-source-';
+      if (!token || !window.opener || window.opener.closed) {
         return Promise.resolve(null);
       }
       return new Promise((resolve, reject) => {
+        // Refresh keeps the same popup token; ignore a late reply to the previous page.
+        const requestId = Date.now() + '-' + Math.random().toString(36).slice(2);
         let settled = false;
         const finish = (error, responsePayload) => {
           if (settled) return;
@@ -17183,8 +19486,14 @@ ${lines.join('\n')}`;
         };
         const onMessage = (event) => {
           const message = event.data || {};
-          if (event.source !== window.opener || message.type !== 'visualwavedrom-scope-source-response'
-              || message.scopeToken !== requestedScopeToken) return;
+          if (event.source !== window.opener || message.type !== prefix + 'response'
+              || message[tokenKey] !== token || (message.requestId && message.requestId !== requestId)) return;
+          if (message.pending) {
+            // The opener confirmed a pending restore. Never fall back to the older disk copy.
+            clearTimeout(timeout);
+            timeout = setTimeout(() => finish(new Error('等待原图撤销或重做超时，请刷新后重试')), 120000);
+            return;
+          }
           if (message.error) finish(new Error(message.error));
           else finish(null, {
             libraryId: String(message.libraryId || ''),
@@ -17194,12 +19503,13 @@ ${lines.join('\n')}`;
             transientState: message.transientState || null
           });
         };
-        const timeout = setTimeout(() => finish(null, null), 10000);
+        let timeout = setTimeout(() => finish(null, null), 10000);
         window.addEventListener('message', onMessage);
         try {
           window.opener.postMessage({
-            type: 'visualwavedrom-scope-source-request',
-            scopeToken: requestedScopeToken,
+            type: prefix + 'request',
+            [tokenKey]: token, requestId,
+            hasSyncChannel: !!waveLibrarySyncChannel,
             waveId: requestedWaveDocumentName
           }, '*');
         } catch (error) {
@@ -17223,7 +19533,7 @@ ${lines.join('\n')}`;
           }
           return fallbackLibraryReadyPromise;
         };
-      const openerPayloadPromise = requestScopeSourceFromOpener();
+      const openerPayloadPromise = requestWaveSourceFromOpener(false);
       let openerPayload = null;
       let scopeTransientState = null;
       let initialTag = null;
@@ -17294,7 +19604,7 @@ ${lines.join('\n')}`;
           editingWaveDocumentName = stored.name;
           activeTagName = stored.name;
           activateEditorHistoryContext(stored.name);
-          setEditorValue(stored.content, { clearCodeMirrorHistory: true });
+          setEditorValue(stored.content, { replaceDocument: true });
           setEditorHistoryBaseline(stored.content);
           updateScopeLibraryLabel();
           vwdDebugLog('scope-startup', {
@@ -17385,7 +19695,7 @@ ${lines.join('\n')}`;
           rebuildSavedTagIndex();
           editingWaveDocumentName = activeTagName = stored.name;
           activateEditorHistoryContext(stored.name);
-          setEditorValue(stored.content, { clearCodeMirrorHistory: true });
+          setEditorValue(stored.content, { replaceDocument: true });
           setEditorHistoryBaseline(stored.content);
           scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, stored.name), scopeTransientState);
           vwdDebugLog('collection-import', { phase: 'scope-open', documentName: stored.name, libraryId: currentWaveLibraryId });
@@ -17395,10 +19705,13 @@ ${lines.join('\n')}`;
           await resolveInitialTag();
           return scopeTransientState;
         },
+        // A reopened scope inherits the last draft until its first local edit.
+        isCurrentDraft: id => !!id && scopeTransientState?.draftId === id,
         setTransientState: (state) => {
           scopeTransientState = state && typeof state === 'object'
             ? JSON.parse(JSON.stringify(state))
             : null;
+          if (scopeTransientState) scopeTransientState.draftId = waveLibraryClientId + ':' + (++scopeDraftSequence);
           try {
             if (window.opener && !window.opener.closed) {
               window.opener.postMessage({
@@ -17432,46 +19745,6 @@ ${lines.join('\n')}`;
         log: vwdDebugLog
       });
       return true;
-    }
-
-    function requestPresenterSourceFromOpener() {
-      if (!requestedPresenterToken || !window.opener || window.opener.closed) {
-        return Promise.resolve(null);
-      }
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (error, payload) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeout);
-          window.removeEventListener('message', onMessage);
-          if (error) reject(error);
-          else resolve(payload || null);
-        };
-        const onMessage = (event) => {
-          const message = event.data || {};
-          if (event.source !== window.opener || message.type !== 'visualwavedrom-presenter-source-response'
-              || message.presenterToken !== requestedPresenterToken) return;
-          if (message.error) finish(new Error(message.error));
-          else finish(null, {
-            libraryId: String(message.libraryId || ''),
-            libraryFile: String(message.libraryFile || ''),
-            document: message.document || null,
-            parameters: message.parameters || null
-          });
-        };
-        const timeout = setTimeout(() => finish(null, null), 10000);
-        window.addEventListener('message', onMessage);
-        try {
-          window.opener.postMessage({
-            type: 'visualwavedrom-presenter-source-request',
-            presenterToken: requestedPresenterToken,
-            waveId: requestedWaveDocumentName
-          }, '*');
-        } catch (error) {
-          finish(error);
-        }
-      });
     }
 
     function applySavedPresentation(message) {
@@ -17519,9 +19792,9 @@ ${lines.join('\n')}`;
             throw new Error('工作库尚未同步，请先检查当前波形图再保存演讲步骤');
           }
           store.savePresentation(payload.waveId, payload.presentation, payload.expected);
-          await store.persist();
+          const bytes = await store.persist();
           const name = String(store.fileName || 'VisualWaveDrom-library.sqlite').split(/[\\/]/).pop();
-          downloadBlobFile(new Blob([store.exportBytes()], { type: 'application/vnd.sqlite3' }), name);
+          downloadBlobFile(new Blob([bytes], { type: 'application/vnd.sqlite3' }), name);
         }
         applySavedPresentation(payload);
         if (presenterLiveSyncChannel) {
@@ -17586,7 +19859,7 @@ ${lines.join('\n')}`;
       const resolveInitialTag = async () => {
         if (initialTag) return initialTag;
         setBootstrapStage('正在读取当前波形...');
-        const openerPayload = await requestPresenterSourceFromOpener();
+        const openerPayload = await requestWaveSourceFromOpener(true);
         if (openerPayload && openerPayload.libraryId) {
           if (requestedLibraryId && openerPayload.libraryId !== requestedLibraryId) {
             throw new Error('主窗口与演讲者窗口的波形库不一致');
@@ -17657,13 +19930,22 @@ ${lines.join('\n')}`;
         },
         resolveRenderSource: (source, content) => getWaveRenderSource(source, false, false, content),
         prepareWindowSource: source => getWaveRenderSource(source, true, true),
-        projectRows: (source, labelLimit) => projectWaveRows(source, null, labelLimit),
+        projectRows: (source, presentationColumns) => projectWaveRows(source, { presentationColumns }),
         alignRenderedWave(svg, source, projection) {
           if (!projection) return alignWaveDataToCycleGrid(svg, source);
           initializeWaveRows(svg, source, projection.source);
-          svg.__vwdRowRenderState.labelLimit = projection.labelLimit;
+          const state = svg.__vwdRowRenderState;
+          state.labelLimit = projection.labelLimit;
+          const deferred = [];
+          if (projection.repeated.size >= 32 && (!source.config?.skin || source.config.skin === 'default')) {
+            state.deferRowLabels = (draw, texts) => deferred.push({ draw, texts });
+          }
           try {
-            return alignWaveDataToCycleGrid(svg, source, projection.repeated);
+            const result = alignWaveDataToCycleGrid(svg, source, projection.repeated);
+            // Restore the original paint order before parameter decoration,
+            // batching, live edits or export can inspect individual cells.
+            for (const { draw, texts } of deferred) draw.append(...texts);
+            return result;
           } finally {
             // Presentation never edits individual rows. Release the templates
             // and row references as soon as all lanes have been populated.
@@ -17697,8 +19979,9 @@ ${lines.join('\n')}`;
       if (documentName === editingWaveDocumentName && !saveCurrentWaveDocumentBeforeSwitch()) {
         throw new Error('当前波形图自动保存失败');
       }
-      const loaded = await ensureWaveDocumentLoaded(documentName);
-      if (!loaded) throw new Error('波形图不存在或尚未载入');
+      // The child reads its own copy. Check the persisted document after the
+      // flush below without pinning another full copy in the parent.
+      if (!getSavedTagByName(documentName)) throw new Error('波形图不存在或尚未载入');
       flushPersistSavedTags();
 
       if (waveLibraryServerMode) {
@@ -17737,7 +20020,7 @@ ${lines.join('\n')}`;
       return true;
     }
 
-    function showSingleWindowLoadingPage(opened, documentName, itemLabel) {
+    function showSingleWindowLoadingPage(opened, documentName, itemLabel, restoring = false) {
       try {
         const title = getSavedTagTitle(getSavedTagByName(documentName)
           || { name: documentName, content: '{}' });
@@ -17755,7 +20038,7 @@ ${lines.join('\n')}`;
           fontFamily: 'system-ui, sans-serif'
         });
         const message = loadingDocument.createElement('div');
-        message.textContent = '正在保存并打开' + (itemLabel || '波形图') + '…';
+        message.textContent = (restoring ? '正在等待撤销或重做完成，再打开' : '正在保存并打开') + (itemLabel || '波形图') + '…';
         message.setAttribute('role', 'status');
         message.style.fontSize = '15px';
         message.style.letterSpacing = '0';
@@ -17778,10 +20061,15 @@ ${lines.join('\n')}`;
         catch (error) {
           vwdDebugLog('wave-library', { phase: 'open-single-window-exception', documentName, message: String(error) });
         }
-        if (opened) showSingleWindowLoadingPage(opened, documentName);
+        const pending = pendingHistoryForWave(documentName);
+        if (opened) showSingleWindowLoadingPage(opened, documentName, '波形图', !!pending);
         else {
           notify('浏览器未能打开新窗口，正在准备直接打开链接…');
           vwdDebugLog('wave-library', { phase: 'open-single-window-blocked', documentName });
+        }
+        if (pending) {
+          await requireRestoredWave(pending);
+          if (opened?.closed) return false;
         }
         setStatus(true, '正在保存并打开波形图…');
         await prepareWaveDocumentForSingleWindow(documentName);
@@ -17836,12 +20124,17 @@ ${lines.join('\n')}`;
 
     function notifySavedWaveDocument(document) {
       const tag = getSavedTagByName(document.name);
-      // An earlier acknowledgement must not consume the pending refresh for a newer edit.
+      // Row bindings change immediately, before the editor debounce creates
+      // its tag. Never publish the new bindings alongside an older document.
       if (tag && pendingScopeHistorySync.has(tag) && tag.revision === document.revision
-          && !dirtyWaveDocumentNames.has(tag.name)) {
+          && !dirtyWaveDocumentNames.has(tag.name)
+          && !(persistTimer != null && tag.name === editingWaveDocumentName && !sameWaveText(tag.content, editor.value))) {
         pendingScopeHistorySync.delete(tag);
         const state = scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, tag.name));
-        notifyOpenScopeWindowsAfterCollectionImport(tag.name, state, null, getWaveDocumentServerSnapshot(tag, false));
+        const preview = comparisonPreviews.get(tag);
+        comparisonPreviews.delete(tag);
+        notifyOpenScopeWindowsAfterCollectionImport(tag.name, state, null, getWaveDocumentServerSnapshot(tag, false),
+          preview && preview.stateKey === JSON.stringify(state || null) ? preview : null);
         return;
       }
       notifyWaveDocumentSync(document);
@@ -17859,6 +20152,7 @@ ${lines.join('\n')}`;
           waveId: document.name,
           revision: document.revision,
           collectionImport: !!importState,
+          comparisonPreview: importState?.comparisonPreview,
           transientState: importState && importState.transientState
         });
         return true;
@@ -17870,6 +20164,13 @@ ${lines.join('\n')}`;
       const libraryId = currentWaveLibraryId;
       const generation = waveLibraryLoadGeneration;
       return () => generation === waveLibraryLoadGeneration && libraryId === currentWaveLibraryId;
+    }
+
+    function validateWaveSnapshot(stored, snapshot) {
+      if (jsonDocumentSource && sameWaveText(jsonDocumentSourceText, snapshot.content)) return;
+      // A newer edit may have replaced the metadata cache while this write was queued.
+      if (typeof snapshot.content === 'string' && sameWaveText(validatedWaveWrites.get(stored), snapshot.content)) return;
+      JSON.parse(snapshot.content);
     }
 
     async function saveSingleWaveDocumentToServer(options) {
@@ -17894,7 +20195,7 @@ ${lines.join('\n')}`;
         return true;
       }
       try {
-        if (jsonDocumentSourceText !== documentSnapshot.content || !jsonDocumentSource) JSON.parse(documentSnapshot.content);
+        validateWaveSnapshot(stored, documentSnapshot);
       } catch (_e) {
         setStatus(false, 'JSON 解析错误，未同步到波形库');
         return false;
@@ -17957,7 +20258,7 @@ ${lines.join('\n')}`;
       if (!stored || stored.deferred || !currentWaveLibraryId) return false;
       const documentSnapshot = getWaveDocumentServerSnapshot(stored, false);
       try {
-        if (jsonDocumentSourceText !== documentSnapshot.content || !jsonDocumentSource) JSON.parse(documentSnapshot.content);
+        validateWaveSnapshot(stored, documentSnapshot);
       } catch (_e) {
         setStatus(false, 'JSON 解析错误，当前波形尚未同步');
         return false;
@@ -18027,6 +20328,11 @@ ${lines.join('\n')}`;
       (payload.deletedDocuments || []).forEach((name) => {
         if (!getSavedTagByName(name)) deletedDocumentRevisions.delete(name);
       });
+      // Both SQLite backends must refresh open scopes only after the write succeeds.
+      // A directory save can also include edited or restored documents.
+      for (const item of result.revisions || []) {
+        if (item.revision > 0 && getSavedTagByName(item.name)) notifySavedWaveDocument(item);
+      }
     }
 
     async function saveWaveLibraryStateToServer(options) {
@@ -18051,11 +20357,6 @@ ${lines.join('\n')}`;
       }
       if (!response.ok) throw new Error(result.error || 'library state save failed');
       acknowledgeWaveLibraryState(payload, result);
-      // A directory edit can batch pending edits of existing documents into this save.
-      // Restored documents have a fresh positive revision and can still have open views.
-      for (const item of result.revisions || []) {
-        if (item.revision > 0 && getSavedTagByName(item.name)) notifySavedWaveDocument(item);
-      }
       if (payload.directories && structureRevision === waveLibraryStructureRevision) {
         waveLibraryStructureDirty = false;
       }
@@ -18187,7 +20488,7 @@ ${lines.join('\n')}`;
       return SINGLE_WAVE_EXIT_PREFIX + encodeURIComponent(libraryId) + ':';
     }
 
-    function handOffLargeWaveOnExit(pendingMarker, exitEvent) {
+    function handOffSingleWaveOnExit(pendingMarker, exitEvent) {
       const name = requestedWaveDocumentName;
       if (!dirtyWaveDocumentNames.has(name)) return false;
       const snapshot = pendingMarker?.state?.documents.find(item => item.name === name)
@@ -18200,18 +20501,32 @@ ${lines.join('\n')}`;
       };
       const previous = pendingMarker?.previous || precedingWaveWrite({ libraryId: currentWaveLibraryId, documents: [snapshot] });
       const draft = JSON.stringify(previous ? { ...request, previous } : request);
-      if (!singleWaveSaveInFlight && new Blob([draft]).size < WAVE_EXIT_BODY_LIMIT) return false;
+      const keepalive = !singleWaveSaveInFlight && new Blob([draft]).size < WAVE_EXIT_BODY_LIMIT;
+      if (keepalive) {
+        if (sameWaveDocumentContent(snapshot, lastSingleWaveSyncedState)) return false;
+        // The closing page may disappear before its keepalive response can notify other tabs.
+        // Start the write even when no other tab is listening.
+        void saveSingleWaveDocumentToServer({ keepalive: true, pendingMarker }).catch(() => {});
+        if (waveLibrarySyncChannel) {
+          try {
+            waveLibrarySyncChannel.postMessage({ type: 'wave-exit-draft', libraryId: currentWaveLibraryId,
+              draft, keepalive: true });
+            return true;
+          } catch (_error) { /* Fall back to the shared exit journal. */ }
+        }
+      }
       const key = singleWaveExitPrefix(currentWaveLibraryId) + waveLibraryClientId;
       try {
         try {
-          localStorage.setItem(key, draft);
+          localStorage.setItem(key, keepalive ? JSON.stringify({ ...request, keepalive: true }) : draft);
         } catch (error) {
           if (!previous) throw error;
           localStorage.setItem(key, JSON.stringify(request));
         }
-        if (pendingMarker) clearPendingWaveLibrarySave(pendingMarker);
+        if (!keepalive && pendingMarker) clearPendingWaveLibrarySave(pendingMarker);
         return true;
       } catch (_error) {
+        if (keepalive) return true;
         if (queueServerExitDraft(pendingMarker, exitEvent)) return true;
         // Without a durable copy we cannot assume another window is still listening.
         // If the user leaves anyway, pagehide gets one last chance to forward it.
@@ -18230,7 +20545,7 @@ ${lines.join('\n')}`;
       }
     }
 
-    async function recoverSingleWaveExit(key, forwardedDraft, initializing = false) {
+    async function recoverSingleWaveExit(key, forwardedDraft, initializing = false, keepalive = false) {
       const id = currentWaveLibraryId;
       if (!id || !waveLibraryServerMode || singleParameterViewActive || presenterWaveViewActive || scopeWaveViewActive) return;
       const isCurrent = captureWaveLibraryWriteTarget();
@@ -18238,12 +20553,22 @@ ${lines.join('\n')}`;
         if (!isCurrent()) return;
         const raw = key ? localStorage.getItem(key) : forwardedDraft;
         if (!raw) return;
-        const { previous, ...draft } = JSON.parse(raw);
+        const { previous, keepalive: sent, ...draft } = JSON.parse(raw);
         if (draft.libraryId !== id || !draft.waveId || draft.document?.name !== draft.waveId
             || !Number.isInteger(draft.expectedRevision) || !isValidJsonText(draft.document.content)
             || (singleWaveViewActive && draft.waveId !== requestedWaveDocumentName)) return;
         const send = () => patchWaveServer('/api/wave-document?ack=1', draft);
-        let { response, result } = await send();
+        let saved;
+        if (keepalive || sent) {
+          // Prefer the committed revision. If the keepalive was dropped, the original
+          // expected revision still guards the fallback write against another edit.
+          const query = new URLSearchParams({ libraryId: id, waveId: draft.waveId });
+          const check = await fetchWavePayload('/api/wave-document?' + query);
+          if (!isCurrent()) return;
+          if (check.response.ok && check.result?.document?.revision > draft.expectedRevision
+              && sameWaveDocumentContent(check.result.document, draft.document)) saved = check;
+        }
+        let { response, result } = saved || await send();
         if (response.status === 409 && previous && isCurrent()
             && await advanceRecoveredWaveRevisions({ libraryId: id, documents: [draft.document] }, previous, result)) {
           draft.expectedRevision = draft.document.revision;
@@ -18269,8 +20594,8 @@ ${lines.join('\n')}`;
         if (!isCurrent()) return;
         notifyWaveDocumentSync(result.document, null, true);
         if (!initializing) await receiveWaveDocumentSync({
-          type: 'wave-document-saved', libraryId: id, waveId: draft.waveId, revision: result.document.revision
-        });
+          type: 'wave-document-saved', libraryId: id, waveId: draft.waveId, revision: result.document.revision, recovered: true
+        }, null, saved?.result.document);
       }, id);
     }
 
@@ -18350,7 +20675,7 @@ ${lines.join('\n')}`;
       if (!pendingMarker && pending && (!singleWaveViewActive || dirtyWaveDocumentNames.has(requestedWaveDocumentName))
           && queueServerExitDraft(pending, exitEvent)) return true;
       if (singleWaveViewActive) {
-        if (handOffLargeWaveOnExit(pendingMarker, exitEvent)) return true;
+        if (handOffSingleWaveOnExit(pendingMarker, exitEvent)) return true;
         void saveSingleWaveDocumentToServer({
           keepalive: true,
           pendingMarker
@@ -18459,7 +20784,8 @@ ${lines.join('\n')}`;
       const hasChanges = waveLibraryStructureDirty || dirtyWaveDocumentNames.size > 0
         || deletedDocumentRevisions.size > 0;
       if (!hasChanges && opts.force && currentWaveLibraryId) {
-        return await browserWaveLibraryStore.loadPersisted() && isCurrent();
+        if (!await browserWaveLibraryStore.loadPersisted() || !isCurrent()) return false;
+        return opts.exportBytes ? browserWaveLibraryStore.exportBytes() : true;
       }
       // A forced flush from a standalone window must not rewrite the shared
       // browser snapshot when that window has no changes of its own.
@@ -18483,7 +20809,7 @@ ${lines.join('\n')}`;
         // patchState only updates the in-memory database. A failed IndexedDB write must remain retryable.
         const write = result && { id: waveLibraryClientId + ':' + Date.now(), revisions: result.revisions,
           structure: !!payload.directories };
-        await browserWaveLibraryStore.persist({ write });
+        const bytes = await browserWaveLibraryStore.persist({ write });
         if (!isCurrent()) return false;
         if (newLibrary) {
           currentWaveLibraryId = newLibrary.libraryId;
@@ -18509,7 +20835,7 @@ ${lines.join('\n')}`;
           deletedCount: deletedDocumentRevisions.size,
           structureDirty: waveLibraryStructureDirty
         });
-        return true;
+        return opts.exportBytes ? bytes : true;
       } catch (error) {
         if (error.code === 'WAVE_SNAPSHOT_CHANGED' && isCurrent() && !opts.retried) {
           return flushBrowserWaveLibrarySave({ ...opts, retried: true });
@@ -18545,12 +20871,13 @@ ${lines.join('\n')}`;
       return assignedNames;
     }
 
-    function applyWaveLibraryBundle(bundle, fileName) {
+    function applyWaveLibraryBundle(bundle, fileName, prepared) {
       if (!bundle || bundle.kind !== WAVE_LIBRARY_KIND || !Array.isArray(bundle.documents)) {
         setStatus(false, '波形库文件格式无效');
         return false;
       }
-      const documents = bundle.documents.map(normalizeSavedTag);
+      const documents = bundle.documents.map(raw => prepared && raw === prepared.raw
+        ? prepared.tag : normalizeSavedTag(raw));
       const invalidDocuments = documents.map((tag, index) => tag ? null : { index, name: bundle.documents[index] && bundle.documents[index].name }).filter(Boolean);
       const assignedNames = collectWaveLibraryAssignments(bundle);
       const availableNames = new Set(documents.filter(Boolean).map((tag) => tag.name));
@@ -18575,9 +20902,16 @@ ${lines.join('\n')}`;
         clearTimeout(waveLibrarySaveTimer);
         clearTimeout(browserWaveLibrarySaveTimer);
         waveLibraryLoadGeneration += 1;
+        closeWaveCopyModal();
+        closeWaveScreenshotRangeModal(null);
         deferredInlineWaveSync = null;
-        waveDocumentLoadPromises.forEach(job => job.cancelPreview?.());
+        waveDocumentLoadPromises.forEach(job => {
+          job.cancelPreview?.();
+          job.controller?.abort();
+        });
         waveDocumentLoadPromises.clear();
+        waveSyncReads.forEach(job => job.controller?.abort());
+        waveSyncReads.clear();
         pendingWaveDocumentDeletes.clear();
         currentWaveLibraryFile = fileName || currentWaveLibraryFile;
         currentWaveLibraryPath = bundle.sourcePath || '';
@@ -18617,10 +20951,15 @@ ${lines.join('\n')}`;
           ? waveSyncState(preferred)
           : null;
         if (preferred && !preferred.deferred) {
-          setEditorValue(preferred.content, { clearCodeMirrorHistory: true });
+          // Install the parsed document only after its parameter catalog is active.
+          // Building directory titles below can otherwise parse it all over again.
+          const ready = prepared?.tag === preferred ? prepared : null;
+          if (ready?.source) getWaveDocumentMeta(preferred, false, ready);
+          setEditorValue(preferred.content, { replaceDocument: true, normalized: true,
+            preparedMirror: ready?.mirror, deferLargeRefresh: !!ready?.source });
           setEditorHistoryBaseline(editor.value);
         } else {
-          setEditorValue(preferred ? getDefaultJson() : EMPTY_WAVE_DOCUMENT_JSON, { clearCodeMirrorHistory: true });
+          setEditorValue(preferred ? getDefaultJson() : EMPTY_WAVE_DOCUMENT_JSON, { replaceDocument: true });
           setEditorHistoryBaseline(editor.value);
         }
         rebuildNavTreeStateFromJson(editor.value || getDefaultJson());
@@ -18663,9 +21002,8 @@ ${lines.join('\n')}`;
         }
         bytes = store.exportBytes();
       } else {
-        const saved = await flushBrowserWaveLibrarySave({ force: true, lockHeld: true });
-        if (!saved) throw new Error('browser SQLite save failed');
-        bytes = store.exportBytes();
+        bytes = await flushBrowserWaveLibrarySave({ force: true, lockHeld: true, exportBytes: true });
+        if (!bytes) throw new Error('browser SQLite save failed');
       }
       if (store.fileHandle) {
         try {
@@ -18853,22 +21191,27 @@ ${lines.join('\n')}`;
       } finally { if (cachedStore) cachedStore.close(); if (store) store.close(); }
     }
 
-    async function fetchWavePayload(url, stage = 'document', signal) {
+    async function fetchWavePayload(url, stage = 'document', signal, normalizeStreamLines = false) {
       const api = stage === 'document' ? getBigWaveApi() : null;
-      const headers = api?.documentMediaType ? { Accept: api.documentMediaType } : undefined;
+      const headers = api?.documentHeaders || (api?.documentMediaType ? { Accept: api.documentMediaType } : undefined);
       const response = await fetch(url, { cache: 'no-store', signal, headers });
       if (!response.ok) return { response, result: await response.json().catch(() => null) };
-      const result = await (api?.readDocumentResponse ? api.readDocumentResponse(response) : response.json());
+      if (stage === 'document') rememberDocumentPatchType(response);
+      const result = await (api?.readDocumentResponse
+        ? api.readDocumentResponse(response, { normalizeStreamLines }) : response.json());
       return { response, result };
     }
 
-    async function readWaveLibraryJson(url, stage, { documentName = requestedWaveDocumentName, isCurrent } = {}) {
+    async function readWaveLibraryJson(url, stage, { documentName = requestedWaveDocumentName, isCurrent, loadJob } = {}) {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (attempt && isCurrent && !isCurrent()) return null;
         const controller = new AbortController();
+        if (loadJob) loadJob.controller = controller;
         const timeout = setTimeout(() => controller.abort(), 30000);
         try {
-          const { response, result } = await fetchWavePayload(url, stage, controller.signal);
+          // Only editor loads normalize line endings. Other consumers (for
+          // example save verification) need the original document verbatim.
+          const { response, result } = await fetchWavePayload(url, stage, controller.signal, stage === 'document');
           if (!response.ok) {
             const error = new Error(result?.error || ('HTTP ' + response.status));
             error.status = response.status;
@@ -18877,6 +21220,7 @@ ${lines.join('\n')}`;
           }
           return result;
         } catch (error) {
+          if (isCurrent && !isCurrent()) return null;
           const retryable = !error.status || error.status >= 500 || error.status === 408
             || error.status === 429 || /\b(?:locked|busy)\b/i.test(error.message);
           vwdDebugLog('wave-library', { phase: 'load-request-failed', stage, attempt: attempt + 1,
@@ -18885,6 +21229,7 @@ ${lines.join('\n')}`;
           if (!retryable || attempt === 2) throw error;
         } finally {
           clearTimeout(timeout);
+          if (loadJob) loadJob.controller = null;
         }
         await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
       }
@@ -18908,6 +21253,7 @@ ${lines.join('\n')}`;
       bundle.documents = bundle.documents.map((document) => document && typeof document.name === 'string'
         && typeof document.content !== 'string' && typeof document.json !== 'string'
         ? Object.assign({}, document, { deferred: true }) : document);
+      let prepared;
       if (singleWaveViewActive) {
         // The catalog is advisory. Verify the requested document in its own library
         // before declaring it missing, and finish loading it before enabling editing.
@@ -18917,6 +21263,16 @@ ${lines.join('\n')}`;
         const target = normalizeSavedTag(result.document);
         if (result.libraryId !== bundle.libraryId || !target || target.deferred
             || target.name !== requestedWaveDocumentName) throw new Error('返回的波形内容与链接不一致或尚未完整载入');
+        if (target.content.length >= WAVE_PREVIEW_COMPACT_CHARS) {
+          const generation = waveLibraryLoadGeneration;
+          const isCurrent = () => generation === waveLibraryLoadGeneration;
+          const source = await parseOpenedWaveRows(target, isCurrent);
+          if (!isCurrent()) return;
+          const mirror = editor.type === 'hidden' ? prepareNativeEditorMirror(target.name, target.content) : null;
+          await yieldBrowserPaint();
+          if (!isCurrent()) return;
+          prepared = { raw: result.document, tag: target, source, text: target.content, mirror };
+        }
         const index = bundle.documents.findIndex((document) => document.name === target.name);
         if (index >= 0) bundle.documents[index] = result.document;
         else bundle.documents.push(result.document);
@@ -18927,7 +21283,16 @@ ${lines.join('\n')}`;
         fileName = parts.pop();
         if (fileName === 'library.sqlite') fileName = parts.pop();
       }
-      if (!applyWaveLibraryBundle(bundle, fileName)) throw new Error('波形库载入失败，请检查链接和库内容');
+      if (!applyWaveLibraryBundle(bundle, fileName, prepared)) throw new Error('波形库载入失败，请检查链接和库内容');
+    }
+
+    let reportedBrowserRecovery = null;
+    function reportBrowserRecovery(store) {
+      if (!store.recovery || store.recovery === reportedBrowserRecovery) return;
+      reportedBrowserRecovery = store.recovery;
+      vwdDebugLog('persistence', { phase: 'browser-exit-recovery', ...store.recovery });
+      if (store.recovery.archived) setStatus(false, '临时修改与当前版本冲突，已单独备份，未覆盖波形库');
+      updateWaveLibraryFileStatus();
     }
 
     async function initializeBrowserWaveLibrary() {
@@ -18963,10 +21328,7 @@ ${lines.join('\n')}`;
         currentWaveLibraryFile = store.fileName;
         currentWaveLibraryId = summary.libraryId;
         if (!applyWaveLibraryBundle(summary, store.fileName)) throw new Error('SQLite 波形库索引不完整，已停止加载且未覆盖当前数据');
-        if (store.recovery) {
-          vwdDebugLog('persistence', { phase: 'browser-exit-recovery', ...store.recovery });
-          if (store.recovery.archived) setStatus(false, '上次临时修改存在冲突，已单独备份，未覆盖其他窗口的修改');
-        }
+        reportBrowserRecovery(store);
         try {
           localStorage.removeItem(WAVE_DOCUMENTS_KEY);
           localStorage.removeItem(WAVE_DOCUMENTS_LOADED_CACHE_KEY);
@@ -19122,7 +21484,7 @@ ${lines.join('\n')}`;
             || (message.revision === pending.revision && message.collectionImport)) {
           deferredInlineWaveSync = {
             type: 'wave-document-saved', libraryId: message.libraryId, waveId: name,
-            scopeToken: message.scopeToken,
+            scopeToken: message.scopeToken, recovered: message.recovered,
             revision: message.revision, collectionImport: message.collectionImport,
             transientState: message.transientState
           };
@@ -19151,21 +21513,27 @@ ${lines.join('\n')}`;
           && Number.isInteger(item.revision) && item.revision > (local.revision || 0);
       };
       if (message && !message.revisions.some(newer)) return;
-      if (!message && !await store.snapshotChanged()) return;
+      const onlyDocument = singleWaveViewActive && !scopeWindowRefs.size && !scopeComparisonSubscriptions.size
+        ? requestedWaveDocumentName : '';
+      if (!message && !store.revisionsPending && !await store.snapshotChanged(onlyDocument)) return;
       if (!isCurrent() || pageExitStateFlushed) return;
       // A single save may update many rows. Reload SQLite only once, under the writer lock.
       await withWaveLibraryWriteLock(async () => {
         if (!isCurrent() || store !== browserWaveLibraryStore || pageExitStateFlushed) return;
         if (message && !message.revisions.some(newer)) return;
-        if (!message && !await store.snapshotChanged()) return;
-        if (!await store.loadPersisted() || store.libraryId !== libraryId) return;
-        const revisions = message?.revisions || store.readDocumentRevisions();
+        if (message || await store.snapshotChanged(onlyDocument)) {
+          if (!await store.loadPersisted() || store.libraryId !== libraryId) return;
+        } else if (!store.revisionsPending) return;
+        // A broadcast may name only one of several changes recovered by the same read.
+        const revisions = store.readDocumentRevisions();
+        store.revisionsPending = false;
         for (const item of revisions) {
           if (!isCurrent() || pageExitStateFlushed) return;
           if (newer(item)) await receiveWaveDocumentSync({
             type: 'wave-document-saved', libraryId, waveId: item.name, revision: item.revision
           }, store);
         }
+        if (isCurrent() && !pageExitStateFlushed) reportBrowserRecovery(store);
       });
     }
 
@@ -19175,7 +21543,7 @@ ${lines.join('\n')}`;
         if (scopeWaveViewActive || presenterWaveViewActive || singleParameterViewActive) return;
         const report = error => vwdDebugLog('persistence', { phase: 'browser-sync-failed', message: error.message });
         // Some file: tabs share IndexedDB but receive neither broadcasts nor storage events.
-        // Poll the tiny catalog record only, never the SQLite bytes on an idle page.
+        // Poll the catalog and exit journal, never the SQLite bytes on an idle page.
         let checking = false;
         const check = () => {
           if (checking || document.hidden) return;
@@ -19203,7 +21571,9 @@ ${lines.join('\n')}`;
         }
       });
       if (typeof window.BroadcastChannel !== 'function') return;
-      waveLibrarySyncChannel = new BroadcastChannel('visualwavedrom-wave-library-sync');
+      try {
+        waveLibrarySyncChannel = new BroadcastChannel('visualwavedrom-wave-library-sync');
+      } catch (_error) { return; }
       waveLibrarySyncChannel.addEventListener('message', (event) => {
         const message = event.data || {};
         if (message.type === 'wave-draft-query' && !pageExitStateFlushed && !singleWaveViewActive
@@ -19214,7 +21584,7 @@ ${lines.join('\n')}`;
             && typeof message.id === 'string' && message.id) {
           void recoverServerExitDrafts(message.id).catch(retryLater);
         } else if (message.type === 'wave-exit-draft' && message.libraryId === currentWaveLibraryId) {
-          void recoverSingleWaveExit(null, message.draft).catch(retryLater);
+          void recoverSingleWaveExit(null, message.draft, false, message.keepalive).catch(retryLater);
         } else void receiveWaveDocumentSync(message);
       });
     }
@@ -19226,7 +21596,113 @@ ${lines.join('\n')}`;
         || box.__vwdSyncDescription(getWaveDocumentMeta(remote, false).description, message);
     }
 
-    async function receiveWaveDocumentSync(message, lockedStore) {
+    function canSyncWaveSummary(tag) {
+      if (!tag?.deferred || focusedWaveViewActive) return false;
+      const name = tag.name;
+      if (name === editingWaveDocumentName || name === pendingWaveActivation?.name
+          || name === pendingInitialWaveOpen?.name || waveDocumentLoadPromises.has(name)) return false;
+      const entry = waveLibraryCardCache.get(name);
+      if (entry?.card.isConnected && (!entry.previewObserved || entry.previewNearViewport)) return false;
+      const key = getPresenterWindowKey(name);
+      return !scopeWindowRefs.has(name) && !scopeComparisonTargets(name).size
+        && !presenterWindowRefs.has(key) && !presenterLiveSubscribers.has(key);
+    }
+
+    function syncedWaveRows({ text: previous, sourceMap }, text, parsed) {
+      // Compare the unchanged separators (including group labels) as well as
+      // the rows. Labels can change length and contain literal JSON delimiters.
+      const indexed = indexedWaveRows.get(parsed);
+      const ends = indexed?.text === text ? indexed.ends : null;
+      const indices = [];
+      const targets = [];
+      let offset = 0, delta = 0, shifted = false;
+      for (let i = 0; i < sourceMap.length; i++) {
+        const { start, end } = sourceMap[i];
+        const left = start + delta;
+        if (start < offset || previous.slice(offset, start) !== text.slice(offset + delta, left)) return;
+        if (previous.slice(start, end) !== text.slice(left, end + delta)) {
+          if (indices.length >= 8 || text[left] !== '{') return;
+          const right = ends?.get(left) ?? findContainerEnd(text, left);
+          if (right !== end + delta) shifted = true;
+          delta = right - end;
+          indices.push(i);
+          targets.push({ start: left, end: right });
+        }
+        offset = end;
+      }
+      if (!indices.length || previous.slice(offset) !== text.slice(offset + delta)) return;
+      return indices.length === 1 ? { previous, indices } : { previous, indices, targets, shifted };
+    }
+
+    async function prepareSyncedWaveView(tag, generation) {
+      if (!tag?.content || tag.content.length < JSON_LARGE_TEXT_THRESHOLD || scopeWaveViewActive) return;
+      const current = () => generation === waveLibraryLoadGeneration && tag.name === editingWaveDocumentName
+        && !dirtyWaveDocumentNames.has(tag.name) && getSavedTagByName(tag.name)?.revision < tag.revision;
+      if (!current()) return;
+      const text = tag.content;
+      const view = {};
+      try {
+        if (!bigWaveViewportState.window && text.length < WAVE_PREVIEW_COMPACT_CHARS) return;
+        const source = await parseOpenedWaveRows(tag, current);
+        if (!source || !current()) return;
+        view.parsed = { source, text };
+        const context = waveInteractionContext;
+        if (bigWaveViewportState.window && context && context.text === lastRenderedWaveText) {
+          view.syncedRows = syncedWaveRows(context, text, source);
+        }
+        if (editor.type === 'hidden') view.preparedMirror = prepareNativeEditorMirror(tag.name, text);
+        await yieldBrowserPaint();
+        if (!current() || !wavePreviewSkin) return view;
+        const metrics = getBigWaveApi()?.measureSource(source);
+        const frame = metrics && planImportFrame(source, text, metrics);
+        if (!frame) return view;
+        // Reuse the sliced data, but don't draw an entire duplicate SVG for
+        // a row patch. The renderer can still fall back if the view changes.
+        if (view.syncedRows) {
+          view.frame = frame;
+          await yieldBrowserPaint();
+          return view;
+        }
+        drawImportFrame(frame);
+        if (!frame.svg) return view;
+        await yieldBrowserPaint();
+        if (!current()) return;
+        await layoutImportFrame(frame, current);
+        if (!current()) return;
+        view.frame = frame;
+        await yieldBrowserPaint();
+      } catch (error) {
+        vwdDebugLog('wave-library', { phase: 'sync-frame-fallback', message: String(error) });
+      }
+      return view;
+    }
+
+    function readSyncedWaveDocument({ libraryId, revision }, waveId, generation, summaryOnly) {
+      const query = new URLSearchParams({ libraryId, waveId });
+      if (summaryOnly) query.set('summary', '1');
+      // Save and import notifications carry different metadata but often request
+      // the exact same revision. Share only the in-flight read, never a later refresh.
+      const key = Number.isSafeInteger(revision) && revision > 0 ? revision + ':' + query : null;
+      if (key && waveSyncReads.has(key)) return waveSyncReads.get(key).promise;
+      const job = {};
+      const isCurrent = () => generation === waveLibraryLoadGeneration && libraryId === currentWaveLibraryId;
+      const read = readWaveLibraryJson('/api/wave-document?' + query, 'document', {
+        documentName: waveId, isCurrent, loadJob: job
+      }).then(async result => {
+        if (!isCurrent() || !result || (result.libraryId && result.libraryId !== libraryId)) return null;
+        const tag = normalizeSavedTag(result.document);
+        if (!tag || tag.name !== waveId || tag.revision < revision) return null;
+        return { tag, view: await prepareSyncedWaveView(tag, generation) };
+      });
+      if (!key) return read;
+      job.promise = read.finally(() => {
+        if (waveSyncReads.get(key) === job) waveSyncReads.delete(key);
+      });
+      waveSyncReads.set(key, job);
+      return job.promise;
+    }
+
+    async function receiveWaveDocumentSync(message, lockedStore, confirmedDocument) {
       if (message.type !== 'wave-document-saved'
           || message.sourceClientId === waveLibraryClientId
           || !currentWaveLibraryId
@@ -19241,8 +21717,12 @@ ${lines.join('\n')}`;
       try {
         // A save and its import metadata may arrive separately for the same revision.
         let remote = local;
-        if (lockedStore) {
-          remote = normalizeSavedTag(lockedStore.readDocument(messageWaveId));
+        let view;
+        const summaryOnly = !confirmedDocument && canSyncWaveSummary(local);
+        if (confirmedDocument) {
+          remote = normalizeSavedTag(confirmedDocument);
+        } else if (lockedStore) {
+          remote = normalizeSavedTag(lockedStore.readDocument(messageWaveId, summaryOnly));
         } else if (!waveLibraryServerMode) {
           // A discarded note can resume a deferred scope update in file mode.
           // Read the current revision under the same lock as the browser writer.
@@ -19250,20 +21730,29 @@ ${lines.join('\n')}`;
           remote = await withWaveLibraryWriteLock(async () => {
             if (!store || generation !== waveLibraryLoadGeneration || store !== browserWaveLibraryStore
                 || !await store.loadPersisted() || store.validate() !== message.libraryId) return null;
-            return normalizeSavedTag(store.readDocument(messageWaveId));
+            return normalizeSavedTag(store.readDocument(messageWaveId, summaryOnly));
           });
         } else if (!local || local.deferred || !message.revision || local.revision !== message.revision) {
-          const query = new URLSearchParams({ libraryId: message.libraryId, waveId: messageWaveId });
-          const { response, result } = await fetchWavePayload('/api/wave-document?' + query);
-          if (!response.ok) return;
-          remote = normalizeSavedTag(result.document);
+          const result = await readSyncedWaveDocument(message, messageWaveId, generation, summaryOnly);
+          if (!result) return;
+          remote = result.tag;
+          view = result.view;
+        }
+        if (lockedStore && remote?.name === messageWaveId && remote.content?.length >= JSON_LARGE_TEXT_THRESHOLD) {
+          view = await prepareSyncedWaveView(remote, generation);
         }
         // The user can type, delete, switch libraries, or receive a newer response during the fetch.
-        if (generation !== waveLibraryLoadGeneration || !remote || remote.deferred || remote.name !== messageWaveId
+        if (generation !== waveLibraryLoadGeneration || !remote || remote.name !== messageWaveId
             || !canReceiveWaveSync(message, messageWaveId)) return;
         const current = getSavedTagByName(messageWaveId);
         if ((local && !current) || current?.revision > remote.revision
             || (message.revision && remote.revision < message.revision)) return;
+        if (remote.deferred) {
+          if (!summaryOnly) return;
+          // The user may have opened this chart while its metadata was in flight.
+          if (!canSyncWaveSummary(current)) return receiveWaveDocumentSync(message, lockedStore);
+          if (bigWaveBookmarks.has(current)) bigWaveBookmarks.set(remote, bigWaveBookmarks.get(current));
+        }
         const isImport = message.collectionImport && (!message.revision || remote.revision === message.revision);
         const alreadyLoaded = current && current.revision === remote.revision && current.content === remote.content;
         const scopeView = scopeWaveViewActive && window.__visualWaveDromScopeView;
@@ -19281,24 +21770,33 @@ ${lines.join('\n')}`;
           lastSingleWaveSyncedState = waveSyncState(remote);
         }
         if (isImport) {
-          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), message.transientState || null);
+          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), scopeStateWithoutImport(message.transientState));
         }
         if (scopeWaveViewActive) {
           if (!alreadyLoaded && remote.name === editingWaveDocumentName) {
-            setEditorValue(remote.content, { clearCodeMirrorHistory: true });
+            setEditorValue(remote.content, { replaceDocument: true });
             setEditorHistoryBaseline(remote.content);
           }
           if (scopeView && (isImport || refreshRecoveredScope)) {
             // A recovered working copy contains no transient display settings.
-            await scopeView.receiveImportedSource(remote, isImport ? message.transientState : scopeView.transientFormulaState);
+            await scopeView.receiveImportedSource(remote, scopeStateForRefresh(scopeView, isImport ? message.transientState : null),
+              isImport ? message.comparisonPreview : null);
           }
-        } else if (!alreadyLoaded && remote.name === editingWaveDocumentName) loadSavedTag(remote.name);
+        } else if (!alreadyLoaded && remote.name === editingWaveDocumentName) loadSavedTag(remote.name, view);
         else if (!alreadyLoaded) {
           refreshWaveDocumentCard(remote.name);
           refreshWaveDocumentTitle(remote.name, true);
         }
-        notifyScopeComparisonWindows(remote.name, isImport
-          ? Object.assign({}, remote, { transientState: message.transientState }) : remote);
+        if (!scopeWaveViewActive && scopeWindowRefs.has(remote.name)
+            && (isImport || ((!waveLibraryServerMode || message.recovered) && remote.content !== current?.content))) {
+          const state = isImport ? message.transientState : scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, remote.name));
+          sendScopeUpdateToChildren(remote.name, state, scope?.opened, getWaveDocumentServerSnapshot(remote, false),
+            !!waveLibrarySyncChannel);
+        }
+        if (!(scopeView && isImport && message.comparisonPreview)) {
+          notifyScopeComparisonWindows(remote.name, isImport
+            ? Object.assign({}, remote, { transientState: message.transientState }) : remote);
+        }
         vwdDebugLog('wave-library', {
           phase: 'cross-page-sync',
           documentName: remote.name,
@@ -19315,12 +21813,12 @@ ${lines.join('\n')}`;
       if (currentWaveLibraryId && message.libraryId
           && message.libraryId !== currentWaveLibraryId) return false;
       if (message.parameters) {
-        window.VisualWaveDromParameters.setCatalog(message.parameters, currentWaveLibraryId || requestedLibraryId);
+        window.VisualWaveDromParameters.setCatalog(message.parameters, currentWaveLibraryId || requestedLibraryId, { skipUnchanged: true });
       }
       const presenterView = window.__visualWaveDromPresenterView;
       if (!presenterView || typeof presenterView.updateDocument !== 'function') return false;
       clearTimeout(parameterRefreshTimer);
-      void Promise.resolve(presenterView.updateDocument(message.document)).catch((error) => {
+      void Promise.resolve(presenterView.updateDocument(message.document, { live: true })).catch((error) => {
         vwdDebugLog('presenter-view', {
           phase: 'live-update-error',
           message: error && error.message ? error.message : String(error)
@@ -19399,22 +21897,48 @@ ${lines.join('\n')}`;
       return targets;
     }
 
-    function notifyScopeComparisonWindows(waveId, snapshot, except) {
-      for (const ref of scopeComparisonTargets(waveId, except)) {
+    function comparisonSourceView(name) {
+      for (const ref of scopeWindowRefs.get(name) || []) {
+        if (!ref || ref.closed) continue;
+        let view;
+        try { view = ref.__visualWaveDromScopeView; } catch (_error) { continue; }
+        if (view?.document?.name === name && typeof view.getComparisonDocument === 'function') return view;
+      }
+      return null;
+    }
+
+    function notifyScopeComparisonWindows(waveId, snapshot, except, preview) {
+      const targets = scopeComparisonTargets(waveId, except);
+      if (!targets.size) return;
+      // Match the source used when the user picked this chart. A live main
+      // document update must not overwrite a scope's independent sampled data.
+      if (snapshot && comparisonSourceView(waveId)?.dataDraftDirty) return;
+      for (const ref of targets) {
+        const subscription = scopeComparisonSubscriptions.get(ref);
+        if (subscription && preview?.sent.has(subscription)) continue;
+        if (snapshot && ref === window && requestedWaveDocumentName === waveId
+            && window.__visualWaveDromScopeView?.dataDraftDirty) continue;
         if (ref === window) window.__visualWaveDromScopeView.comparison.sourceChanged(waveId, snapshot);
         else try {
           ref.postMessage({ type: 'visualwavedrom-scope-comparison-update', libraryId: currentWaveLibraryId,
-            waveId, document: snapshot }, '*');
+            waveId, document: snapshot, comparisonPreview: preview?.id }, '*');
+          if (subscription) preview?.sent.add(subscription);
         } catch (_error) { /* Scope window closed during delivery. */ }
       }
     }
 
     const scopeComparisonEditorTimers = new Map();
-    function scheduleScopeComparisonEditorSync(waveId) {
+    function scheduleScopeComparisonEditorSync(waveId, importedRows) {
       if (!scopeComparisonTargets(waveId).size) return;
       const libraryId = currentWaveLibraryId;
       const key = scopeTransientStateKey(libraryId, waveId);
       clearTimeout(scopeComparisonEditorTimers.get(key));
+      // The importer publishes the document together with the reconciled
+      // formula state. Do not send a second copy with the previous bindings.
+      if (importedRows) {
+        scopeComparisonEditorTimers.delete(key);
+        return;
+      }
       scopeComparisonEditorTimers.set(key, setTimeout(() => {
         scopeComparisonEditorTimers.delete(key);
         if (libraryId !== currentWaveLibraryId || !scopeComparisonTargets(waveId).size) return;
@@ -19422,7 +21946,23 @@ ${lines.join('\n')}`;
         const snapshot = getWaveDocumentServerSnapshot(tag, waveId === editingWaveDocumentName);
         if (!snapshot) return;
         snapshot.transientState = scopeTransientStates.get(key) || null;
-        notifyScopeComparisonWindows(waveId, snapshot);
+        // An ordinary edit can reach the comparison before the editor debounce
+        // creates the tag. Don't replace a pending preview of an earlier write.
+        const draft = snapshot.content !== tag.content && scopeWindowRefs.has(waveId);
+        let preview;
+        if (draft || (pendingScopeHistorySync.has(tag) && snapshot.content === tag.content)) {
+          const previews = draft ? comparisonDraftPreviews : comparisonPreviews;
+          preview = previews.get(tag);
+          // Incoming scope messages clone the same settings, while renames can
+          // update bindings in place. Compare settings by value, not identity.
+          const stateKey = JSON.stringify(snapshot.transientState);
+          if (!preview || preview.stateKey !== stateKey || preview.content !== snapshot.content) {
+            preview = { id: waveLibraryClientId + ':' + (++comparisonPreviewSequence),
+              content: snapshot.content, stateKey, sent: new WeakSet() };
+            previews.set(tag, preview);
+          }
+        }
+        notifyScopeComparisonWindows(waveId, snapshot, null, preview);
       }, 100));
     }
 
@@ -19437,22 +21977,36 @@ ${lines.join('\n')}`;
       if (!state || state.documentName !== String(request.waveId || '')
           || state.opened !== event.source || state.opened.closed) return;
       const { documentName, opened, libraryId } = state;
+      // A second reload can arrive during the same slow read. Only the most
+      // recent page needs the potentially large snapshot.
+      const generation = state.sourceGeneration = (state.sourceGeneration || 0) + 1;
+      const active = () => state.sourceGeneration === generation && !opened.closed && states.get(token) === state;
+      if (!presenter) {
+        if (request.hasSyncChannel) scopesWithoutBroadcast.delete(opened);
+        else scopesWithoutBroadcast.add(opened);
+      }
       const category = presenter ? 'presenter-view' : 'scope-view';
       const response = {
         type: presenter ? 'visualwavedrom-presenter-source-response' : 'visualwavedrom-scope-source-response',
-        [tokenKey]: token
+        [tokenKey]: token, requestId: request.requestId
       };
       const sameLibrary = () => libraryId === currentWaveLibraryId &&
         (libraryId || state.libraryFile === currentWaveLibraryFile);
       const started = Date.now();
       try {
         if (!sameLibrary()) return;
+        const pending = pendingHistoryForWave(documentName);
+        if (pending) {
+          if (request.requestId) opened.postMessage({ ...response, pending: true }, '*');
+          await requireRestoredWave(pending);
+          if (!sameLibrary() || !active()) return;
+        }
         if (!presenter && documentName === editingWaveDocumentName && !saveCurrentWaveDocumentBeforeSwitch()) {
           throw new Error('当前波形图自动保存失败');
         }
         let tag = getSavedTagByName(documentName);
         if (tag?.deferred) tag = await ensureWaveDocumentLoaded(documentName);
-        if (!sameLibrary() || opened.closed || states.get(token) !== state) return;
+        if (!sameLibrary() || !active()) return;
         if (documentName === editingWaveDocumentName && (codeMirrorSyncPending || jsonWindowViewDirty)
             && !prepareWaveViewDraft(documentName, 'window-source')) {
           throw new Error(statusText.textContent);
@@ -19475,17 +22029,53 @@ ${lines.join('\n')}`;
           documentName, contentLength: snapshot.content?.length || 0, elapsedMs: Date.now() - started
         });
       } catch (error) {
-        if (!sameLibrary() || opened.closed) return;
+        if (!sameLibrary() || !active()) return;
         response.error = error.message || String(error);
         setStatus(false, (presenter ? '打开演讲者模式失败：' : '打开示波器失败：') + response.error);
       } finally {
         // An empty reply lets the child load its own library without waiting
         // for the timeout when the opener has switched to a different one.
-        if (states.get(token) === state && !opened.closed) {
+        if (active()) {
           try { opened.postMessage(response, '*'); }
           catch (error) { vwdDebugLog(category, { phase: 'source-send-error', documentName, message: error.message }); }
         }
       }
+    }
+
+    async function readScopeWindowDocument(name, forImport) {
+      const isCurrent = captureWaveLibraryWriteTarget();
+      const pending = pendingHistoryForWave(name);
+      if (pending) await requireRestoredWave(pending);
+      await ensureWaveDocumentLoaded(name);
+      const currentTag = () => {
+        if (!isCurrent()) throw new Error('波形库已切换，请重新打开示波器');
+        if (pendingHistoryForWave(name)) throw new Error('来源图正在撤销或重做，请稍后重试');
+        const tag = getSavedTagByName(name);
+        if (!tag || tag.deferred) throw new Error('来源波形图不存在或已被删除');
+        return tag;
+      };
+      const tag = currentTag();
+      if (!prepareWaveViewDraft(name, 'scope-window-source')) throw new Error(statusText.textContent);
+      if (forImport) {
+        if (name === editingWaveDocumentName) flushPersistEditorJson({ knownValid: true });
+        flushPersistSavedTags();
+        if (!await flushScheduledWaveLibraryServerSave()) throw new Error('来源波形图工作数据同步失败');
+        return getWaveDocumentServerSnapshot(currentTag(), name === editingWaveDocumentName);
+      }
+      const view = comparisonSourceView(name);
+      if (view) {
+        const snapshot = await view.getComparisonDocument();
+        const latest = currentTag();
+        // An existing scope may not have received the new revision yet. Keep
+        // its display settings, but never replace an independent sampled draft.
+        if (!view.dataDraftDirty && (pending || pendingScopeHistorySync.has(latest))) {
+          return { ...snapshot, ...getWaveDocumentServerSnapshot(latest, name === editingWaveDocumentName) };
+        }
+        return snapshot;
+      }
+      return Object.assign({}, getWaveDocumentServerSnapshot(tag, name === editingWaveDocumentName), {
+        transientState: scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, name)) || null
+      });
     }
 
     function initScopeWindowSync() {
@@ -19526,12 +22116,22 @@ ${lines.join('\n')}`;
           return;
         }
         if (message.type === 'visualwavedrom-scope-import-applied') {
-          if (!scopeWaveViewActive || String(message.waveId || '') !== requestedWaveDocumentName) return;
+          if (!scopeWaveViewActive || event.source !== window.opener
+              || String(message.waveId || '') !== requestedWaveDocumentName) return;
           if (currentWaveLibraryId && message.libraryId
               && message.libraryId !== currentWaveLibraryId) return;
           const scopeView = window.__visualWaveDromScopeView;
           if (!scopeView || typeof scopeView.receiveImportedSource !== 'function') return;
-          void scopeView.receiveImportedSource(message.document, message.transientState).catch((error) => {
+          if (currentWaveLibraryId && message.document && getSavedTagByName(message.waveId)) {
+            // Keep the initialized editor's save baseline in sync with the visible trace.
+            void receiveWaveDocumentSync({
+              type: 'wave-document-saved', libraryId: currentWaveLibraryId, waveId: message.waveId,
+              revision: message.document.revision, collectionImport: true, transientState: message.transientState,
+              comparisonPreview: message.comparisonPreview
+            }, null, message.document);
+            return;
+          }
+          void scopeView.receiveImportedSource(message.document, scopeStateForRefresh(scopeView, message.transientState), message.comparisonPreview).catch((error) => {
             setStatus(false, '示波器同步导入结果失败：' + (error.message || String(error)));
             vwdDebugLog('scope-sync', {
               phase: 'import-apply-error',
@@ -19557,44 +22157,11 @@ ${lines.join('\n')}`;
             requestId: message.requestId, libraryId, result, error }, '*');
           if (message.action === 'list') {
             respond(listScopeComparisonDocuments());
-          } else if (message.action === 'import-source') {
+          } else if (message.action === 'import-source' || message.action === 'load') {
             event.source.postMessage({ type: 'visualwavedrom-scope-compare-response', requestId: message.requestId,
               libraryId, pending: true }, '*');
-            void ensureWaveDocumentLoaded(String(message.waveId || '')).then(async (tag) => {
-              if (!tag) throw new Error('来源波形图不存在或已被删除');
-              if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
-              // Include buffered JSON edits before the scope reads its shared import source.
-              if (tag.name === editingWaveDocumentName) flushPersistEditorJson();
-              flushPersistSavedTags();
-              if (!await flushScheduledWaveLibraryServerSave()) throw new Error('来源波形图工作数据同步失败');
-              if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
-              respond(getWaveDocumentServerSnapshot(getSavedTagByName(tag.name), tag.name === editingWaveDocumentName));
-            }).catch((error) => respond(null, error.message));
-          } else if (message.action === 'load') {
-            event.source.postMessage({ type: 'visualwavedrom-scope-compare-response', requestId: message.requestId,
-              libraryId, pending: true }, '*');
-            void ensureWaveDocumentLoaded(String(message.waveId || '')).then(async (tag) => {
-              if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
-              if (!tag) throw new Error('比较波形图不存在或已被删除');
-              const scopeRefs = scopeWindowRefs.get(tag.name);
-              if (scopeRefs) {
-                for (const ref of scopeRefs) {
-                  if (!ref || ref.closed) continue;
-                  let view;
-                  try { view = ref.__visualWaveDromScopeView; } catch (_error) { continue; }
-                  if (view && typeof view.getComparisonDocument === 'function') {
-                    const snapshot = await view.getComparisonDocument();
-                    if (libraryId !== currentWaveLibraryId) throw new Error('波形库已切换，请重新打开示波器');
-                    respond(snapshot);
-                    return;
-                  }
-                }
-              }
-              const snapshot = getWaveDocumentServerSnapshot(tag, tag.name === editingWaveDocumentName);
-              respond(Object.assign({}, snapshot, {
-                transientState: scopeTransientStates.get(scopeTransientStateKey(libraryId, tag.name)) || null
-              }));
-            }).catch((error) => respond(null, error.message));
+            void readScopeWindowDocument(String(message.waveId || ''), message.action === 'import-source')
+              .then(snapshot => respond(snapshot), error => respond(null, error.message));
           }
           return;
         }
@@ -19615,7 +22182,9 @@ ${lines.join('\n')}`;
         if (message.type === 'visualwavedrom-scope-comparison-update') {
           if (scopeWaveViewActive && event.source === window.opener
               && message.libraryId === (currentWaveLibraryId || requestedLibraryId)) {
-            window.__visualWaveDromScopeView?.comparison?.sourceChanged(message.waveId, message.document);
+            const view = window.__visualWaveDromScopeView;
+            if (message.document && message.waveId === requestedWaveDocumentName && view?.dataDraftDirty) return;
+            view?.comparison?.sourceChanged(message.waveId, message.document, message.comparisonPreview);
           }
           return;
         }
@@ -19630,8 +22199,10 @@ ${lines.join('\n')}`;
             for (const item of scopeWindowOpenStates.values()) {
               if (item.opened !== event.source || item.documentName !== waveId
                   || item.libraryId !== currentWaveLibraryId || !item.pendingRename) continue;
-              const { original, bindings } = item.pendingRename;
-              if (original === JSON.stringify(state.sourceBindings)) renameBoundScopeState(state, bindings);
+              const { original, bindings, order, sent } = item.pendingRename;
+              const from = JSON.stringify(state.sourceBindings);
+              if (original === from) renameBoundScopeState(state, bindings, order);
+              else if (sent && sent.original === from) renameBoundScopeState(state, bindings, sent.order);
               else item.pendingRename = null;
               break;
             }
@@ -19681,7 +22252,7 @@ ${lines.join('\n')}`;
         rebuildSavedTagIndex();
 
         if (message.collectionImport) {
-          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), message.transientState || null);
+          scopeTransientStates.set(scopeTransientStateKey(currentWaveLibraryId, remote.name), scopeStateWithoutImport(message.transientState));
           notifyOpenScopeWindowsAfterCollectionImport(remote.name, message.transientState, event.source);
         }
         if (message.isNewInstance) {
@@ -19704,7 +22275,8 @@ ${lines.join('\n')}`;
         }
 
         if (remote.name === editingWaveDocumentName) {
-          setEditorValue(remote.content, { clearCodeMirrorHistory: true });
+          const source = selectedSignalIndex >= 0 ? getWaveDocumentMeta(remote, false).source : null;
+          setEditorValue(remote.content, { replaceDocument: true, reconcileRows: true, source });
           setEditorHistoryBaseline(remote.content);
           renderWaveform(remote.content);
         }
@@ -19967,17 +22539,15 @@ ${lines.join('\n')}`;
         return { wave, extendedColumns: 0 };
       }
       const node = String(signal.node == null ? '' : signal.node);
-      let lastNodeColumn = -1;
-      for (let index = 0; index < node.length; index++) {
-        if (node[index] !== '.') lastNodeColumn = index;
-      }
+      let lastNodeColumn = node.length - 1;
+      while (lastNodeColumn >= 0 && node[lastNodeColumn] === '.') lastNodeColumn--;
       const originalLength = wave.length;
-      if (lastNodeColumn >= wave.length) {
-        wave += EMPTY_WAVE_FILL_CHAR.repeat(lastNodeColumn + 1 - wave.length);
+      // A node at index N closes the Nth cell, it does not need an extra cell.
+      if (lastNodeColumn > wave.length) {
+        wave += EMPTY_WAVE_FILL_CHAR.repeat(lastNodeColumn - wave.length);
       }
-      signal.node = node.length >= wave.length
-        ? node.slice(0, wave.length)
-        : node + '.'.repeat(wave.length - node.length);
+      const nodeLength = Math.max(wave.length, lastNodeColumn + 1);
+      signal.node = node.slice(0, nodeLength).padEnd(nodeLength, '.');
       return {
         wave,
         extendedColumns: Math.max(0, wave.length - originalLength)
@@ -19997,6 +22567,21 @@ ${lines.join('\n')}`;
         });
     }
 
+    function removeRetiredPresetRows(entries, retired) {
+      return entries.flatMap(entry => {
+        if (Array.isArray(entry)) {
+          const group = removeRetiredPresetRows(entry, retired);
+          return group.length < entry.length && group.length === signalGroupStart(group) ? [] : [group];
+        }
+        if (Array.isArray(entry?.children)) {
+          entry.children = removeRetiredPresetRows(entry.children, retired);
+        }
+        // Removing a parent signal must not remove unrelated child signals.
+        if (!retired.has(entry)) return [entry];
+        return Array.isArray(entry.children) ? entry.children : [];
+      });
+    }
+
     function reorderImportedSignalRows(entries, ranks) {
       const isMovable = (row) => ranks.has(row) && !Array.isArray(row.children);
       const ordered = entries.filter(isMovable)
@@ -20011,11 +22596,11 @@ ${lines.join('\n')}`;
       });
     }
 
-    function copyImportSignalTree(entry) {
-      if (Array.isArray(entry)) return entry.map(copyImportSignalTree);
+    function copySignalTree(entry) {
+      if (Array.isArray(entry)) return entry.map(copySignalTree);
       if (!entry || typeof entry !== 'object') return entry;
       return Array.isArray(entry.children)
-        ? { ...entry, children: entry.children.map(copyImportSignalTree) }
+        ? { ...entry, children: entry.children.map(copySignalTree) }
         : { ...entry };
     }
 
@@ -20029,11 +22614,241 @@ ${lines.join('\n')}`;
       bindings.set(signal, { ...binding, config });
     }
 
-    function applyImportedWaveRows(payload, importOptions) {
+    function yieldBrowserTask() {
+      // Avoid nested timer clamping across dozens of batches, including
+      // in background tabs. Each yield releases its ports before resuming.
+      return new Promise(resolve => {
+        if (typeof MessageChannel !== 'function') {
+          setTimeout(resolve, 0);
+          return;
+        }
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        };
+        channel.port2.postMessage(null);
+      });
+    }
+
+    function yieldBrowserPaint() {
+      // MessageChannel tasks alone may run back-to-back without a paint.
+      // Do not wait for a suspended animation frame if the tab is hidden.
+      if (document.hidden) return yieldBrowserTask();
+      return new Promise(resolve => {
+        const frame = requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve(yieldBrowserTask());
+        });
+        const timer = setTimeout(() => {
+          cancelAnimationFrame(frame);
+          resolve();
+        }, 64);
+      });
+    }
+
+    function copyImportedSamples(samples) {
+      if (!Array.isArray(samples)) return [];
+      if (samples.every(Number.isFinite)) return samples.slice();
+      return samples.map(value => {
+        if (value == null) return null;
+        const number = Number(value);
+        if (!Number.isFinite(number)) return null;
+        return typeof value === 'string' ? value : number;
+      });
+    }
+
+    // Build only the first viewport in cancellable slices. An import targets
+    // the editor; an open targets the next card without changing the editor.
+    function planImportFrame(source, text, metrics, target) {
+      const api = getBigWaveApi();
+      if (!api || !isWaveDromReady() || !waveContainer.isConnected) return null;
+      const revision = window.VisualWaveDromParameters.getRevision();
+      const fullSource = target?.renderSource || getWaveRenderSource(source, false, false, text);
+      const plan = planBigWaveWindow(fullSource, metrics, {
+        currentWidth: (target?.canvas || getBigWaveHost())?.clientWidth, documentKey: target?.name
+      });
+      // Thousands of short signals need row projection even if all columns fit.
+      if (!plan && (target || metrics.signalCount < 120)) return null;
+      if (target && !(text.length >= WAVE_PREVIEW_COMPACT_CHARS && metrics.signalCount >= 120)) {
+        // A wide screen can show thousands of labels even on a short chart.
+        const visibleRows = Math.min(metrics.signalCount, Math.ceil(window.innerHeight / 30));
+        if (visibleRows * plan.size < 2000) return null;
+      }
+      const windowData = plan ? api.createRenderWindow(fullSource, { start: plan.start, size: plan.size, metrics }) : null;
+      const renderSource = getWaveRenderSource(windowData?.source || projectShortSparseWave(fullSource, metrics), true, true);
+      const documentKey = plan?.documentKey ?? getBigWaveDocumentKey();
+      return { source, revision, library: currentWaveLibraryId, fullSource, documentKey, plan, window: windowData, renderSource };
+    }
+
+    async function prepareImportFrame(source, text, metrics, checkpoint, current, progressive = false) {
+      await checkpoint();
+      if (!current()) return null;
+      const frame = planImportFrame(source, text, metrics);
+      if (!frame) return null;
+      frame.replacementRows = metrics.signalCount;
+      await checkpoint();
+      if (!current()) return null;
+      drawImportFrame(frame);
+      await checkpoint();
+      if (!current()) return null;
+      await layoutImportFrame(frame, current, progressive && !!frame.window);
+      return frame;
+    }
+
+    function drawImportFrame(frame, host = waveContainer, jumpCard) {
+      const { renderSource } = frame;
+      if (renderSource.config?.skin && renderSource.config.skin !== 'default') return;
+      const panel = wavePanel.getBoundingClientRect();
+      let top = host.getBoundingClientRect().top;
+      if (jumpCard) top -= waveDocumentJumpDistance(jumpCard, panel);
+      const rows = planActiveWaveRows({ top, panel }, frame.documentKey, frame.replacementRows);
+      const projection = projectWaveRows(renderSource, { rowWindow: rows, windowRows: frame.window?.rows });
+      if (!projection.shareSkin) return;
+      const { rendered } = renderWaveFragment(projection.source, true);
+      if (rendered) Object.assign(frame, { rows, projection, svg: rendered, skin: wavePreviewSkin });
+    }
+
+    async function layoutImportFrame(frame, current, progressive = false) {
+      const { svg, renderSource, projection, skin } = frame;
+      const geometry = window.VisualWaveDromWaveGeometry;
+      if (!svg || !skin || !geometry.prepareDataLanes) return;
+      let deadline = performance.now() + 8;
+      const resume = async () => {
+        await yieldBrowserPaint();
+        deadline = performance.now() + 8;
+        return current();
+      };
+      svg.__vwdPreviewSkin = skin;
+      initializeActiveWaveRows(svg, renderSource, projection.source, frame.source);
+      const lanes = geometry.prepareDataLanes(svg, renderSource);
+      if (performance.now() >= deadline && !await resume()) return;
+      // Keep the current editor visible and cancellable while a wide screen
+      // builds thousands of labels. All batches share one template cache.
+      if (projection.repeated.size) {
+        const batch = planRepeatedWaveRows(svg, projection.repeated);
+        const step = Math.max(2, Math.floor(768 / (frame.plan?.size || 64)));
+        for (let i = 0; i < batch.length; i += step) {
+          drawWaveRowBatch(svg, svg.__vwdRowRenderState, batch.slice(i, i + step), true);
+          if (performance.now() >= deadline && !await resume()) return;
+        }
+      }
+      frame.layout = geometry.finishDataTransitions(svg, renderSource, lanes);
+      // Band positions depend on SVG transforms, not the live scroll offset.
+      // Leave only the viewport intersection for the actual editor swap.
+      if (svg.__vwdRowRenderState && !svg.querySelector('[data-vwd-data-height]')) {
+        prepareWaveRowBands(svg, getWaveLaneGroups(svg), svg.__vwdRowRenderState);
+        const rows = frame.layout.rows;
+        if (!rows) return;
+        if (performance.now() >= deadline && !await resume()) return;
+        const fitNumber = geometry.importNumberFitter(svg, rows, progressive);
+        if (fitNumber) frame.layout.pendingLabels = [];
+        if (!frame.window && !fitNumber) return;
+        // Adding classes to thousands of live SVG texts invalidates layout.
+        // Reuse the result only on the exact same horizontal window.
+        const signals = flattenSignals(frame.source.signal);
+        for (let index = 0; index < rows.length; index++) {
+          const { draw, texts } = rows[index];
+          if (!texts.length) continue;
+          const pending = frame.layout.pendingLabels?.length;
+          if (fitNumber) {
+            for (const text of texts) if (!fitNumber(text)) frame.layout.pendingLabels.push(text);
+          }
+          const signal = signals[index];
+          const indices = frame.window?.rows[index]?.dataIndices;
+          if (indices && signal && !signal.scope?.arrayGroup && bindWaveDataTexts(draw, texts, signal, indices)) {
+            draw.__vwdPreparedIndices = indices;
+            // Only literal, already bound numbers can wait. Parameter hints,
+            // mixed labels and uncertain widths need the complete live SVG.
+            if (progressive && signal.scope?.importPreset && !signal.scope.formula && !signal.scope.tbl
+                && indices.length === texts.length) {
+              const strip = draw.lastElementChild;
+              if (strip?.__vwdLabelOffset != null && (strip.__vwdSampleCells
+                  || fitNumber && pending === frame.layout.pendingLabels.length)) {
+                (frame.numberStrips ||= []).push({ strip, count: texts.length });
+              }
+            }
+          }
+          if (performance.now() >= deadline && !await resume()) return;
+        }
+      }
+    }
+
+    // The editor swap is already queued. Avoid forcing thousands of SVG
+    // numbers through its first layout just to measure names and edge labels.
+    async function paintImportedNumbers(frame) {
+      const strips = frame.numberStrips;
+      delete frame.numberStrips;
+      const count = strips.reduce((sum, row) => sum + row.count, 0);
+      if (count < 2400 || document.hidden || frame.svg.isConnected) return;
+      const batch = Math.max(1280, Math.ceil(count / 5));
+      let next = 0;
+      try {
+        for (const row of strips) {
+          row.slot = document.createComment('');
+          row.strip.replaceWith(row.slot);
+        }
+        while (next < strips.length) {
+          await yieldBrowserPaint();
+          if (document.hidden || !frame.svg.isConnected) break;
+          let remaining = batch;
+          while (next < strips.length && remaining > 0) {
+            const row = strips[next++];
+            // A pan or eviction that rebuilt this lane also removed its slot.
+            row.slot.replaceWith(row.strip);
+            remaining -= row.count;
+          }
+        }
+      } finally {
+        // A background tab can miss the scheduled swap. Leave a complete
+        // diagram for the eventual render and never retain detached strips.
+        for (; next < strips.length; next++) strips[next].slot?.replaceWith(strips[next].strip);
+      }
+    }
+
+    // Let the browser prepare the panel's scroll layer while rows are still
+    // offscreen, before measuring how many columns fit beside the scrollbar.
+    function reserveImportScrollRange(count) {
+      if (scopeWaveViewActive || count < 120 || !wavePanel || document.hidden) return null;
+      // Resizing a live column window would redraw the old chart even on cancel.
+      if (bigWaveViewportState.enabled) return null;
+      const height = wavePanel.clientHeight;
+      if (!height || count * 30 <= height || wavePanel.scrollHeight > height) return null;
+      const end = document.createElement('div');
+      end.setAttribute('aria-hidden', 'true');
+      end.style.cssText = 'position:absolute;top:100%;left:0;width:1px;height:1px;pointer-events:none';
+      wavePanel.appendChild(end);
+      return end;
+    }
+
+    async function applyImportedWaveRows(payload, importOptions) {
       const startedAt = performance.now();
+      const target = importOptions?.target || captureWaveImportTarget();
+      const validate = () => {
+        throwIfImportAborted(importOptions?.signal);
+        checkWaveImportTarget(target);
+        return true;
+      };
+      // Work on a private tree until the final, synchronous editor update.
+      let deadline = startedAt + 8;
+      let nextPaint = startedAt + 16;
+      const checkpoint = () => {
+        const now = performance.now();
+        if (now < deadline) return null;
+        // Busy message queues can starve the progress display and Cancel.
+        const paint = now >= nextPaint;
+        return (paint ? yieldBrowserPaint() : yieldBrowserTask()).then(() => {
+          validate();
+          const resumed = performance.now();
+          deadline = resumed + 8;
+          if (paint) nextPaint = resumed + 16;
+        });
+      };
       let updates = payload && Array.isArray(payload.updates) ? payload.updates : [];
       if (!updates.length) throw new Error('导入方案没有返回任何信号行');
       const hasImportOrder = Array.isArray(payload.signalOrder);
+      const importPreset = hasImportOrder && payload.importPreset;
       if (hasImportOrder) {
         const ranks = new Map(payload.signalOrder.map((name, index) => [name, index]));
         const rank = (update) => ranks.get(String(update && update.signal || '').trim()) ?? ranks.size;
@@ -20046,12 +22861,14 @@ ${lines.join('\n')}`;
       const formulaEngine = window.VisualWaveDromFormula;
 
       const text = editor.value;
-      const codec = createWaveEditCodec([text], false, updates);
+      const source = jsonDocumentSourceText === text && jsonDocumentSource;
+      const cached = jsonWindowProjections.get(source);
+      const codec = cached?.text === text && cached.codec === JSON
+        ? JSON : createWaveEditCodec([text], false, updates);
       let parsed;
       try {
-        const source = codec === JSON && jsonDocumentSourceText === text && jsonDocumentSource;
-        parsed = source && Array.isArray(source.signal)
-          ? { ...source, signal: copyImportSignalTree(source.signal) }
+        parsed = codec === JSON && source && Array.isArray(source.signal)
+          ? { ...source, signal: copySignalTree(source.signal) }
           : codec.parse(text, true);
       } catch (error) {
         throw new Error('当前 WaveDrom JSON 有错误，无法导入');
@@ -20072,7 +22889,9 @@ ${lines.join('\n')}`;
       const prepared = [];
       const updateNames = new Set();
       let createdCount = 0;
-      updates.forEach((update) => {
+      for (const update of updates) {
+        const pause = checkpoint();
+        if (pause) await pause;
         const signalName = String(update && update.signal || '').trim();
         if (!signalName || updateNames.has(signalName)) {
           throw new Error(signalName
@@ -20081,6 +22900,10 @@ ${lines.join('\n')}`;
         }
         updateNames.add(signalName);
         let matches = signalsByName.get(signalName) || [];
+        if (importPreset && matches.length > 1) {
+          const owned = matches.filter(({ signal }) => signal.scope?.importPreset === importPreset);
+          if (owned.length === 1) matches = owned;
+        }
         if (matches.length === 0 && (allowCreateMissing || update.createIfMissing)) {
           const signal = { name: signalName };
           parsed.signal.push(signal);
@@ -20129,14 +22952,7 @@ ${lines.join('\n')}`;
           formula,
           multiWave,
           tbl: valueTable,
-          samples: Array.isArray(update.samples)
-            ? update.samples.map((value) => {
-              if (value == null) return null;
-              const number = Number(value);
-              if (!Number.isFinite(number)) return null;
-              return typeof value === 'string' ? value : number;
-            })
-            : [],
+          samples: copyImportedSamples(update.samples),
           values: Array.isArray(update.values)
             ? update.values.map((value) => {
               if (value == null || value === '') return 'x';
@@ -20153,8 +22969,36 @@ ${lines.join('\n')}`;
             : null,
           sampleStep: Number(update.sampleStep) > 0 ? Number(update.sampleStep) : 0
         });
-      });
+      }
 
+      // Only reconcile a validated, non-empty batch, on the private document.
+      // Untagged rows may be manual or from older versions; never infer ownership.
+      const retired = new Set();
+      if (importPreset) {
+        for (const row of signals) {
+          if (row.scope?.importPreset === importPreset && !updateNames.has(row.name)) retired.add(row);
+        }
+        // Keep new outputs next to this preset, even when every signal was renamed.
+        const addedAt = parsed.signal.length - createdCount;
+        if (createdCount) {
+          for (let i = addedAt - 1; i >= 0; i--) {
+            if (parsed.signal[i]?.scope?.importPreset !== importPreset) continue;
+            parsed.signal = parsed.signal.slice(0, i + 1).concat(
+              parsed.signal.slice(addedAt), parsed.signal.slice(i + 1, addedAt));
+            break;
+          }
+        }
+        if (retired.size) {
+          parsed.signal = removeRetiredPresetRows(parsed.signal, retired);
+          // A retired endpoint must not pad a replacement row with unknowns.
+          // Keep endpoints shared by surviving edges and unrelated manual marks.
+          const removedNodes = getSignalNodeIds(Array.from(retired));
+          if (removedNodes.size) cleanupConnectionsAfterRowDelete(parsed, removedNodes);
+        }
+      }
+      // Capture the old row heights before replacing data. Sample arrays are shared.
+      const previousLayout = hasImportOrder && parsed.edge?.length
+        ? signals.map(row => ({ ...row })) : null;
       let extendedColumns = 0;
       prepared.forEach((item) => {
         const sparse = item.changePoints && item.update.sparseImport;
@@ -20165,6 +23009,8 @@ ${lines.join('\n')}`;
         if (item.data.length) item.target.signal.data = item.data;
         else delete item.target.signal.data;
         const signalScope = Object.assign({}, item.target.signal.scope || {});
+        if (importPreset) signalScope.importPreset = importPreset;
+        else delete signalScope.importPreset;
         if (sparse) signalScope.sparseImport = { data: sparse.data === true, numeric: sparse.numeric === true };
         else delete signalScope.sparseImport;
         if (item.update.rtlImport) {
@@ -20199,7 +23045,7 @@ ${lines.join('\n')}`;
         if (item.sampleKind) {
           clearReplacedSamples(item.target.signal, bindings);
           signalScope.mode = item.sampleKind;
-          if (item.changePoints && item.sampleKind !== 'analog') {
+          if (item.changePoints && (sparse || item.sampleKind !== 'analog')) {
             signalScope.changePoints = item.changePoints;
             signalScope.sampleStep = item.changePoints.sampleStep || item.sampleStep || 0.5;
             delete signalScope.values;
@@ -20268,21 +23114,29 @@ ${lines.join('\n')}`;
         else delete item.target.signal.scope;
       });
 
-      const sourceRowReplacements = new Map();
+      const sourceRowReplacements = hasImportOrder ? new Map() : null;
       if (hasImportOrder) {
         reorderImportedSignalRows(parsed.signal, new Map(
           prepared.map((item, index) => [item.target.signal, index])
         ));
         const oldIndices = new Map(signals.map((row, index) => [row, index]));
+        let rowsMoved = false;
         flattenSignals(parsed.signal).forEach((row, index) => {
           const oldIndex = oldIndices.get(row);
-          if (oldIndex != null && oldIndex !== index) {
+          if (oldIndex != null) {
+            if (oldIndex !== index) rowsMoved = true;
             sourceRowReplacements.set('source:' + oldIndex, 'source:' + index);
           }
         });
+        if (previousLayout && rowsMoved) adjustEdgeLabelOffsetsAfterRowChange(parsed, previousLayout);
       }
       restoreSignalConfigs(parsed, bindings);
-      const serialized = serializeWaveDocumentSource(parsed, null, codec);
+      const api = getJsonBigDataApi();
+      const metrics = api?.measureSource(parsed);
+      const split = codec === JSON && api?.encodeCompactImport && metrics?.cellCount >= 131072
+        && metrics.maxWaveLength > JSON_WRAP_DISABLE_COLUMN_THRESHOLD;
+      const encoded = split ? await api.encodeCompactImport(parsed, checkpoint) : null;
+      const serialized = serializeWaveDocumentSource(parsed, null, codec, { metrics, ...encoded });
       // Never expose private number markers to the renderer or other windows.
       parsed = serialized.source;
       const serializedAt = performance.now();
@@ -20299,6 +23153,7 @@ ${lines.join('\n')}`;
         }))
       });
       const newText = serialized.text;
+      validate();
       if (previewOnly) {
         return {
           changed: newText !== editor.value,
@@ -20310,7 +23165,44 @@ ${lines.join('\n')}`;
           documentValue: parsed
         };
       }
-      if (newText === editor.value) {
+      const changed = newText !== editor.value;
+      let preparedCheck = null;
+      let preparedMirror;
+      let importFrame = null;
+      if (changed && !scopeWaveViewActive) {
+        if (importOptions?.onCommit && serialized.metrics?.signalCount >= 120) {
+          try {
+            importFrame = await prepareImportFrame(parsed, newText, serialized.metrics, checkpoint, validate,
+              newText.length >= JSON_LARGE_TEXT_THRESHOLD);
+          } catch (error) {
+            validate();
+            importFrame = null;
+            vwdDebugLog('collection-import', { phase: 'frame-fallback', message: String(error) });
+          }
+          await checkpoint();
+        }
+        // Finish the same full undo guard in cancellable slices, before publishing
+        // either the imported document or its history entry.
+        if (newText.length >= 2 * 1024 * 1024) {
+          const progress = { deadline };
+          let check;
+          while ((check = editorHistorySourceCheck(newText, editorHistoryContextKey, progress)) === null) {
+            await checkpoint();
+            progress.deadline = deadline;
+          }
+          preparedCheck = { text: newText, hashes: progress.hashes, check };
+          // Materialize the native value off-DOM before the SVG swap. The
+          // current document remains unchanged until the final validation.
+          if (importOptions?.onCommit && editor.type === 'hidden') {
+            await checkpoint();
+            preparedMirror = prepareNativeEditorMirror(target.documentName, newText);
+          }
+        }
+        if (importFrame || preparedMirror) await yieldBrowserPaint();
+        validate();
+      }
+      importOptions?.onCommit?.();
+      if (!changed) {
         return {
           changed: false,
           count: prepared.length,
@@ -20326,14 +23218,21 @@ ${lines.join('\n')}`;
       exitWavePaintMode('row-import');
       // A scope has its own editing history. Its hidden JSON editor cannot undo imports;
       // the owning chart records the accepted revision instead.
-      if (!scopeWaveViewActive) pushUndoBeforeChange(newText, 'wave-import');
+      if (!scopeWaveViewActive) {
+        if (preparedCheck) historyCheckpoints = preparedCheck;
+        pushUndoBeforeChange(newText, 'wave-import');
+      }
       applyEditorChange(newText, selectionStart, selectionEnd, {
         skipFocus: true,
         skipSyncPersist: true,
         skipRender: scopeWaveViewActive,
+        preparedMirror,
         source: parsed,
+        importFrame,
+        importedRows: true,
         metrics: serialized.metrics
       });
+      if (importFrame?.numberStrips) await paintImportedNumbers(importFrame);
       vwdDebugLog('collection-import', {
         phase: 'editor-applied', elapsedMs: Math.round(performance.now() - serializedAt),
         totalElapsedMs: Math.round(performance.now() - startedAt)
@@ -20342,6 +23241,7 @@ ${lines.join('\n')}`;
         changed: true,
         count: prepared.length,
         createdCount,
+        removedCount: retired.size,
         extendedColumns,
         formatPromise: Promise.resolve(true),
         documentValue: parsed,
@@ -20350,7 +23250,7 @@ ${lines.join('\n')}`;
     }
 
     const FORMULA_IMPORT_WORKER_URL = 'inc/visualwavedrom-formula-import-worker.js'
-      + '?v=import-span-v1';
+      + '?v=stream-formula-v1';
     let formulaImportRequestSequence = 0;
 
     function formulaTransferSequence(values, transferList) {
@@ -20395,6 +23295,8 @@ ${lines.join('\n')}`;
         compact.scope = scope;
       } else {
         compact.wave = String(signal && signal.wave || '');
+        if (signal?.period != null) compact.period = signal.period;
+        if (signal?.phase != null) compact.phase = signal.phase;
         compact.data = Array.isArray(signal && signal.data) ? signal.data : [];
         if (Object.keys(scope).length) compact.scope = scope;
       }
@@ -20418,19 +23320,25 @@ ${lines.join('\n')}`;
         else if (samples) compact.samples = samples;
         else {
           compact.wave = String(update && update.wave || '');
+          if (update?.period != null) compact.period = update.period;
+          if (update?.phase != null) compact.phase = update.phase;
           compact.data = Array.isArray(update && update.data) ? update.data : [];
         }
       }
       return compact;
     }
 
-    function prepareFormulaWorkerInput(documentValue, importedUpdates, definitions) {
+    function prepareFormulaWorkerInput(documentValue, importedUpdates, definitions, importPreset) {
       const formulaEngine = window.VisualWaveDromFormula;
       const source = typeof documentValue === 'string'
         ? JSON.parse(documentValue)
         : (documentValue || {});
-      const sourceSignals = flattenSignals(source && source.signal)
-        .map((signal, index) => formulaEngine.resolveSignalSource(source, signal, index));
+      const sourceSignals = [];
+      flattenSignals(source && source.signal).forEach((signal, index) => {
+        if (!importPreset || signal.scope?.importPreset !== importPreset) {
+          sourceSignals.push(formulaEngine.resolveSignalSource(source, signal, index));
+        }
+      });
       const updates = Array.isArray(importedUpdates) ? importedUpdates : [];
       const signalNames = sourceSignals.map((signal) => String(signal && signal.name || '').trim())
         .concat(updates.map((update) => String(update && update.signal || '').trim()))
@@ -20494,7 +23402,7 @@ ${lines.join('\n')}`;
           {
           parallel: true,
           totalColumns: sourceInput.totalColumns,
-          workerUrl: 'inc/visualwavedrom-formula-eval-worker.js?v=formula-samples-v3',
+          workerUrl: 'inc/visualwavedrom-formula-eval-worker.js?v=stream-formula-v1',
           onFormulaStart: (progress) => {
             if (typeof onProgress === 'function') {
               onProgress(Object.assign({ phase: 'formula', stage: 'evaluating' }, progress));
@@ -20601,7 +23509,8 @@ ${lines.join('\n')}`;
       const createWorkerInput = () => prepareFormulaWorkerInput(
         documentValue,
         sourceUpdates,
-        definitions
+        definitions,
+        payload.importPreset
       );
       const workerInput = createWorkerInput();
       const built = await buildFormulaUpdatesOffThread(
@@ -20691,58 +23600,29 @@ ${lines.join('\n')}`;
       return Object.assign({}, payload, { updates: merged });
     }
 
-    function reconcileScopeTransientStateAfterCollectionImport(payload, preparedSource, sourceRowReplacements) {
-      const documentName = editingWaveDocumentName;
-      if (!documentName) return null;
-      const updates = payload && Array.isArray(payload.updates) ? payload.updates : [];
-      if (!updates.length) return null;
+    // Only send the touched rows, never the sample buffers, as import instructions.
+    // Keep these instructions out of subsequent history and ordinary edit notifications.
+    function scopeStateWithoutImport(state) {
+      if (!state?.importRows) return state || null;
+      const { importRows, ...cached } = state;
+      return cached;
+    }
 
-      let source = preparedSource && typeof preparedSource === 'object'
-        ? preparedSource
-        : null;
-      if (!source) {
-        try {
-          source = JSON.parse(editor.value);
-        } catch (_error) {
-          return null;
-        }
-      }
-      const sourceRows = flattenSignals(source && source.signal);
-      const sourceRowIds = new Map();
-      sourceRows.forEach((signal, index) => {
-        const name = String(signal && signal.name || '').trim();
-        if (name && !sourceRowIds.has(name)) sourceRowIds.set(name, 'source:' + index);
-      });
+    function scopeStateForRefresh(view, incoming) {
+      const local = view.transientFormulaState;
+      // Another tab may be replaying an earlier draft from this very same scope.
+      if (!local || view.adapter?.isCurrentDraft?.(incoming?.draftId)) return incoming;
+      // A sibling editor does not own this scope's temporary rows or overrides.
+      // Undo/redo has no new import instructions; the worker rebinds by source.
+      if (!incoming?.importRows) return local;
+      const state = JSON.parse(JSON.stringify(local));
+      const { entries, resetDelays, reorder } = incoming.importRows;
+      window.VisualWaveDromScopeWorkerCore.bindScopeRows(state, incoming.sourceBindings);
+      applyScopeImportedRows(state, new Map(entries), reorder, resetDelays, incoming);
+      return state;
+    }
 
-      const key = scopeTransientStateKey(currentWaveLibraryId, documentName);
-      const current = scopeTransientStates.get(key);
-      const state = current && typeof current === 'object'
-        ? JSON.parse(JSON.stringify(current))
-        : {};
-      const hadBindings = Array.isArray(state.sourceBindings);
-      window.VisualWaveDromScopeWorkerCore.bindScopeSourceRows(state, sourceRows);
-      const remapSourceRow = (id) => {
-        const key = String(id);
-        return !hadBindings && sourceRowReplacements?.get(key) || key;
-      };
-      ['formulas', 'multiWaves', 'multiWaveHidden', 'multiWaveScales', 'signalNames', 'delays'].forEach((field) => {
-        state[field] = Object.fromEntries(Object.entries(state[field] || {})
-          .map(([id, value]) => [remapSourceRow(id), value]));
-      });
-      state.version = 1;
-      state.extraSignals = Array.isArray(state.extraSignals) ? state.extraSignals : [];
-      state.formulas = state.formulas && typeof state.formulas === 'object'
-        && !Array.isArray(state.formulas) ? state.formulas : {};
-      state.multiWaves = state.multiWaves && typeof state.multiWaves === 'object'
-        && !Array.isArray(state.multiWaves) ? state.multiWaves : {};
-      state.signalNames = state.signalNames && typeof state.signalNames === 'object'
-        && !Array.isArray(state.signalNames) ? state.signalNames : {};
-      state.rowOrder = Array.isArray(state.rowOrder) ? state.rowOrder.map(remapSourceRow) : [];
-      state.hiddenRows = Array.isArray(state.hiddenRows) ? state.hiddenRows.map(remapSourceRow) : [];
-
-      const importedNames = new Set(updates.map((update) => String(
-        update && update.signal || ''
-      ).trim()).filter(Boolean));
+    function applyScopeImportedRows(state, sourceRowIds, reorder, resetDelays, definitions) {
       const replacements = new Map();
       const removedExtraRowIds = new Set();
       state.extraSignals = state.extraSignals.filter((entry, index) => {
@@ -20753,7 +23633,7 @@ ${lines.join('\n')}`;
           ? String(state.signalNames[rowId] || '').trim()
           : String(entry && entry.name || '').trim();
         const sourceRowId = sourceRowIds.get(displayName);
-        if (!sourceRowId || !importedNames.has(displayName)) return true;
+        if (!sourceRowId) return true;
         replacements.set(rowId, sourceRowId);
         removedExtraRowIds.add(rowId);
         delete state.formulas[rowId];
@@ -20772,64 +23652,129 @@ ${lines.join('\n')}`;
           seenOrder.add(rowId);
           return true;
         });
-      state.hiddenRows = state.hiddenRows.filter((rowId) => !removedExtraRowIds.has(rowId));
-      if (Array.isArray(payload.signalOrder) && state.rowOrder.length) {
-        const orderedIds = Array.from(sourceRowIds)
-          .filter(([name]) => importedNames.has(name)).map(([, id]) => id);
-        const importedIds = new Set(orderedIds);
+      const importedIds = new Set(sourceRowIds.values());
+      state.hiddenRows = state.hiddenRows.filter((rowId) => !removedExtraRowIds.has(rowId) && !importedIds.has(rowId));
+      if (reorder && state.rowOrder.length) {
+        const orderedIds = Array.from(importedIds);
         const seen = new Set(state.rowOrder);
         let next = 0;
         state.rowOrder = state.rowOrder.concat(orderedIds.filter((id) => !seen.has(id)))
           .map((id) => importedIds.has(id) ? orderedIds[next++] : id);
       }
 
+      for (const id of resetDelays) delete state.delays[id];
+      for (const [name, id] of sourceRowIds) {
+        state.signalNames[id] = name;
+        delete state.multiWaveScales[id];
+        for (const field of ['formulas', 'multiWaves']) {
+          if (definitions[field][id]) state[field][id] = definitions[field][id];
+          else delete state[field][id];
+        }
+      }
+      return removedExtraRowIds.size;
+    }
+
+    function reconcileScopeTransientStateAfterCollectionImport(payload, preparedSource, sourceRowReplacements) {
+      const documentName = editingWaveDocumentName;
+      if (!documentName) return null;
+      const updates = payload && Array.isArray(payload.updates) ? payload.updates : [];
+      if (!updates.length) return null;
+
+      let source = preparedSource && typeof preparedSource === 'object'
+        ? preparedSource
+        : null;
+      if (!source) {
+        try {
+          source = JSON.parse(editor.value);
+        } catch (_error) {
+          return null;
+        }
+      }
+      const sourceRows = flattenSignals(source && source.signal);
+      const importedNames = new Set(updates.map((update) => String(
+        update && update.signal || ''
+      ).trim()).filter(Boolean));
+      const sourceRowIds = new Map();
+      sourceRows.forEach((signal, index) => {
+        const name = String(signal && signal.name || '').trim();
+        if (importedNames.has(name) && (!sourceRowIds.has(name) || (payload.importPreset && signal.scope?.importPreset === payload.importPreset))) {
+          sourceRowIds.set(name, 'source:' + index);
+        }
+      });
+
+      const key = scopeTransientStateKey(currentWaveLibraryId, documentName);
+      const current = scopeTransientStates.get(key);
+      const state = current && typeof current === 'object'
+        ? JSON.parse(JSON.stringify(current))
+        : {};
+      const core = window.VisualWaveDromScopeWorkerCore;
+      if (!Array.isArray(state.sourceBindings) && sourceRowReplacements) {
+        core.reindexScopeRows(state, sourceRowReplacements);
+      }
+      core.bindScopeSourceRows(state, sourceRows);
+      state.version = 1;
+      state.extraSignals = Array.isArray(state.extraSignals) ? state.extraSignals : [];
+      for (const field of ['formulas', 'multiWaves', 'multiWaveHidden', 'multiWaveScales', 'signalNames', 'delays']) {
+        if (!state[field] || typeof state[field] !== 'object' || Array.isArray(state[field])) state[field] = {};
+      }
+      state.rowOrder = Array.isArray(state.rowOrder) ? state.rowOrder : [];
+      state.hiddenRows = Array.isArray(state.hiddenRows) ? state.hiddenRows : [];
+
+      const resetDelays = [];
+      const definitions = { formulas: {}, multiWaves: {} };
       const formulaEngine = window.VisualWaveDromFormula;
       updates.forEach((update) => {
         const name = String(update && update.signal || '').trim();
         const sourceRowId = sourceRowIds.get(name);
         if (!sourceRowId) return;
-        state.signalNames[sourceRowId] = name;
-        state.hiddenRows = state.hiddenRows.filter((rowId) => rowId !== sourceRowId);
         if (Object.prototype.hasOwnProperty.call(update, 'commDly')
-            || Object.prototype.hasOwnProperty.call(update, 'dly')) delete state.delays[sourceRowId];
-        if (Object.prototype.hasOwnProperty.call(update, 'formula') && update.formula != null) {
-          state.formulas[sourceRowId] = formulaEngine
+            || Object.prototype.hasOwnProperty.call(update, 'dly')) resetDelays.push(sourceRowId);
+        if (update.multiWave != null) {
+          definitions.multiWaves[sourceRowId] = normalizeImportedMultiWaveDefinition(update.multiWave);
+        } else if (update.formula != null) {
+          definitions.formulas[sourceRowId] = formulaEngine
             ? formulaEngine.normalizeDefinition(update.formula)
             : JSON.parse(JSON.stringify(update.formula));
-          delete state.multiWaves[sourceRowId];
-        } else {
-          delete state.formulas[sourceRowId];
-        }
-        delete state.multiWaveScales[sourceRowId];
-        if (Object.prototype.hasOwnProperty.call(update, 'multiWave') && update.multiWave != null) {
-          state.multiWaves[sourceRowId] = normalizeImportedMultiWaveDefinition(update.multiWave);
-          delete state.formulas[sourceRowId];
-        } else {
-          delete state.multiWaves[sourceRowId];
         }
       });
-
+      const reorder = Array.isArray(payload.signalOrder);
+      const removedExtraCount = applyScopeImportedRows(state, sourceRowIds, reorder, resetDelays, definitions);
       scopeTransientStates.set(key, state);
       vwdDebugLog('collection-import', {
         phase: 'scope-state-reconciled',
         documentName,
         importedNames: Array.from(importedNames),
-        removedExtraCount: removedExtraRowIds.size,
+        removedExtraCount,
         formulaCount: Object.keys(state.formulas).length,
         multiWaveCount: Object.keys(state.multiWaves).length
       });
-      return state;
+      return { ...state, importRows: { entries: Array.from(sourceRowIds), resetDelays, reorder } };
     }
 
-    function notifyOpenScopeWindowsAfterCollectionImport(documentName, transientState, sourceWindow, savedSnapshot) {
-      const refs = scopeWindowRefs.get(documentName);
+    function notifyOpenScopeWindowsAfterCollectionImport(documentName, transientState, sourceWindow, savedSnapshot, preview) {
       const comparisons = scopeComparisonTargets(documentName);
       const tag = getSavedTagByName(documentName);
       const snapshot = savedSnapshot || getWaveDocumentServerSnapshot(tag, true);
       if (!snapshot) return;
-      if (comparisons.size) notifyScopeComparisonWindows(documentName, Object.assign({}, snapshot, { transientState }));
+      // A scope can still be rendering this revision when another row edit
+      // changes the draft. Its eventual reply starts here, not at window open.
+      if (transientState?.sourceBindings) {
+        for (const item of scopeWindowOpenStates.values()) {
+          const pending = item.pendingRename;
+          if (item.documentName === documentName && item.libraryId === currentWaveLibraryId
+              && pending?.bindings === transientState.sourceBindings) {
+            pending.published = true;
+          }
+        }
+      }
+      if (comparisons.size) notifyScopeComparisonWindows(documentName, { ...snapshot, transientState }, null, preview);
       // Broadcast also reaches scopes opened directly, without a retained opener reference.
-      if (notifyWaveDocumentSync(snapshot, { transientState })) return;
+      const broadcast = notifyWaveDocumentSync(snapshot, { transientState, comparisonPreview: preview?.id });
+      sendScopeUpdateToChildren(documentName, transientState, sourceWindow, snapshot, broadcast, preview?.id);
+    }
+
+    function sendScopeUpdateToChildren(documentName, transientState, sourceWindow, snapshot, broadcast, comparisonPreview) {
+      const refs = scopeWindowRefs.get(documentName);
       if (!refs || !refs.size) return;
       let notified = 0;
       Array.from(refs).forEach((scopeWindow) => {
@@ -20837,12 +23782,13 @@ ${lines.join('\n')}`;
           refs.delete(scopeWindow);
           return;
         }
-        if (scopeWindow === sourceWindow) return;
+        if (scopeWindow === sourceWindow || (broadcast && !scopesWithoutBroadcast.has(scopeWindow))) return;
         try {
           scopeWindow.postMessage({
             type: 'visualwavedrom-scope-import-applied',
             libraryId: currentWaveLibraryId,
             waveId: documentName,
+            comparisonPreview,
             document: snapshot,
             transientState: transientState || null
           }, '*');
@@ -20887,7 +23833,7 @@ ${lines.join('\n')}`;
         throw new Error('波形图或波形库已切换，未确认导入结果是否保存，请检查原波形图');
       }
 
-      flushPersistEditorJson({ knownValid: true });
+      flushPersistEditorJson({ knownValid: true, importedRows: true });
       flushPersistSavedTags();
 
       if (waveLibraryServerMode) {
@@ -20934,7 +23880,7 @@ ${lines.join('\n')}`;
         try { payload = await response.json(); } catch (_error) { /* handled below */ }
         if (!response.ok) throw rowImportResponseError(response, payload);
         checkWaveImportTarget(target);
-        const result = applyImportedWaveRows(payload);
+        const result = await applyImportedWaveRows(payload, { target });
         await persistImportedWaveRows(result, payload);
         rowImportSchemeBusy = false;
         if (rowImportSchemeModal) rowImportSchemeModal.hidden = true;
@@ -21388,7 +24334,7 @@ ${lines.join('\n')}`;
       });
       try {
         checkWaveImportTarget(rowImportPreviewTarget);
-        const result = applyImportedWaveRows(rowImportPreviewPayload, { createMissing: true });
+        const result = await applyImportedWaveRows(rowImportPreviewPayload, { createMissing: true, target: rowImportPreviewTarget });
         await persistImportedWaveRows(result, rowImportPreviewPayload);
         const createdMessage = result.createdCount
           ? '，其中新增 ' + result.createdCount + ' 行'
@@ -21800,11 +24746,15 @@ ${lines.join('\n')}`;
       // Several edits can replace the same tag before its debounced save completes.
       if (pendingScopeHistorySync.delete(existing) || opts.syncScopeHistory) {
         pendingScopeHistorySync.add(entry);
+        // Transfer only the exact preview that was sent for this version.
+        const draft = comparisonDraftPreviews.get(existing);
+        if (draft && draft.content === entry.content) comparisonPreviews.set(entry, draft);
       }
+      comparisonDraftPreviews.delete(existing);
       entry.deferred = false;
       if (idx >= 0) savedTags[idx] = entry;
       else savedTags.push(entry);
-      const entryMeta = getWaveDocumentMeta(entry, trimmed === editingWaveDocumentName && entry.content === editor.value);
+      const entryMeta = getWaveDocumentMeta(entry, trimmed === editingWaveDocumentName && entry.content === editor.value, opts.prepared);
       if (!entryMeta.error) {
         // Match normalizeSavedTag on redo, including the empty link list for a new chart.
         const links = entryMeta.source?.parameterTables;
@@ -21812,6 +24762,8 @@ ${lines.join('\n')}`;
         entry.titleCache = entryMeta.title || trimmed;
         entry.descriptionCache = entryMeta.description || '';
         entry.contentLength = typeof entry.content === 'string' ? entry.content.length : 0;
+        if (entry.contentLength >= JSON_LARGE_TEXT_THRESHOLD && entryMeta.source
+            && sameWaveText(entry.content, entryMeta.content)) validatedWaveWrites.set(entry, entry.content);
       }
       if (!opts.skipSort) {
         savedTags.sort((a, b) => new Date(b.savedAt) - new Date(a.savedAt));
@@ -21825,7 +24777,7 @@ ${lines.join('\n')}`;
           waveLibraryStructureRevision += 1;
         }
       }
-      persistSavedTags();
+      persistSavedTags({ liveScope: pendingScopeHistorySync.has(entry) && scopeWindowRefs.has(trimmed) });
       activeTagName = trimmed;
       if (!opts.skipListRefresh) renderSavedTagsList();
       return true;
@@ -21836,7 +24788,11 @@ ${lines.join('\n')}`;
     }
 
     function cloneWaveDocumentSnapshots(documents) {
-      return (documents || []).map((document) => Object.assign({}, document));
+      return (documents || []).map((document) => {
+        const copy = Object.assign({}, document);
+        if (nativeNumberDocuments.get(document) === copy.content) nativeNumberDocuments.set(copy, copy.content);
+        return copy;
+      });
     }
 
     function beginWaveLibraryChange() {
@@ -21901,6 +24857,9 @@ ${lines.join('\n')}`;
             return false;
           }
           const restored = to ? normalizeSavedTag(to) : null;
+          if (restored && nativeNumberDocuments.get(to) === restored.content) {
+            nativeNumberDocuments.set(restored, restored.content);
+          }
           // Undo before the delete is persisted: restore the old content, not its old revision.
           if (restored && deletedDocumentRevisions.has(name)) {
             restored.revision = deletedDocumentRevisions.get(name);
@@ -21952,6 +24911,22 @@ ${lines.join('\n')}`;
         if (changes.has(tag.name) && !tag.deferred) dirtyWaveDocumentNames.add(tag.name);
         deletedDocumentRevisions.delete(tag.name);
       });
+      // Background timing edits use library history. Reuse rows only after
+      // the normal document-conflict checks above, and only on a cache hit.
+      let timingSource;
+      const timing = snapshot.timingEdit;
+      if (timing && changes.has(timing.name)) {
+        const restored = changes.get(timing.name);
+        const previous = expectedByName.get(timing.name).content;
+        const meta = [waveDocumentMetaCache.get('saved:' + timing.name), waveDocumentMetaCache.get('editor:' + timing.name)]
+          .find(item => item?.source && sameWaveText(item.content, previous));
+        if (meta) {
+          timingSource = restoreWaveMetadata(meta.source, previous, restored.content, 'timingCheck', timing.range);
+          getWaveDocumentMeta(restored, false, { text: restored.content, source: timingSource });
+        }
+      }
+      const liveViewport = treeChanged && editingWaveDocumentName && !changes.has(editingWaveDocumentName)
+        ? captureWaveDocumentViewport(editingWaveDocumentName, true) : null;
       persistSavedTags();
       if (treeChanged) saveNavCustomTreeToStorage(snapshot.customNodes || [], snapshot.rootDocuments || []);
       rebuildNavTreeStateFromJson(editor.value);
@@ -21966,9 +24941,25 @@ ${lines.join('\n')}`;
       }
       editingWaveDocumentName = active ? active.name : null;
       activeTagName = editingWaveDocumentName;
-      if (!getSavedTagByName(selectedNavDocumentName)) selectedNavDocumentName = editingWaveDocumentName;
+      const restoreSelection = !getSavedTagByName(selectedNavDocumentName);
+      if (restoreSelection) selectedNavDocumentName = editingWaveDocumentName;
+      // Rebuilding the directory above has already reconciled its cards. A
+      // change to another document must not reparse or reset the live editor.
+      if (active && previousActive === active.name && !changes.has(active.name)
+          && !active.deferred && sameWaveText(active.content, editor.value)) {
+        if (restoreSelection) renderNavTree();
+        applyNavVisibilityToWave();
+        restoreWaveDocumentViewport(liveViewport);
+        return true;
+      }
       activateEditorHistoryContext(editingWaveDocumentName);
-      setEditorValue(active && !active.deferred ? active.content : EMPTY_WAVE_DOCUMENT_JSON, { clearCodeMirrorHistory: true });
+      // The newly restored card may already have parsed this exact revision.
+      const reactivated = active && !active.deferred && active.name !== previousActive;
+      const source = reactivated ? getWaveDocumentMeta(active, false).source
+        : timing?.name === editingWaveDocumentName ? timingSource : undefined;
+      setEditorValue(active && !active.deferred ? active.content : EMPTY_WAVE_DOCUMENT_JSON, {
+        replaceDocument: true, source
+      });
       setEditorHistoryBaseline(editor.value);
       const selection = previousActive === editingWaveDocumentName ? previousSelection
         : [snapshot.selectionStart || 0, snapshot.selectionEnd || 0];
@@ -21987,6 +24978,11 @@ ${lines.join('\n')}`;
       if (active && active.deferred) {
         editingWaveDocumentName = null;
         openWaveDocumentForEditing(active.name, { immediate: true });
+      } else if (reactivated && !previousByName.has(active.name)) {
+        focusWaveDocument(active.name, {
+          scrollIntoView: !captureWaveDocumentViewport(active.name, true),
+          revealFirstSignal: true
+        });
       }
       return true;
     }
@@ -22004,6 +25000,7 @@ ${lines.join('\n')}`;
       // Directory history must not retain old JSON for every unaffected document.
       before.savedTags = before.savedTags.filter((tag) => changedNames.has(tag.name));
       after.savedTags = after.savedTags.filter((tag) => changedNames.has(tag.name));
+      cancelWaveHistoryRead();
       waveLibraryUndoStack.push({ before, after, sequence: nextHistorySequence() });
       if (waveLibraryUndoStack.length > 20) waveLibraryUndoStack.shift();
       waveLibraryRedoStack = [];
@@ -22055,7 +25052,7 @@ ${lines.join('\n')}`;
         clearConnectionSelectionContext('delete-document');
         editingWaveDocumentName = null;
         activateEditorHistoryContext(null);
-        setEditorValue(EMPTY_WAVE_DOCUMENT_JSON, { clearCodeMirrorHistory: true });
+        setEditorValue(EMPTY_WAVE_DOCUMENT_JSON, { replaceDocument: true });
         setEditorHistoryBaseline(editor.value);
         clearSelectedGroupState();
         updateLineNumbers();
@@ -22085,7 +25082,8 @@ ${lines.join('\n')}`;
       savedTags.forEach((tag) => {
         const row = document.createElement('div');
         row.className = 'saved-tag-row';
-        row.dataset.documentName = tag.name;
+        const documentName = tag.name;
+        row.dataset.documentName = documentName;
         if (tag.name === activeTagName) row.classList.add('active');
         row.title = '打开波形图: ' + getSavedTagTitle(tag);
 
@@ -22104,11 +25102,12 @@ ${lines.join('\n')}`;
         delBtn.textContent = '删';
         delBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          deleteSavedTag(tag.name);
-          setStatus(true, '已删除波形图: ' + getSavedTagTitle(tag));
+          const title = getSavedTagTitle(getSavedTagByName(documentName));
+          deleteSavedTag(documentName);
+          setStatus(true, '已删除波形图: ' + title);
         });
 
-        row.addEventListener('click', () => requestLoadTag(tag.name));
+        row.addEventListener('click', () => requestLoadTag(documentName));
 
         row.appendChild(nameEl);
         row.appendChild(metaEl);
@@ -22170,7 +25169,9 @@ ${lines.join('\n')}`;
       if (!name) return true;
       if (!commitJsonWindowEdits('before-document-switch')) return false;
       checkpointDirectJsonEdit('before-document-switch');
-      compactPendingEditorHistory(editor.value);
+      // Undo/redo selects the applicable stack below, then verifies the exact
+      // source against that record. Do not force a whole-chart scan up front.
+      if (!forHistory || pendingEditorHistoryEntry) compactPendingEditorHistory(editor.value);
       const documentEntry = getSavedTagByName(name);
       if (!documentEntry || currentStateMatchesTag(documentEntry)) return true;
       if (hasInvalidWaveDraft(documentEntry)) {
@@ -22181,7 +25182,8 @@ ${lines.join('\n')}`;
       }
       const saved = upsertSavedTag(name, getCurrentStateSnapshot(), {
         skipListRefresh: true,
-        skipSort: true
+        skipSort: true,
+        syncScopeHistory: scopeWindowRefs.has(name) && documentEntry.content !== editor.value
       });
       if (saved) {
         vwdDebugLog('wave-library', { phase: 'auto-save-before-switch', documentName: name });
@@ -22193,21 +25195,37 @@ ${lines.join('\n')}`;
       const name = editingWaveDocumentName;
       const documentEntry = name && getSavedTagByName(name);
       if (!documentEntry || currentStateMatchesTag(documentEntry) || hasInvalidWaveDraft(documentEntry)) return;
-      upsertSavedTag(name, getCurrentStateSnapshot(), { skipListRefresh: true });
+      upsertSavedTag(name, getCurrentStateSnapshot(), {
+        skipListRefresh: true,
+        syncScopeHistory: scopeWindowRefs.has(name) && documentEntry.content !== editor.value
+      });
       vwdDebugLog('wave-library', { phase: 'auto-save-on-exit', documentName: name });
     }
 
-    function cancelPendingWaveDocumentOpen() {
+    function cancelPendingWaveDocumentOpen(nextName) {
       waveDocumentOpenSequence += 1;
+      const name = pendingWaveActivation?.name;
+      pendingWaveActivation = null;
+      const job = name && name !== nextName && waveDocumentLoadPromises.get(name);
+      if (job?.openOnly) {
+        // Invalidate first so neither a late response nor an aborted read can install the full document.
+        waveDocumentLoadPromises.delete(name);
+        job.controller?.abort();
+        const entry = waveLibraryCardCache.get(name);
+        if (entry?.card.isConnected) queueWaveLibraryPreview(entry, getSavedTagByName(name), false);
+      }
       if (pendingWaveDocumentOpenRaf !== null) {
         cancelAnimationFrame(pendingWaveDocumentOpenRaf);
         pendingWaveDocumentOpenRaf = null;
       }
     }
 
+    function suspendedWaveFrame() {
+      return suspendedWaveEditor?.weakFrame ? suspendedWaveEditor.weakFrame.deref() : suspendedWaveEditor;
+    }
+
     function discardSuspendedWaveEditor() {
-      if (!suspendedWaveEditor) return;
-      suspendedWaveEditor.fragment.replaceChildren();
+      suspendedWaveFrame()?.fragment.replaceChildren();
       suspendedWaveEditor = null;
     }
 
@@ -22237,7 +25255,7 @@ ${lines.join('\n')}`;
     }
 
     function takeSuspendedWaveEditor(name) {
-      const cached = suspendedWaveEditor;
+      const cached = suspendedWaveFrame();
       if (!cached || cached.name !== name) return null;
       const tag = getSavedTagByName(name);
       const entry = waveLibraryCardCache.get(name);
@@ -22261,17 +25279,28 @@ ${lines.join('\n')}`;
       const text = lastRenderedWaveText;
       const tag = getSavedTagByName(editingWaveDocumentName);
       const entry = waveLibraryCardCache.get(editingWaveDocumentName);
-      if (!svg || !tag || !entry || !jsonDocumentSource || !waveInteractionContext
+      const current = bigWaveViewportState.window;
+      if (tag && current && (current.start > 0 || current.focusColumn != null) && bigWaveViewportState.documentKey === tag.name) {
+        bigWaveBookmarks.set(tag, {
+          start: current.start, pageSize: current.pageSize, focusColumn: current.focusColumn,
+          hostWidth: current.hostWidth, pageWidth: current.pageWidth,
+          atEnd: current.start > 0 && current.start === current.maxStart
+        });
+      } else if (tag) {
+        bigWaveBookmarks.delete(tag);
+      }
+      const weakOnly = text?.length > 32 * 1024 * 1024;
+      if (!svg || !tag || !entry?.card.isConnected || !jsonDocumentSource || !waveInteractionContext
           || waveInteractionContext.revision !== waveInteractionRevision
           || lastRenderedParameterRevision !== window.VisualWaveDromParameters.getRevision()
-          || text !== tag.content || text !== editor.value || text.length > 32 * 1024 * 1024
+          || text !== tag.content || text !== editor.value || (weakOnly && typeof WeakRef !== 'function')
           || svg.querySelectorAll('*').length > 48000) return;
       const rows = svg.__vwdRowRenderState;
       if (rows?.frame) { cancelAnimationFrame(rows.frame); rows.frame = 0; }
       const fragment = document.createDocumentFragment();
       fragment.append(...Array.from(waveContainer.childNodes));
       const { enabled, documentKey, fullSource, metrics, window: windowMeta, start, size } = bigWaveViewportState;
-      suspendedWaveEditor = {
+      const frame = {
         name: tag.name, libraryId: currentWaveLibraryId, text, fragment,
         frozen: frozen?.svg === svg ? frozen : null,
         width: entry.previewScroller.clientWidth, layout: waveEditorLayoutKey(),
@@ -22280,6 +25309,11 @@ ${lines.join('\n')}`;
         shape: lastRenderedWaveShape, rowWindow: { ...activeWaveRowWindow },
         viewport: { enabled, documentKey, fullSource, metrics, window: windowMeta, start, size }
       };
+      // Large parsed sources may outsize the original JSON. Reuse only if the
+      // browser has not reclaimed them; the saved tag remains authoritative.
+      suspendedWaveEditor = weakOnly
+        ? { name: tag.name, libraryId: currentWaveLibraryId, weakFrame: new WeakRef(frame) }
+        : frame;
       // The parked SVG owns its mutable ranges, even if the next document has identical text.
       waveInteractionContext = null;
       clearWaveSourceMaps();
@@ -22287,7 +25321,7 @@ ${lines.join('\n')}`;
 
     function restoreSuspendedWaveEditor(cached) {
       cancelBigWaveScrollFrame();
-      Object.assign(bigWaveViewportState, cached.viewport, { pendingStart: -1, pendingReason: '' });
+      Object.assign(bigWaveViewportState, cached.viewport, { wheelStart: null, pendingStart: -1, pendingReason: '' });
       Object.assign(activeWaveRowWindow, cached.rowWindow);
       signalSourceMapCacheText = cached.text;
       signalSourceMapCache = cached.context.sourceMap;
@@ -22298,10 +25332,13 @@ ${lines.join('\n')}`;
       lastRenderedParameterRevision = cached.parameterRevision;
       lastRenderedWaveSource = cached.fullSource;
       lastRenderedWaveShape = cached.shape;
+      prepareCompactEdit(cached.text, cached.shape);
+      if (cached.viewport.enabled) applyBigWaveLayout(getBigWaveHost());
       waveContainer.replaceChildren(cached.fragment);
       const svg = waveContainer.querySelector('svg');
       delete svg.__vwdCullingGeometry;
-      restoreWaveSelection(getWaveLaneGroups(svg), signalSourceMapCache);
+      // A parked SVG may still contain selection marks from its last edit.
+      restoreWaveSelection(getWaveLaneGroups(svg), signalSourceMapCache, true);
       refreshGroupSelection(svg, groupSourceMapCache);
       highlightSelectedEdgeInSvg();
       syncHscaleInputFromJson(cached.text, cached.source);
@@ -22317,7 +25354,6 @@ ${lines.join('\n')}`;
 
     function prepareWaveDocumentSwitch() {
       commitOpenTextEditors('before-wave-document-switch');
-      clearConnectionSelectionContext('wave-document-switch');
       return saveCurrentWaveDocumentBeforeSwitch();
     }
 
@@ -22327,7 +25363,7 @@ ${lines.join('\n')}`;
       focusWaveDocument(editingWaveDocumentName, { scrollIntoView: false });
     }
 
-    function activateWaveDocumentForEditing(name, previousName, startedAt, delayed = true) {
+    function activateWaveDocumentForEditing(name, previousName, startedAt, delayed = true, preparedMirror, frame, scrollOnOpen) {
       const tag = getSavedTagByName(name);
       if (!tag) return false;
       // The old editor remains live while the new document loads or awaits a frame.
@@ -22338,16 +25374,40 @@ ${lines.join('\n')}`;
           return false;
         }
       }
-      // Capture at activation time so a pending load cannot undo the user's scrolling.
-      const viewport = captureWaveDocumentViewport(name);
+      // Only discard the old selection after the switch has been accepted.
+      // Keep the copied payload available for pasting into the next diagram.
+      clearSourcePickState('wave-document-switch');
+      waveSelectionDrag?.interrupt();
+      waveDataFillDrag?.cancel();
+      waveClassGesture?.cancel();
+      waveClassLastClick = null;
+      if (selectedSignalIndex >= 0) setSelectedSignal(-1, -1);
+      setWaveClipboardShortcutActive(false, 'wave-document-switch');
       cancelPendingWaveRenderWork();
       const cached = takeSuspendedWaveEditor(name);
-      const card = viewport?.entry.card;
+      const card = waveLibraryCardCache.get(name)?.card;
       const minHeight = card?.style.minHeight;
+      let viewport;
+      // A tall editor above the target shrinks to a short preview. Hold its
+      // place until the new SVG has measured the same visible rows we drew.
+      const previousCard = waveContainer.closest('.wave-document-card');
+      const previousMinHeight = previousCard?.style.minHeight;
       try {
+        if (scrollOnOpen && card?.isConnected) {
+          // The last placeholder is shorter than the editor. Allow the
+          // requested header to reach the top before measuring visible rows.
+          card.style.minHeight = wavePanel.clientHeight + 'px';
+          adjustWavePanelForLayout(waveDocumentJumpDistance(card, wavePanel.getBoundingClientRect()));
+        }
+        const targetViewport = captureWaveDocumentViewport(name);
+        // If the user moved away during loading, anchor the visible card,
+        // not the offscreen target below a shrinking editor.
+        viewport = targetViewport?.top >= wavePanel.clientHeight
+          ? captureWaveLibraryViewport() || targetViewport : targetViewport;
         // Keep the scroll range stable while the preview is replaced by an empty editor.
         // Otherwise a layout read can clamp scrollTop before the SVG goes back in.
-        if (card) card.style.minHeight = viewport.height + 'px';
+        if (previousCard) previousCard.style.minHeight = previousCard.getBoundingClientRect().height + 'px';
+        if (targetViewport) card.style.minHeight = targetViewport.height + 'px';
         const frozen = waveContainer.querySelector('svg')?.__vwdFrozenLabelController;
         snapshotActiveWavePreview(name);
         suspendActiveWaveEditor(frozen);
@@ -22357,8 +25417,13 @@ ${lines.join('\n')}`;
         activeTagName = name;
         const targetEntry = waveLibraryCardCache.get(name);
         if (!targetEntry || !targetEntry.card.isConnected) renderWaveLibrary();
-        loadSavedTag(name, { mount: true, previousName, cached });
+        loadSavedTag(name, { mount: true, previousName, cached, preparedMirror, frame });
+        // The old document was still active when its directory left the page.
+        // Only now is it safe to release the previous editor's read-only data.
+        const previous = waveLibraryCardCache.get(previousName);
+        if (previous && !previous.card.isConnected) releaseWaveDocumentPreview(previous, 'directory-change');
       } finally {
+        if (previousCard) previousCard.style.minHeight = previousMinHeight;
         if (card) card.style.minHeight = minHeight;
         restoreWaveDocumentViewport(viewport);
       }
@@ -22391,6 +25456,7 @@ ${lines.join('\n')}`;
         }
         job.cancelPreview = () => {
           if (isCurrent()) waveDocumentLoadPromises.delete(entry.documentName);
+          job.controller?.abort();
           finish(null);
         };
         worker.onmessage = event => finish(event.data);
@@ -22411,9 +25477,156 @@ ${lines.join('\n')}`;
       return result || request();
     }
 
-    function ensureWaveDocumentLoaded(name, previewOnly = false) {
+    async function prepareLargeWaveLabels(text, source, ends, rows, isCurrent, pauseIfBusy) {
+      if (!ends.size || rows.some(row => Array.isArray(row.children))
+          || hasSmallWaveLabels(text, rows)) return;
+      const index = { cleanText: false };
+      const api = getBigWaveApi();
+      let literal = true, exactMetadata = false, exactSize = 0;
+      let exactRows;
+      // Split only at whole row objects. The gaps include group names, the
+      // document header and trailing options; numbers there need protection too.
+      function inspect(part) {
+        if (!index.cleanText && unsafeWaveLabelText.test(part)) index.cleanText = true;
+        if (literal && (part.includes('{', part[0] === '{' ? 1 : 0) || /\\u007[bB]/.test(part))) literal = false;
+        return mayContainExactNumbers(part) && window.VisualWaveDromJsonBigData.hasExactNumberToken(part);
+      }
+      let previous = 0, row = 0;
+      for (const [start, end] of ends) {
+        if (inspect(text.slice(previous, start))) exactMetadata = true;
+        const raw = text.slice(start, end);
+        const signal = rows[row++];
+        api?.prepareDataLines?.(signal, raw);
+        if (inspect(raw)) {
+          exactSize += raw.length;
+          exactRows ??= new Map();
+          exactRows.set(signal, start);
+          index.numbers ??= new Map();
+          index.samples ??= new Map();
+          indexRowNumbers(index, text, { start, end, signal });
+        }
+        previous = end;
+        const pause = pauseIfBusy();
+        if (pause) {
+          await pause;
+          if (!isCurrent()) return;
+        }
+      }
+      if (inspect(text.slice(previous))) exactMetadata = true;
+      if (!exactMetadata && !exactRows) {
+        jsonWindowProjections.set(source, { text, source, codec: JSON, literal });
+      } else if (!exactMetadata && !index.cleanText && exactSize < text.length / 2) {
+        // Metadata, possible NUL marker collisions, and dense numeric data
+        // still need the whole-document codec.
+        indexedWaveRows.get(source).exactRows = exactRows;
+      }
+      waveRenderLabelIndexes.set(source, { text, index });
+    }
+
+    async function parseLargeWaveRows(text, isCurrent) {
+      // Walk group brackets separately so even a single large group can
+      // yield between rows. JSON.parse still handles each complete value.
+      const start = findTopLevelPropertyStart(text, 'signal')?.valueStart;
+      if (text[start] !== '[') return null;
+      const rows = [];
+      const lists = [rows];
+      const ends = new Map();
+      const rowObjects = [];
+      const space = /[ \t\r\n]*/y;
+      const skip = pos => {
+        space.lastIndex = pos;
+        space.test(text);
+        return space.lastIndex;
+      };
+      // Share the budget across parsing and label indexing. Back-to-back
+      // message tasks can starve paints, but waiting on every frame slows loading.
+      const sliceMs = 9;
+      let deadline = performance.now() + sliceMs, batches = 0;
+      const pauseIfBusy = () => {
+        if (performance.now() < deadline) return null;
+        const pause = ++batches % 2 ? yieldBrowserTask() : yieldBrowserPaint();
+        return pause.then(() => { deadline = performance.now() + sliceMs; });
+      };
+      let pos = skip(start + 1);
+      try {
+        while (lists.length) {
+          const list = lists[lists.length - 1];
+          if (text[pos] === ']') {
+            lists.pop();
+            pos = skip(pos + 1);
+            continue;
+          }
+          if (list.length) {
+            if (text[pos] !== ',') return null;
+            pos = skip(pos + 1);
+          }
+          if (text[pos] === '[') {
+            const group = [];
+            list.push(group);
+            lists.push(group);
+            pos = skip(pos + 1);
+          } else {
+            const row = text[pos] === '{';
+            const label = lists.length > 1 && !list.length && /["0-9-]/.test(text[pos]);
+            if (!row && !label) return null;
+            // Most rows contain only arrays and scalars. Let JSON.parse
+            // validate the first plausible end instead of scanning every label.
+            let end = row ? text.indexOf('}', pos + 1) + 1 : 0;
+            let value;
+            if (end) {
+              const next = text[skip(end)];
+              if ((next === ',' || next === ']') && !text.slice(pos + 1, end).includes('{')) {
+                try { value = JSON.parse(text.slice(pos, end)); }
+                catch (error) {
+                  // The brace may be nested or inside a quoted label.
+                  if (!(error instanceof SyntaxError)) throw error;
+                }
+              }
+            }
+            if (value === undefined) {
+              end = findJsonValueEnd(text, pos);
+              value = JSON.parse(text.slice(pos, end));
+            }
+            list.push(value);
+            if (row) {
+              ends.set(pos, end);
+              rowObjects.push(value);
+            }
+            pos = skip(end);
+          }
+          const pause = pauseIfBusy();
+          if (pause) {
+            await pause;
+            if (!isCurrent()) return null;
+          }
+        }
+        // Validate the enclosing document and keep last-key-wins semantics.
+        if (findTopLevelPropertyStart(text, 'signal', pos)) return null;
+        const source = JSON.parse(text.slice(0, start) + '[]' + text.slice(pos));
+        if (!Array.isArray(source?.signal)) return null;
+        source.signal = rows;
+        indexedWaveRows.set(source, { text, ends });
+        await prepareLargeWaveLabels(text, source, ends, rowObjects, isCurrent, pauseIfBusy);
+        return isCurrent() ? source : null;
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // Let the regular parser report offsets in the original document.
+        return null;
+      }
+    }
+
+    async function parseOpenedWaveRows(tag, isCurrent) {
+      // Normalizing streamed text can flatten tens of MB. Let the browser
+      // paint before parsing and indexing, then recheck the active request.
+      await yieldBrowserPaint();
+      return tag?.content && isCurrent() ? parseLargeWaveRows(tag.content, isCurrent) : null;
+    }
+
+    function ensureWaveDocumentLoaded(name, purpose = 'use') {
+      const previewOnly = purpose === 'preview';
       const tag = getSavedTagByName(name);
       if (!previewOnly) previewDocumentSummaries.delete(tag);
+      if (purpose === 'use') openedDocumentSummaries.delete(tag);
       if (!tag || !tag.deferred) return Promise.resolve(tag);
       if (!currentWaveLibraryId) return Promise.resolve(null);
       if (!waveLibraryServerMode && (!browserWaveLibraryReady || !browserWaveLibraryStore)) {
@@ -22424,22 +25637,32 @@ ${lines.join('\n')}`;
         // A compact preview has no editable JSON. An explicit open always wins.
         pending.cancelPreview();
       } else if (pending) {
-        if (!previewOnly) pending.previewOnly = false;
+        // A copy, delete, export or other reader can share a navigation request.
+        if (!previewOnly) {
+          pending.openOnly = purpose === 'open' && (pending.openOnly || pending.previewOnly);
+          pending.previewOnly = false;
+        }
         return pending.promise;
       }
-      const job = { previewOnly, promise: null };
+      const job = { previewOnly, openOnly: purpose === 'open', promise: null };
       const libraryId = currentWaveLibraryId;
       const isCurrentLoad = () => libraryId === currentWaveLibraryId && waveDocumentLoadPromises.get(name) === job;
       const url = '/api/wave-document?' + new URLSearchParams({ libraryId, waveId: name });
       const request = () => waveLibraryServerMode
-        ? readWaveLibraryJson(url, 'document', { documentName: name, isCurrent: isCurrentLoad })
+        ? readWaveLibraryJson(url, 'document', { documentName: name, isCurrent: isCurrentLoad, loadJob: job })
         : Promise.resolve().then(() => ({ document: browserWaveLibraryStore.readDocument(name) }));
       const previewEntry = previewOnly && canCompactWavePreview(tag) && waveLibraryCardCache.get(name);
       const responsePromise = previewEntry
         ? readCompactWavePreview(previewEntry, job, request, isCurrentLoad, url) : request();
       job.promise = responsePromise
-        .then((response) => {
+        .then(async (response) => {
           if (!isCurrentLoad()) return null;
+          let prepared, parsedSource;
+          if (job.openOnly && response?.document?.content?.length >= WAVE_PREVIEW_COMPACT_CHARS) {
+            prepared = normalizeSavedTag(response.document);
+            parsedSource = await parseOpenedWaveRows(prepared, isCurrentLoad);
+            if (!isCurrentLoad()) return null;
+          }
           const current = getSavedTagByName(name);
           if (!current || !current.deferred) return current || null;
           if (job.previewOnly) {
@@ -22462,7 +25685,7 @@ ${lines.join('\n')}`;
             refreshWaveDocumentCard(name);
             return tag;
           }
-          const loaded = normalizeSavedTag(response.document);
+          const loaded = prepared || normalizeSavedTag(response.document);
           if (!loaded || loaded.deferred || loaded.name !== name || current.revision > loaded.revision) {
             throw new Error('波形内容不完整或版本已过期');
           }
@@ -22476,8 +25699,14 @@ ${lines.join('\n')}`;
           if (job.previewOnly && current.revision === loaded.revision) {
             previewDocumentSummaries.set(loaded, current);
           }
+          if ((job.openOnly || job.previewOnly) && current.revision === loaded.revision
+              && loaded.content.length >= WAVE_PREVIEW_WORKER_PARSE_THRESHOLD) {
+            openedDocumentSummaries.set(loaded, current);
+          }
+          if (bigWaveBookmarks.has(current)) bigWaveBookmarks.set(loaded, bigWaveBookmarks.get(current));
           savedTags[findSavedTagIndex(name)] = loaded;
           savedTagByName.set(name, loaded);
+          if (parsedSource) getWaveDocumentMeta(loaded, false, { source: parsedSource, text: loaded.content });
           refreshWaveDocumentTitle(name, true);
           refreshWaveDocumentCard(name);
           if (!job.previewOnly) persistSavedTags();
@@ -22515,18 +25744,108 @@ ${lines.join('\n')}`;
         .finally(() => {
           if (waveDocumentLoadPromises.get(name) === job) waveDocumentLoadPromises.delete(name);
         });
+      // Give an explicit large open first use of the disk. A slow or retrying
+      // request must not indefinitely block previews elsewhere in the list.
+      if (job.openOnly && canCompactWavePreview(tag)) {
+        job.previewWait = new Promise(resolve => {
+          const resume = () => {
+            clearTimeout(timer);
+            job.previewWait = null;
+            resolve();
+          };
+          const timer = setTimeout(resume, WAVE_PREVIEW_OPEN_GRACE_MS);
+          job.promise.then(resume, resume);
+        });
+      }
       waveDocumentLoadPromises.set(name, job);
       return job.promise;
     }
 
-    function scheduleWaveDocumentActivation(name, previousName, startedAt) {
+    async function prepareWaveDocumentFrame(name, text, sequence) {
+      const entry = waveLibraryCardCache.get(name);
+      if (!entry?.card.isConnected || suspendedWaveFrame()?.name === name || !wavePreviewSkin) return;
+      const large = text.length >= WAVE_PREVIEW_COMPACT_CHARS;
+      if (large) await yieldBrowserPaint();
+      if (sequence !== waveDocumentOpenSequence) return;
+      const tag = getSavedTagByName(name);
+      if (tag?.content !== text) return;
+      // The preview can retain its title after the full parse was evicted.
+      // Rebuild on demand before activation without extending cache lifetime.
+      const started = performance.now();
+      let meta = getWaveDocumentMeta(tag, false, { cacheOnly: true });
+      const current = () => sequence === waveDocumentOpenSequence && entry.card.isConnected
+        && getSavedTagByName(name) === tag && tag.content === text;
+      if (!meta) {
+        const source = await parseLargeWaveRows(text, current);
+        if (!current()) return;
+        meta = getWaveDocumentMeta(tag, false, { text, source });
+      }
+      if (!meta.renderSource) return;
+      const metrics = getBigWaveApi()?.measureSource(meta.source);
+      if (!metrics) return;
+      if (performance.now() - started >= 8) await yieldBrowserPaint();
+      if (sequence !== waveDocumentOpenSequence || !entry.card.isConnected
+          || meta.parameterRevision !== window.VisualWaveDromParameters.getRevision()) return;
+      const frame = planImportFrame(meta.source, text, metrics,
+        { name, canvas: entry.canvas, renderSource: meta.renderSource });
+      if (!frame) return;
+      drawImportFrame(frame, entry.previewHost, pendingWaveActivation?.scrollOnOpen && entry.card);
+      if (!frame.svg) return;
+      if (large) await yieldBrowserPaint();
+      else await yieldBrowserTask();
+      if (!current()) return;
+      await layoutImportFrame(frame, current);
+      if (!current()) return;
+      frame.meta = meta;
+      return frame;
+    }
+
+    function prepareNativeEditorMirror(name, text) {
+      // Reuse only a detached value for this exact document. The weak reference
+      // lets the browser reclaim the native copy independently of the SVG.
+      const parked = suspendedWaveFrame();
+      if (parked && parked.name === name && parked.libraryId === currentWaveLibraryId && parked.text === text) {
+        const previous = parked.mirrorAttribute?.deref();
+        if (previous && !previous.ownerElement) return { text, attribute: previous };
+      }
+      const attribute = document.createAttribute('value');
+      attribute.value = text;
+      // Firefox defers converting a standalone Attr until it gets an owner.
+      const owner = document.createElement('input');
+      owner.type = 'hidden';
+      owner.setAttributeNode(attribute);
+      owner.removeAttributeNode(attribute);
+      return { text, attribute };
+    }
+
+    function scheduleWaveDocumentActivation(name, activate) {
       const sequence = waveDocumentOpenSequence;
-      pendingWaveDocumentOpenRaf = requestAnimationFrame(() => {
+      pendingWaveDocumentOpenRaf = requestAnimationFrame(async () => {
         if (sequence !== waveDocumentOpenSequence) return;
+        pendingWaveDocumentOpenRaf = null;
+        let preparedMirror;
+        let frame;
+        const length = getSavedTagByName(name)?.content?.length;
+        if (editor.type === 'hidden' && length >= JSON_LARGE_TEXT_THRESHOLD) {
+          // A native value attribute can take a frame to build. Prepare it
+          // after the current paint, without touching the active document.
+          if (length >= WAVE_PREVIEW_COMPACT_CHARS) await yieldBrowserTask();
+          if (sequence !== waveDocumentOpenSequence) return;
+          const text = getSavedTagByName(name)?.content;
+          if (text) {
+            preparedMirror = prepareNativeEditorMirror(name, text);
+            try {
+              frame = await prepareWaveDocumentFrame(name, text, sequence);
+            } catch (error) {
+              vwdDebugLog('performance', { phase: 'open-frame-fallback', message: String(error) });
+            }
+            if (sequence !== waveDocumentOpenSequence) return;
+          }
+        }
         pendingWaveDocumentOpenRaf = requestAnimationFrame(() => {
           pendingWaveDocumentOpenRaf = null;
           if (sequence !== waveDocumentOpenSequence) return;
-          activateWaveDocumentForEditing(name, previousName, startedAt);
+          activate(preparedMirror, frame);
         });
       });
     }
@@ -22542,7 +25861,7 @@ ${lines.join('\n')}`;
       const startedAt = window.performance && typeof window.performance.now === 'function'
         ? window.performance.now()
         : Date.now();
-      cancelPendingWaveDocumentOpen();
+      cancelPendingWaveDocumentOpen(name);
       exitWavePaintMode('switch-wave-document');
       if (editingWaveDocumentName === name) {
         selectNavDocumentInTree(name);
@@ -22552,8 +25871,18 @@ ${lines.join('\n')}`;
       if (!prepareWaveDocumentSwitch()) return;
       const previousName = editingWaveDocumentName;
       selectNavDocumentInTree(name);
-      focusWaveDocument(name, opts);
       const requestedTag = getSavedTagByName(name);
+      const target = waveLibraryCardCache.get(name);
+      // Scrolling to a short, unloaded card at the end of the list would
+      // paint the old diagram's entire tail and pin the new one at the bottom.
+      let scrollOnOpen = false;
+      if (opts.scrollIntoView !== false && requestedTag?.contentLength >= WAVE_PREVIEW_COMPACT_CHARS
+          && target?.card.isConnected && target.renderedContent === null) {
+        const top = target.card.getBoundingClientRect().top - wavePanel.getBoundingClientRect().top;
+        scrollOnOpen = top >= wavePanel.clientHeight
+          && top + wavePanel.scrollTop > wavePanel.scrollHeight - wavePanel.clientHeight;
+      }
+      focusWaveDocument(name, scrollOnOpen ? { ...opts, scrollIntoView: false } : opts);
       previewDocumentSummaries.delete(requestedTag);
       setStatus(true, '正在打开波形图: ' + getSavedTagTitle(requestedTag || { name: name, content: '{}' }));
       vwdDebugLog('performance', {
@@ -22563,19 +25892,38 @@ ${lines.join('\n')}`;
       });
       const sequence = waveDocumentOpenSequence;
       const deferred = !!requestedTag?.deferred;
-      const activate = () => {
+      const request = { name, afterOpen: null, scrollOnOpen, initialTop: scrollOnOpen ? wavePanel.scrollTop : null };
+      pendingWaveActivation = request;
+      const activate = (preparedMirror, frame) => {
         if (sequence !== waveDocumentOpenSequence) return;
-        if (opts.immediate) activateWaveDocumentForEditing(name, previousName, startedAt, deferred);
-        else scheduleWaveDocumentActivation(name, previousName, startedAt);
+        pendingWaveActivation = null;
+        if (Number.isFinite(request.heldTop)) {
+          const viewport = captureWaveDocumentViewport(name);
+          if (viewport) adjustWavePanelForLayout(viewport.top - request.heldTop);
+        }
+        const opened = activateWaveDocumentForEditing(name, previousName, startedAt,
+          deferred || !opts.immediate, preparedMirror, frame,
+          request.scrollOnOpen && Math.abs(wavePanel.scrollTop - request.initialTop) <= 0.5);
+        if (opened && sequence === waveDocumentOpenSequence && editingWaveDocumentName === name) {
+          request.afterOpen?.();
+        }
+      };
+      const ready = () => {
+        if (sequence !== waveDocumentOpenSequence) return;
+        if (opts.immediate) activate();
+        else scheduleWaveDocumentActivation(name, activate);
       };
       if (deferred) {
-        ensureWaveDocumentLoaded(name).then((loaded) => {
-          if (loaded) activate();
-          else if (sequence === waveDocumentOpenSequence) restoreActiveWaveDocumentFocus();
+        ensureWaveDocumentLoaded(name, 'open').then((loaded) => {
+          if (loaded) ready();
+          else if (sequence === waveDocumentOpenSequence) {
+            pendingWaveActivation = null;
+            restoreActiveWaveDocumentFocus();
+          }
         });
         return;
       }
-      activate();
+      ready();
     }
 
     function loadSavedTag(name, options) {
@@ -22583,7 +25931,7 @@ ${lines.join('\n')}`;
       if (!tag) return;
       previewDocumentSummaries.delete(tag);
       const opts = options || {};
-      const meta = opts.cached ? { source: opts.cached.source, error: null } : getWaveDocumentMeta(tag, false);
+      const meta = opts.cached ? { source: opts.cached.source, error: null } : getWaveDocumentMeta(tag, false, opts.parsed || opts.frame);
       const metrics = opts.cached ? opts.cached.metrics
         : meta.source && getBigWaveApi() ? getBigWaveApi().measureSource(meta.source) : null;
 
@@ -22592,7 +25940,15 @@ ${lines.join('\n')}`;
       undoBurstCaptured = false;
       flushUndoDebounce();
 
-      setEditorValue(tag.content, { clearCodeMirrorHistory: true, source: meta.source, metrics });
+      // When leaving a large chart for a small one, replace rather than
+      // mutate its native attribute so the previous editor can reuse it.
+      let preparedMirror = opts.preparedMirror;
+      if (!preparedMirror && opts.mount && editor.type === 'hidden'
+          && suspendedWaveFrame()?.text.length >= WAVE_PREVIEW_COMPACT_CHARS) {
+        preparedMirror = prepareNativeEditorMirror(name, tag.content);
+      }
+      setEditorValue(tag.content, { replaceDocument: true, normalized: !!opts.cached,
+        source: meta.source, metrics, preparedMirror, reconcileRows: !opts.mount });
       setEditorHistoryBaseline(tag.content);
       setEditorSelection(0, 0, false);
       clearSelectedGroupState();
@@ -22604,7 +25960,7 @@ ${lines.join('\n')}`;
       }
       if (opts.cached) restoreSuspendedWaveEditor(opts.cached);
       else renderWaveform(tag.content, { text: tag.content, ok: !meta.error, source: meta.source,
-        metrics, error: meta.error && meta.error.message });
+        metrics, importFrame: opts.frame, syncedRows: opts.syncedRows, error: meta.error && meta.error.message });
       debouncedPersistEditorJson();
 
       if (!singleWaveViewActive && (tag.waveEditMode === 'modify' || tag.waveEditMode === 'insert')) {
@@ -22626,19 +25982,16 @@ ${lines.join('\n')}`;
       renderSavedTagsList();
     }
 
-    function copyTextWithFallback(text) {
-      const execCopy = () => new Promise((resolve, reject) => {
-        try {
-          copyTextWithExecCommand(text);
-          resolve();
-        } catch (e) {
-          reject(e);
+    async function copyTextWithFallback(text, isCurrent) {
+      try {
+        if (typeof navigator.clipboard?.writeText === 'function') {
+          await navigator.clipboard.writeText(text);
+          return;
         }
-      });
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        return navigator.clipboard.writeText(text).catch(() => execCopy());
+      } catch (error) {
+        if (isCurrent && !isCurrent()) throw error;
       }
-      return execCopy();
+      copyTextWithExecCommand(text);
     }
 
     function copyTextWithExecCommand(text) {
@@ -22672,8 +26025,24 @@ ${lines.join('\n')}`;
         + '.json';
     }
 
-    function exportWaveJson() {
-      if (!prepareWaveViewDraft(editingWaveDocumentName, 'export-json')) return;
+    async function exportWaveJson() {
+      const documentName = editingWaveDocumentName;
+      const pending = pendingHistoryForWave(documentName);
+      if (pending) {
+        const button = document.getElementById('btn-export-json');
+        button.disabled = true;
+        setStatus(true, '正在等待撤销或重做完成，再导出 JSON…');
+        try {
+          await requireRestoredWave(pending);
+        } catch (error) {
+          setStatus(false, '已停止导出 JSON：' + error.message);
+          return;
+        } finally {
+          button.disabled = false;
+        }
+        if (documentName !== editingWaveDocumentName) return;
+      }
+      if (!prepareWaveViewDraft(documentName, 'export-json')) return;
       // Re-serializing through Number would round wide bus values and decimals.
       const text = editor.value;
       const blob = new Blob([text, text.endsWith('\n') ? '' : '\n'], { type: 'application/json;charset=utf-8' });
@@ -22694,13 +26063,13 @@ ${lines.join('\n')}`;
         && window.WaveSkin;
     }
 
-    function alignWaveDataToCycleGrid(container, source, repeated) {
+    function alignWaveDataToCycleGrid(container, source, repeated, prepared) {
       const geometry = window.VisualWaveDromWaveGeometry;
       if (!geometry || typeof geometry.alignDataTransitions !== 'function' || !container) return null;
       const svg = container.localName === 'svg' ? container : container.querySelector('svg');
       if (!svg) return null;
       const result = geometry.alignDataTransitions(svg, source,
-        repeated?.size ? () => fillRepeatedWaveRows(svg, repeated) : null);
+        repeated?.size ? () => fillRepeatedWaveRows(svg, repeated) : null, prepared);
       // Active edges are styled by their editing handlers.
       if (!waveContainer.contains(svg)) forEachRenderedEdge(svg, source);
       return result;
@@ -22849,7 +26218,9 @@ ${lines.join('\n')}`;
         scheduledRenderCallbacks = null;
         if (text == null) return;
         vwdMark('scheduleRenderWaveform:run');
-        const ok = renderWaveform(text, analysisResult);
+        // Typing or blur can commit a newer draft after analysis but before
+        // paint. Never associate the old parse with the new editor value.
+        const ok = text === editor.value && renderWaveform(text, analysisResult);
         if (callbacks) {
           callbacks.forEach((cb) => {
             try { cb(ok); } catch (e) { /* ignore */ }
@@ -22864,8 +26235,11 @@ ${lines.join('\n')}`;
       const descriptionScroller = canvas
         ? canvas.querySelector('.wave-document-description-scroll')
         : null;
+      // A short chart may end above the middle of a tall viewport. Anchoring
+      // the following card would scroll past all newly imported rows.
+      const activeViewport = editingWaveDocumentName && captureWaveDocumentViewport(editingWaveDocumentName, true);
       return {
-        viewport: captureWaveLibraryViewport(),
+        viewport: activeViewport || captureWaveLibraryViewport(),
         canvas,
         previewScroller,
         previewScrollLeft: previewScroller ? previewScroller.scrollLeft : 0,
@@ -22925,7 +26299,8 @@ ${lines.join('\n')}`;
         && preparedAnalysis.source === jsonDocumentSource && lastRenderedWaveSource
         && lastRenderedParameterRevision === parameterRevision
         && lastRenderedWaveShape?.document === activeDocument && lastRenderedWaveShape?.library === activeLibrary;
-      if (lastRenderedWaveText === jsonText && lastRenderedParameterRevision === parameterRevision
+      if (!viewportOnly) waveSelectionDrag?.interrupt();
+      if (sameWaveText(lastRenderedWaveText, jsonText) && lastRenderedParameterRevision === parameterRevision
           && waveContainer.querySelector('svg')) {
         if (lastRenderedWaveShape) {
           lastRenderedWaveShape.document = activeDocument;
@@ -22950,20 +26325,32 @@ ${lines.join('\n')}`;
         return true;
       }
       let waveScrollState = captureActiveWaveScrollState();
+      let nativeView;
+      if (!bigWaveViewportState.enabled && waveScrollState.previewScrollLeft > 0
+          && lastRenderedWaveShape?.document === activeDocument && lastRenderedWaveShape.library === activeLibrary) {
+        // Read the old grid before an insert or redo replaces its native scroller.
+        const host = waveScrollState.previewScroller;
+        const visible = measureWaveViewport(host, waveContainer.querySelector('svg'), lastRenderedWaveSource, 0, true);
+        if (visible) nativeView = { ...visible, atEnd: bigWaveScrollExtent(host) - waveScrollState.previewScrollLeft < 1 };
+      }
       let revealEmptiedWave = false;
       const measuredHost = getBigWaveHost();
       bigWaveViewportState.measuredHost = measuredHost;
       bigWaveViewportState.measuredHostWidth = measuredHost ? measuredHost.clientWidth : 0;
       const previousMinHeight = waveContainer.style.getPropertyValue('min-height');
       const previousMinHeightPriority = waveContainer.style.getPropertyPriority('min-height');
-      // Keep the scroll extent stable while the old SVG is replaced and measured.
-      waveContainer.style.setProperty('min-height', waveContainer.offsetHeight + 'px');
+      // A column pan normally keeps the SVG. Avoid dirtying the layout
+      // before row culling reads scrollTop; pin the height only on fallback.
+      const scrollWindow = viewportOnly && bigWaveViewportState.window;
+      const priorHeight = waveContainer.offsetHeight;
+      if (!scrollWindow) waveContainer.style.setProperty('min-height', priorHeight + 'px');
       isRenderingWaveform = true;
       vwdMark('renderWaveform:start');
 
       try {
-        const rowEdit = waveRowRedrawCandidate(jsonText, parameterRevision, editOffset ?? preparedAnalysis?.editOffset);
-        const scrollWindow = viewportOnly && bigWaveViewportState.window;
+        const rowEdit = waveRowRedrawCandidate(jsonText, parameterRevision, editOffset ?? preparedAnalysis?.editOffset,
+          preparedAnalysis?.text === jsonText ? preparedAnalysis.waveRowRanges : null,
+          preparedAnalysis?.text === jsonText ? preparedAnalysis.syncedRows : null);
         if (!rowEdit && !scrollWindow) {
           clearFrozenWaveLabelsForHost(waveContainer);
           waveContainer.innerHTML = '';
@@ -22984,10 +26371,16 @@ ${lines.join('\n')}`;
 
         let source;
         let documentSource;
+        let importFrame;
         try {
           if (preparedAnalysis && preparedAnalysis.text === jsonText) {
             if (!preparedAnalysis.ok) throw new Error(preparedAnalysis.error || 'JSON 解析失败');
             source = preparedAnalysis.source;
+            const frame = preparedAnalysis.importFrame;
+            if (frame && frame.source === source && frame.revision === parameterRevision
+                && frame.library === activeLibrary && frame.documentKey === getBigWaveDocumentKey()) {
+              importFrame = frame;
+            }
             vwdDebugLog('performance', {
               phase: 'worker-analysis-used',
               textLength: jsonText.length,
@@ -23000,7 +26393,8 @@ ${lines.join('\n')}`;
             source = JSON.parse(jsonText);
           }
           documentSource = source;
-          source = viewportOnly ? lastRenderedWaveSource : getWaveRenderSource(source, false, false, jsonText);
+          source = viewportOnly ? lastRenderedWaveSource
+            : importFrame?.fullSource || getWaveRenderSource(source, false, false, jsonText);
           setJsonErrorLine(-1);
           if (!navTreeState) rebuildNavTreeStateFromJson(jsonText);
         } catch (e) {
@@ -23016,9 +26410,24 @@ ${lines.join('\n')}`;
           fullSource,
           preparedAnalysis && preparedAnalysis.text === jsonText
             ? preparedAnalysis.metrics
-            : null
+            : null,
+          importFrame,
+          nativeView
         );
         const bigWaveWindow = preparedWave.window;
+        if (importFrame?.window !== bigWaveWindow) importFrame = null;
+        // Set overflow before measuring SVG labels. Switching scroll modes
+        // afterwards forces Firefox to lay out every lane again.
+        if (bigWaveWindow) {
+          applyBigWaveLayout(measuredHost);
+          // The virtual window already accounts for the horizontal offset.
+          if (nativeView) {
+            waveScrollState.previewScrollLeft = 0;
+            if (waveScrollState.viewport?.entry.previewScroller === waveScrollState.previewScroller) {
+              waveScrollState.viewport.previewLeft = 0;
+            }
+          }
+        }
         if (!jsonWindowViewDirty && !codeMirrorSyncPending) {
           refreshJsonDocumentView({
             source: documentSource,
@@ -23027,7 +26436,7 @@ ${lines.join('\n')}`;
             clearHistory: false
           });
         }
-        const renderSource = getWaveRenderSource(bigWaveWindow ? bigWaveWindow.source
+        const renderSource = importFrame?.renderSource || getWaveRenderSource(bigWaveWindow ? bigWaveWindow.source
           : projectShortSparseWave(fullSource, preparedWave.metrics), true, true);
 
         try {
@@ -23036,12 +26445,12 @@ ${lines.join('\n')}`;
             try {
               updatedRow = scrollWindow ? redrawWaveColumnWindow(scrollWindow, renderSource)
                 : redrawActiveWaveRow(rowEdit, jsonText, documentSource, fullSource, renderSource);
-              // In-place column updates don't replace or resize the scrollers.
-              if (scrollWindow && updatedRow) waveScrollState = null;
+              if (updatedRow && (scrollWindow || rowEdit.stableViewport)) waveScrollState = null;
             } catch (error) {
               vwdDebugLog('performance', { phase: 'row-redraw-fallback', message: String(error) });
             }
             if (!updatedRow) {
+              if (scrollWindow) waveContainer.style.setProperty('min-height', priorHeight + 'px');
               clearFrozenWaveLabelsForHost(waveContainer);
               waveContainer.innerHTML = '';
             }
@@ -23061,9 +26470,12 @@ ${lines.join('\n')}`;
             // when every row fits onscreen and no vertical culling is needed.
             const rowViewport = bigWaveWindow || preparedWave.metrics?.signalCount >= 120
               ? { top: displayDiv.getBoundingClientRect().top, panel: wavePanel.getBoundingClientRect(), scrollTop: wavePanel.scrollTop } : null;
-            const projection = rowViewport && projectActiveWaveRows(renderSource, rowViewport);
+            const projection = rowViewport && projectActiveWaveRows(renderSource, rowViewport, importFrame);
             const projectedRows = projection?.source || renderSource;
-            const svg = renderWaveSvg(displayDiv, 'wave-display-', projectedRows, projection?.shareSkin);
+            const preparedSvg = projection && projection === importFrame?.projection ? importFrame.svg : null;
+            // Removing an embedded stylesheet restyles the whole page, including
+            // thousands of import controls. Small charts can share the preview skin too.
+            const svg = renderWaveSvg(displayDiv, 'wave-display-', projectedRows, projection?.shareSkin ?? true, preparedSvg);
             if (!svg) {
               showWaveError(waveContainer, '波形渲染失败: 未生成 SVG');
               setStatus(false, '渲染错误');
@@ -23073,19 +26485,22 @@ ${lines.join('\n')}`;
             svg.setAttribute('overflow', 'visible');
             svg.style.overflow = 'visible';
             svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
-            initializeWaveRows(svg, renderSource, projectedRows);
-            if (rowViewport) {
-              // Apply inherited lane styles before the first SVG measurement.
-              getWaveLaneGroups(svg).forEach(lane => lane.classList.add('wave-lane-interactive'));
-            }
+            const preparedLayout = preparedSvg && importFrame.layout;
+            if (rowViewport && !preparedLayout) initializeActiveWaveRows(svg, renderSource, projectedRows, documentSource);
             updateActiveWaveRowCulling(svg, rowViewport);
-            alignWaveDataToCycleGrid(displayDiv, renderSource, projection?.repeated);
+            alignWaveDataToCycleGrid(displayDiv, renderSource, projection?.repeated, preparedLayout);
             if (svg.__vwdCullingRows && svg.querySelector('[data-vwd-data-height]')) {
               delete svg.__vwdCullingRows;
               updateActiveWaveRowCulling(svg, rowViewport);
             }
             syncHscaleInputFromJson(jsonText, fullSource);
             attachWaveInteractivity(jsonText, fullSource, documentSource);
+            const rows = preparedLayout && svg.__vwdRowRenderState;
+            if (rows?.frame && rows.wanted.some(index => index >= rows.visibleFirst
+                && index <= rows.visibleLast && !rows.loaded.has(index))) {
+              cancelAnimationFrame(rows.frame);
+              renderActiveWaveRows(svg, true);
+            }
             applyNavVisibilityToWave();
             renderConnectionEdgeList(fullSource);
             fitWaveSvgToContent();
@@ -23097,7 +26512,14 @@ ${lines.join('\n')}`;
           lastRenderedParameterRevision = parameterRevision;
           lastRenderedWaveSource = fullSource;
           const metrics = preparedWave.metrics;
+          if (!viewportOnly) prepareCompactEdit(jsonText, metrics);
           const previous = lastRenderedWaveShape;
+          // The toolbar may still describe the empty startup editor or the
+          // previous document. Refresh once the new signal map is attached.
+          if (!viewportOnly && (!previous || previous.document !== activeDocument
+              || previous.library !== activeLibrary || previous.signalCount !== metrics?.signalCount)) {
+            updateLegendAvailability();
+          }
           revealEmptiedWave = !!(activeDocument && metrics && previous?.document === activeDocument
             && previous.library === activeLibrary && (
               (previous.signalCount > 0 && metrics.signalCount === 0)
@@ -23110,9 +26532,9 @@ ${lines.join('\n')}`;
           // Moving the column window doesn't change the card or the documents
           // shared with other windows. Do not postpone an actual pending edit.
           if (editingWaveDocumentName && !viewportOnly) {
-            refreshWaveDocumentCard(editingWaveDocumentName);
+            if (!updatedRow || !rowEdit.sameCard) refreshWaveDocumentCard(editingWaveDocumentName);
             schedulePresenterDocumentSync(editingWaveDocumentName);
-            scheduleScopeComparisonEditorSync(editingWaveDocumentName);
+            scheduleScopeComparisonEditorSync(editingWaveDocumentName, preparedAnalysis?.importedRows);
           }
           vwdMark('renderWaveform:done');
           if (!isInsertingEdge && !waveformRenderingBusy && !waveLibraryInitializationError) {
@@ -23128,11 +26550,28 @@ ${lines.join('\n')}`;
         if (previousMinHeight) waveContainer.style.setProperty('min-height', previousMinHeight, previousMinHeightPriority);
         else waveContainer.style.removeProperty('min-height');
         restoreActiveWaveScrollState(waveScrollState);
+        // Restoring a shorter chart can clamp scrollTop before the scroll event.
+        // Refresh visible rows and their frozen names together on the first paint.
+        if (!viewportOnly && waveScrollState && wavePanel.scrollTop < waveScrollState.panelScrollTop - 0.5) {
+          const svg = waveContainer.querySelector('svg');
+          if (svg?.__vwdRowRenderState) {
+            if (wavePanelWheelScroll && Math.abs(wavePanelWheelScroll.lastTop - wavePanel.scrollTop) > 1) {
+              cancelWavePanelWheelScroll();
+            }
+            wavePanelScrollSample.top = wavePanel.scrollTop;
+            updateActiveWaveRowCulling(svg, null, true);
+          }
+        }
         activeInlineEditState?.relayout?.();
         if (revealEmptiedWave && editingWaveDocumentName === activeDocument && currentWaveLibraryId === activeLibrary) {
           revealEmptiedWaveDocument(activeDocument);
         }
         isRenderingWaveform = false;
+        if (viewportOnly) {
+          waveSelectionDrag?.refreshWindow();
+          waveDataFillDrag?.refreshWindow();
+          if (edgeLabelDragState) scheduleEdgeLabelDrag();
+        }
         if (pendingRenderText !== null) {
           const nextText = pendingRenderText;
           const nextAnalysis = pendingRenderAnalysis;
@@ -23171,7 +26610,7 @@ ${lines.join('\n')}`;
     function updateUndoRedoButtons() {
       const btnUndo = document.getElementById('btn-undo');
       const btnRedo = document.getElementById('btn-redo');
-      if (editorHistoryBusy) { btnUndo.disabled = true; btnRedo.disabled = true; return; }
+      if (waveHistoryRun) { btnUndo.disabled = true; btnRedo.disabled = true; return; }
       if (window.VisualWaveDromParameters.page() === 'parameters') {
         const history = window.VisualWaveDromParameters.historyState();
         btnUndo.disabled = !history.canUndo; btnRedo.disabled = !history.canRedo;
@@ -23209,12 +26648,12 @@ ${lines.join('\n')}`;
       }
       if (isUndoShortcut(e)) {
         e.preventDefault();
-        undo();
+        requestWaveHistoryShortcut(false, e.repeat);
         return true;
       }
       if (isRedoShortcut(e)) {
         e.preventDefault();
-        redo();
+        requestWaveHistoryShortcut(true, e.repeat);
         return true;
       }
       return false;
@@ -23235,7 +26674,7 @@ ${lines.join('\n')}`;
       const updated = upsertSavedTag(documentName, getCurrentStateSnapshot(), {
         skipListRefresh: true,
         skipSort: true,
-        syncScopeHistory: waveLibraryServerMode && (reason === 'wave-import' || scopeWindowRefs.has(documentName))
+        syncScopeHistory: reason === 'wave-import' || scopeWindowRefs.has(documentName)
       });
       if (!updated) return false;
       refreshWaveDocumentTitle(documentName, true);
@@ -23258,9 +26697,66 @@ ${lines.join('\n')}`;
       return applyWaveHistory(true);
     }
 
+    function cancelWaveHistoryRead(contextChanged = false) {
+      if (!waveHistoryRun || (!contextChanged && !waveHistoryRun.reading)) return;
+      // Unblock a pending save even if the old document's read hasn't returned.
+      waveHistoryRun.finish(false);
+      waveHistoryRun = null;
+    }
+
+    function requestWaveHistoryShortcut(isRedo, repeat) {
+      // Queue distinct key presses, not automatic repeats or duplicate calls.
+      if (waveHistoryRun) {
+        if (!repeat) waveHistoryRun.steps.push(isRedo);
+      } else if (isRedo) redo();
+      else undo();
+    }
+
     async function applyWaveHistory(isRedo) {
-      if (editorHistoryBusy) return;
-      editorHistoryBusy = true;
+      if (waveHistoryRun) return;
+      // Resolve the stack after each step creates its inverse. Switching
+      // documents invalidates the whole run, including outstanding reads.
+      const run = { steps: [isRedo], reading: false, isCurrent: captureWaveLibraryWriteTarget() };
+      run.done = new Promise(resolve => { run.finish = resolve; });
+      waveHistoryRun = run;
+      let completed = false;
+      try {
+        for (const redoStep of run.steps) {
+          if (waveHistoryRun !== run || !await applyWaveHistoryStep(redoStep, run)) return;
+        }
+        completed = true;
+      } finally {
+        if (waveHistoryRun === run) waveHistoryRun = null;
+        run.finish(completed);
+        updateUndoRedoButtons();
+      }
+    }
+
+    function restoreHistoryFormat(entry, source, text) {
+      if (!source || typeof source !== 'object') return;
+      if (entry.compact) compactEditorSources.set(source, text);
+      if (entry.nativeNumbers) {
+        jsonWindowProjections.set(source, { text, source, codec: JSON, literal: entry.literal });
+      }
+    }
+
+    async function prepareHistoryImportFrame(source, text, metrics, current) {
+      // A scroll or resize during layout makes the prepared SVG unusable.
+      // Restage once so a continuous gesture cannot starve the history queue.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const top = wavePanel.scrollTop;
+        const start = bigWaveViewportState.start;
+        const width = getBigWaveHost().clientWidth;
+        const height = wavePanel.clientHeight;
+        const frame = await prepareImportFrame(source, text, metrics, yieldBrowserPaint, current);
+        if (!current() || !frame?.svg) return frame;
+        await yieldBrowserPaint();
+        if (!current() || attempt || (top === wavePanel.scrollTop && start === bigWaveViewportState.start
+            && width === getBigWaveHost().clientWidth && height === wavePanel.clientHeight)) return frame;
+      }
+    }
+
+    async function applyWaveHistoryStep(isRedo, run) {
       const action = isRedo ? '重做' : '撤销';
       try {
         if (vimController?.getState().mode === 'visual') {
@@ -23278,6 +26774,7 @@ ${lines.join('\n')}`;
         const librarySequence = isRedo ? getLastRedoOrder(librarySource) : getLastHistorySequence(librarySource);
         updateUndoRedoButtons();
         if (librarySequence > editorSequence) {
+          pendingHistoryCheck?.finish();
           const entry = librarySource.at(-1);
           isApplyingHistory = true;
           if (!restoreWaveLibrarySnapshot(isRedo ? entry.after : entry.before, isRedo ? entry.before : entry.after)) return;
@@ -23287,9 +26784,9 @@ ${lines.join('\n')}`;
           setStatus(true, '已' + action + '波形库操作');
           vwdDebugLog('history', { phase: isRedo ? 'redo-library-operation' : 'undo-library-operation',
             libraryId: currentWaveLibraryId, sequence: getHistorySequence(entry) });
-          return;
+          return true;
         }
-        if (!sourceStack.length) return;
+        if (!sourceStack.length) return true;
         flushUndoDebounce();
         undoBurstCaptured = false;
         const entry = sourceStack.at(-1);
@@ -23299,9 +26796,38 @@ ${lines.join('\n')}`;
         if (entry.contextKey !== contextKey || entry.historyDiscarded) return;
         let targetContent;
         if (entry.archive) {
+          pendingHistoryCheck?.finish();
           if (entry.sourceCheck && entry.sourceCheck !== editorHistorySourceCheck(sourceContent)) targetContent = null;
-          else targetContent = await editorUndoArchive.read(entry.archive);
-        } else targetContent = getEditorHistoryContent(entry, sourceContent);
+          else {
+            run.reading = true;
+            targetContent = await editorUndoArchive.read(entry.archive);
+            run.reading = false;
+            if (waveHistoryRun !== run) return;
+          }
+        } else targetContent = getEditorHistoryContent(entry, sourceContent, pendingHistoryCheck);
+        // Keep the old chart interactive while preparing the replacement. Do
+        // not change either history stack until all asynchronous work is done.
+        const stageImport = entry.reason === 'wave-import' && !scopeWaveViewActive
+          && targetContent?.length >= JSON_LARGE_TEXT_THRESHOLD;
+        let historyFrame;
+        if (stageImport) {
+          const current = () => waveHistoryRun === run && run.isCurrent() && !entry.historyDiscarded;
+          run.reading = true;
+          try {
+            const source = JSON.parse(targetContent);
+            restoreHistoryFormat(entry, source, targetContent);
+            const metrics = getJsonBigDataApi()?.measureSource(source);
+            historyFrame = { text: targetContent, ok: true, source, metrics };
+            if (metrics?.signalCount >= 120) {
+              historyFrame.importFrame = await prepareHistoryImportFrame(source, targetContent, metrics, current);
+            }
+          } catch (error) {
+            vwdDebugLog('history', { phase: 'frame-fallback', message: error.message });
+          } finally {
+            run.reading = false;
+          }
+          if (!current()) return;
+        }
         // Reads can finish after a document/library switch, including equal-JSON documents.
         flushCodeMirrorToTextarea('history-read-complete');
         if (contextKey !== editorHistoryContextKey || contextRevision !== editorHistoryContextRevision
@@ -23312,7 +26838,7 @@ ${lines.join('\n')}`;
         }
         // A window draft and newly opened label/description editors live outside
         // editor.value. Restoring underneath them would lose or misapply edits.
-        if (entry.archive && (jsonWindowViewDirty || inlineEditActive
+        if ((entry.archive || stageImport) && (jsonWindowViewDirty || inlineEditActive
             || document.querySelector('.wave-document-description-editor'))) {
           setStatus(false, action + '已取消：读取记录期间开始了新的编辑，已保留当前内容');
           vwdDebugLog('history', { phase: 'restore-cancelled', action,
@@ -23326,20 +26852,58 @@ ${lines.join('\n')}`;
             sequence: getHistorySequence(entry) });
           return;
         }
+        const waveRowRanges = entry.operationPatch?.waveRowRanges;
+        const waveSource = sourceForFormattedWaveEdit(sourceContent, targetContent, waveRowRanges)
+          || sourceForHistoryWaveEdit(sourceContent, targetContent, entry.patch);
         const inverse = createInverseEditorHistoryEntry(entry, sourceContent, targetContent);
         if (!isRedo) inverse.restoreOrder = ++historyRestoreSequence;
         isApplyingHistory = true;
         // Stale formatting can otherwise create a new edit and erase redo.
         cancelPendingWaveRenderWork('history-restore');
-        let source = null;
-        if (entry.reason === 'data-label' && entry.patch && signalSourceMapCacheText === sourceContent) {
+        let source = historyFrame?.source || waveSource || sourceForConnectionHistory(sourceContent, targetContent, entry.operationPatch);
+        if (!source && entry.reason === 'data-label' && entry.patch && signalSourceMapCacheText === sourceContent) {
           const offset = entry.patch.start;
           const row = signalSourceMapCache?.find(item => item.start <= offset && offset < item.end);
           source = sourceForLabelEdit(sourceContent, targetContent, row);
         }
-        setEditorValue(targetContent, { clearCodeMirrorHistory: true, source });
+        // A hidden JSON panel doesn't parse restored text. Supply one parse
+        // for the column control, editor, renderer and document metadata.
+        const restoreScopeRows = entry.scopeRowRanges && editingWaveDocumentName
+          && (scopeTransientStates.has(scopeTransientStateKey(currentWaveLibraryId, editingWaveDocumentName))
+            || scopeWindowOpenStates.size);
+        const reconcileRows = entry.reason === 'wave-import';
+        if (!source && (targetContent.length >= JSON_LARGE_TEXT_THRESHOLD || restoreScopeRows
+            || (reconcileRows && selectedSignalIndex >= 0))) {
+          try {
+            const ranges = entry.patch?.metadataRanges;
+            if (ranges && jsonDocumentSource && sameWaveText(jsonDocumentSourceText, sourceContent)) {
+              // Only an original metadata-only patch (or its inverse) has these
+              // offsets. A rebase replaces the patch, so it falls back to parsing.
+              const key = entry.reason === 'edge-label-offset' ? 'edgeOptions' : 'timingCheck';
+              source = restoreWaveMetadata(jsonDocumentSource, sourceContent, targetContent, key, ranges[0]);
+            } else source = JSON.parse(targetContent);
+          } catch {
+            // Preserve malformed drafts for the editor's normal error display.
+          }
+        }
+        if (!historyFrame) restoreHistoryFormat(entry, source, targetContent);
+        let previousScopeRows;
+        if (source && restoreScopeRows) {
+          try {
+            const previous = jsonDocumentSource && sameWaveText(jsonDocumentSourceText, sourceContent)
+              ? jsonDocumentSource : JSON.parse(sourceContent);
+            previousScopeRows = window.VisualWaveDromScopeWorkerCore.scopeSourceBindings(flattenSignals(previous.signal));
+          } catch (error) {
+            vwdDebugLog('history', { phase: 'scope-bindings-skipped', message: error.message });
+          }
+        }
+        setEditorValue(targetContent, { replaceDocument: true, reconcileRows, source, metrics: historyFrame?.metrics, waveStringEdit: !!waveSource });
         if (entry.reason === 'signal-rename') {
           syncScopeSignalRename(buildSignalSourceMap(sourceContent), buildSignalSourceMap(targetContent));
+        } else if (entry.scopeRowRanges) {
+          const ranges = entry.scopeRowRanges.map(({ from, to, count }) => ({ from: to, to: from, count }));
+          inverse.scopeRowRanges = ranges;
+          if (previousScopeRows) syncScopeRowBindings(previousScopeRows, flattenSignals(source.signal), ranges);
         }
         setEditorHistoryBaseline(editor.value);
         sourceStack.pop();
@@ -23348,32 +26912,36 @@ ${lines.join('\n')}`;
         pendingEditorHistoryEntry = null;
         trimEditorHistory();
         updateLineNumbers();
-        renderWaveform(editor.value, null, entry.patch?.start);
+        const prepared = waveRowRanges && waveSource ? { text: targetContent, ok: true, source, waveRowRanges } : historyFrame;
+        renderWaveform(editor.value, prepared, entry.patch?.start);
         saveEditorJsonToStorage(editor.value);
         syncEditingWaveDocumentAfterHistory(entry.reason);
         setStatus(true, '已' + action + ' JSON 修改');
         vwdDebugLog('history', { phase: isRedo ? 'redo-editor' : 'undo-editor',
           documentName: editingWaveDocumentName, libraryId: currentWaveLibraryId,
           sequence: getHistorySequence(entry), undoDepth: undoStack.length, redoDepth: redoStack.length });
+        return true;
       } catch (error) {
+        if (waveHistoryRun !== run) return;
         setStatus(false, action + '未完成，未丢弃待恢复记录');
         vwdDebugLog('history', { phase: 'restore-error', action, message: error.message });
       } finally {
         isApplyingHistory = false;
-        editorHistoryBusy = false;
-        updateUndoRedoButtons();
       }
     }
 
     function initEditor() {
-      const initialJson = formatJsonForDisplay(loadEditorJsonFromStorage());
-      setEditorValue(initialJson, { clearCodeMirrorHistory: true });
+      // Single links recover pending saves and validate the requested library
+      // before mounting. Never render the last session or a demo in the interim.
+      const initialJson = singleWaveViewActive ? EMPTY_WAVE_DOCUMENT_JSON
+        : normalizeWaveEditorText(formatJsonForDisplay(loadEditorJsonFromStorage()));
+      setEditorValue(initialJson, { replaceDocument: true });
       resetEditorHistory();
       pendingEditorHistoryEntry = null;
       setEditorHistoryBaseline(initialJson);
       flushUndoDebounce();
       updateLineNumbers();
-      renderWaveform(initialJson);
+      if (!singleWaveViewActive) renderWaveform(initialJson);
       updateUndoRedoButtons();
       startDirectJsonEditMonitor();
     }
@@ -23782,16 +27350,49 @@ ${lines.join('\n')}`;
       const rect = wavePanel.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       const x = rect.left + Math.min(80, rect.width / 2);
-      for (const y of [rect.top + rect.height / 2, rect.top + 24, rect.bottom - 24]) {
-        const target = document.elementFromPoint(x, y);
-        const card = target && target.closest('.wave-document-card');
-        if (card && waveLibraryContainer.contains(card)) {
-          const viewport = captureWaveDocumentViewport(card.dataset.documentName, true);
-          if (viewport) viewport.reason = 'preview-layout';
-          return viewport;
+      const cardAt = y => {
+        const card = document.elementFromPoint(x, y)?.closest('.wave-document-card');
+        return card && waveLibraryContainer.contains(card) ? card : null;
+      };
+      // A directory jump can be clamped while the list consists of short
+      // placeholders. Keep the requested card, not a neighbour at the top.
+      const focused = selectedNavDocumentName && waveLibraryCardCache.get(selectedNavDocumentName);
+      let viewport = null;
+      // While the entire list fits, keep previews available even if a
+      // pending open stalls. Restore the requested position on activation.
+      if (focused && pendingWaveActivation?.name === focused.documentName
+          && wavePanel.scrollHeight <= wavePanel.clientHeight) {
+        pendingWaveActivation.heldTop = focused.previewFocusTop;
+      }
+      if (Number.isFinite(focused?.previewFocusTop) && !Number.isFinite(pendingWaveActivation?.heldTop)) {
+        viewport = captureWaveDocumentViewport(focused.documentName, true);
+        if (!viewport || Math.abs(viewport.top - focused.previewFocusTop) > 1) {
+          focused.previewFocusTop = null;
+          viewport = null;
         }
       }
-      return null;
+      // A scroll to the last placeholder is clamped at the end of the list.
+      // Once it grows we are no longer at the end. Keep its header pinned
+      // through earlier previews settling, but only until the user scrolls.
+      const atEnd = wavePanel.scrollTop > 0
+        && wavePanel.scrollHeight - wavePanel.clientHeight - wavePanel.scrollTop <= 1;
+      const last = waveLibraryContainer.lastElementChild;
+      const entry = last && waveLibraryCardCache.get(last.dataset.documentName);
+      if (!viewport && entry && (atEnd || Number.isFinite(entry.previewEndTop))) {
+        viewport = captureWaveDocumentViewport(entry.documentName, true);
+        if (viewport && !atEnd && Math.abs(viewport.top - entry.previewEndTop) > 1) viewport = null;
+        entry.previewEndTop = viewport?.top;
+      }
+      if (!viewport) {
+        // A short placeholder at the top can grow by thousands of pixels.
+        // Pin its visible header instead of scrolling to the card below it.
+        const top = cardAt(rect.top + 24);
+        const card = top && top.getBoundingClientRect().top >= rect.top - 1
+          ? top : cardAt(rect.top + rect.height / 2) || top || cardAt(rect.bottom - 24);
+        viewport = card && captureWaveDocumentViewport(card.dataset.documentName, true);
+      }
+      if (viewport) viewport.reason = 'preview-layout';
+      return viewport;
     }
 
     function adjustWavePanelForLayout(adjustment) {
@@ -23848,6 +27449,13 @@ ${lines.join('\n')}`;
       vwdDebugLog('wave-scroll', { phase: 'reveal-emptied-wave', documentName, adjustment });
     }
 
+    // Older Chromium can ignore scroll-margin on scrollIntoView. Use the
+    // same origin for the staged row window and the final vertical jump.
+    function waveDocumentJumpDistance(card, panel) {
+      const margin = parseFloat(getComputedStyle(card).scrollMarginTop) || 0;
+      return card.getBoundingClientRect().top - panel.top - margin;
+    }
+
     function focusWaveDocument(documentName, options) {
       if (!waveLibraryContainer) return;
       const entry = waveLibraryCardCache.get(documentName);
@@ -23871,6 +27479,7 @@ ${lines.join('\n')}`;
           wavePanel.scrollTop += firstBottom - bottom + 8;
         }
       }
+      if (target) entry.previewFocusTop = captureWaveDocumentViewport(documentName, true)?.top;
       vwdDebugLog('wave-library', { phase: 'focus-document', documentName: documentName, found: !!target });
     }
 
@@ -24019,7 +27628,7 @@ ${lines.join('\n')}`;
         });
       };
       overlay.__vwdCommit = commit;
-      overlay.addEventListener('blur', () => commit('blur'));
+      onInlineEditorBlur(overlay, commit);
       overlay.addEventListener('keydown', (event) => {
         event.stopPropagation();
         if (event.isComposing || event.keyCode === 229) return;
@@ -24637,7 +28246,8 @@ ${lines.join('\n')}`;
       const viewBox = svg && svg.viewBox && svg.viewBox.baseVal;
       let metrics = null;
       if (viewBox && viewBox.width > 0 && viewBox.height > 0) {
-        metrics = { x: viewBox.x, y: viewBox.y, width: viewBox.width, height: viewBox.height };
+        const { x, y, width, height } = getSvgViewportMetrics(svg);
+        metrics = { x, y, width, height };
       }
       if (!metrics) {
         try {
@@ -24656,21 +28266,43 @@ ${lines.join('\n')}`;
         };
       }
 
-      const signalNameBounds = getWaveLaneGroups(svg)
+      const textBounds = getWaveLaneGroups(svg)
         .filter((lane) => (
           !lane.classList.contains('wave-lane-hidden') && lane.style.display !== 'none'
         ))
         .map((lane) => getSvgElementBounds(lane.querySelector('text.info')))
         .filter(Boolean);
-      if (!signalNameBounds.length) return metrics;
+      // Include the final label offsets and white backgrounds in one read.
+      const arcs = svg.querySelector('[id^="wavearcs_"]');
+      if (arcs?.querySelector('text')) {
+        const bounds = getSvgElementBounds(arcs);
+        if (bounds) textBounds.push(bounds);
+      }
+      // Export the natural caption position, not the live scroll translation.
+      const captionLengths = [];
+      const marks = svg.querySelector('[id^="gmarks_"]');
+      const rootMatrix = marks && svg.getCTM();
+      const marksMatrix = marks && marks.getCTM();
+      if (rootMatrix && marksMatrix && rootMatrix.a > 0 && rootMatrix.d > 0) {
+        const matrix = rootMatrix.inverse().multiply(marksMatrix);
+        for (const node of marks.children) {
+          if (node.localName !== 'text') continue;
+          const box = node.getBBox();
+          captionLengths.push(node.getComputedTextLength());
+          const x = matrix.e + matrix.a * box.x;
+          textBounds.push({ x, right: x + matrix.a * box.width });
+        }
+      }
+      if (!textBounds.length) return metrics;
 
       const currentRight = metrics.x + metrics.width;
-      const signalLeft = Math.min(...signalNameBounds.map((bounds) => bounds.x));
-      const signalRight = Math.max(...signalNameBounds.map((bounds) => bounds.right));
+      const textLeft = Math.min(...textBounds.map((bounds) => bounds.x));
+      const textRight = Math.max(...textBounds.map((bounds) => bounds.right));
       const padding = 4;
-      const expandedLeft = signalLeft < metrics.x ? signalLeft - padding : metrics.x;
-      const expandedRight = signalRight > currentRight ? signalRight + padding : currentRight;
+      const expandedLeft = textLeft < metrics.x ? textLeft - padding : metrics.x;
+      const expandedRight = textRight > currentRight ? textRight + padding : currentRight;
       return {
+        captionLengths,
         x: expandedLeft,
         y: metrics.y,
         width: Math.max(1, expandedRight - expandedLeft),
@@ -24683,6 +28315,15 @@ ${lines.join('\n')}`;
       // definitions so their IDs cannot invalidate the live chart's glyphs.
       if (temporary) svg.remove();
       const clone = temporary ? svg : svg.cloneNode(true);
+      // Standalone SVG images may use different font advances (notably Firefox).
+      if (metrics.captionLengths?.length) {
+        clone.querySelectorAll('[id^="gmarks_"] > text').forEach((node, index) => {
+          const length = metrics.captionLengths[index];
+          if (!(length > 0) || node.hasAttribute('textLength')) return;
+          node.setAttribute('textLength', String(length));
+          node.setAttribute('lengthAdjust', 'spacingAndGlyphs');
+        });
+      }
       if (svg.__vwdPreviewSkin) {
         clone.prepend(...Array.from(svg.__vwdPreviewSkin.children, element => element.cloneNode(true)));
       }
@@ -24749,7 +28390,7 @@ ${lines.join('\n')}`;
       return ink;
     }
 
-    function renderWaveSvgScreenshot(svg, suppliedMetrics, temporary = false) {
+    function renderWaveSvgScreenshot(svg, suppliedMetrics, temporary = false, checkCurrent) {
       const metrics = suppliedMetrics || getWaveScreenshotMetrics(svg);
       const clone = prepareWaveSvgForScreenshot(svg, metrics, temporary);
       const maxDimension = WAVE_SCREENSHOT_MAX_DIMENSION;
@@ -24776,9 +28417,10 @@ ${lines.join('\n')}`;
       return new Promise((resolve, reject) => {
         const imageUrl = URL.createObjectURL(sourceBlob);
         const image = new Image();
-        image.onload = () => {
+        image.onload = async () => {
+          const canvas = document.createElement('canvas');
           try {
-            const canvas = document.createElement('canvas');
+            checkCurrent?.();
             canvas.width = pixelWidth;
             canvas.height = pixelHeight;
             const context = canvas.getContext('2d');
@@ -24786,43 +28428,29 @@ ${lines.join('\n')}`;
             context.fillStyle = '#ffffff';
             context.fillRect(0, 0, pixelWidth, pixelHeight);
             context.drawImage(image, 0, 0, pixelWidth, pixelHeight);
-            const verifyCanvas = document.createElement('canvas');
-            const verifyScale = Math.min(1, 256 / pixelWidth, 256 / pixelHeight);
-            verifyCanvas.width = Math.max(1, Math.round(pixelWidth * verifyScale));
-            verifyCanvas.height = Math.max(1, Math.round(pixelHeight * verifyScale));
-            const verifyContext = verifyCanvas.getContext('2d');
-            if (!verifyContext) throw new Error('无法校验截图内容');
-            verifyContext.fillStyle = '#ffffff';
-            verifyContext.fillRect(0, 0, verifyCanvas.width, verifyCanvas.height);
-            verifyContext.drawImage(canvas, 0, 0, verifyCanvas.width, verifyCanvas.height);
-            const pixels = verifyContext.getImageData(
-              0,
-              0,
-              verifyCanvas.width,
-              verifyCanvas.height
-            ).data;
-            let inkPixels = countScreenshotInk(pixels);
-            // A thin trace can disappear entirely in a few-pixel-high thumbnail.
-            // Check the original in bounded strips only when the thumbnail looks blank.
-            if (inkPixels < 4 && verifyScale < 1) {
-              inkPixels = 0;
-              for (let y = 0; y < pixelHeight && inkPixels < 4; y += 64) {
-                const height = Math.min(64, pixelHeight - y);
-                inkPixels += countScreenshotInk(context.getImageData(0, y, pixelWidth, height).data);
-              }
+            const large = pixelWidth * pixelHeight >= 4 * 1024 * 1024;
+            if (large) {
+              await yieldBrowserPaint();
+              checkCurrent?.();
+            }
+            // Avoid scaling down the entire image to detect an empty export.
+            // Stop at the first visible marks, even if they are only a pixel wide.
+            let inkPixels = 0;
+            for (let y = 0; y < pixelHeight && inkPixels < 4; y += 64) {
+              const height = Math.min(64, pixelHeight - y);
+              inkPixels += countScreenshotInk(context.getImageData(0, y, pixelWidth, height).data);
             }
             if (inkPixels < 4) throw new Error('截图内容为空');
-            canvas.toBlob((blob) => {
-              URL.revokeObjectURL(imageUrl);
-              if (!blob) {
-                reject(new Error('PNG 图片生成失败'));
-                return;
-              }
-              resolve({ blob, width: pixelWidth, height: pixelHeight, scale, inkPixels });
-            }, 'image/png');
+            let blob = large && await window.VisualWaveDromImageClipboard?.encodeLargePng?.(context, checkCurrent);
+            checkCurrent?.();
+            if (!blob) blob = await new Promise(done => canvas.toBlob(done, 'image/png'));
+            if (!blob) throw new Error('PNG 图片生成失败');
+            resolve({ blob, width: pixelWidth, height: pixelHeight, scale, inkPixels });
           } catch (error) {
-            URL.revokeObjectURL(imageUrl);
             reject(error);
+          } finally {
+            canvas.width = canvas.height = 0;
+            URL.revokeObjectURL(imageUrl);
           }
         };
         image.onerror = () => {
@@ -24875,18 +28503,20 @@ ${lines.join('\n')}`;
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
-    async function copyWaveDocumentLink(documentName) {
+    async function copyWaveDocumentLink(documentName, isCurrent) {
       const link = getWaveDocumentDeepLink(documentName);
       if (!link) {
         setStatus(false, '带链接复制仅支持服务模式，并且需要已加载波形库');
         return false;
       }
       try {
-        await copyTextWithFallback(link);
+        await copyTextWithFallback(link, isCurrent);
+        if (!isCurrent()) return false;
         setStatus(true, '单图链接已复制到剪贴板');
         vwdDebugLog('wave-screenshot', { phase: 'link-copied', documentName, link });
         return true;
       } catch (error) {
+        if (!isCurrent()) return false;
         setStatus(false, '复制链接失败，请检查浏览器剪贴板权限');
         vwdDebugLog('wave-screenshot', {
           phase: 'link-copy-error',
@@ -24899,26 +28529,48 @@ ${lines.join('\n')}`;
 
     function closeWaveCopyModal() {
       if (waveCopyModal) waveCopyModal.hidden = true;
-      pendingWaveCopyDocumentName = '';
-      pendingWaveCopyButton = null;
+      pendingWaveCopy = null;
       pendingWaveCopyCompatibility = null;
     }
 
-    function openWaveCopyModal(documentName, button) {
+    async function openWaveCopyModal(documentName, button) {
       if (!waveCopyModal || !documentName) return;
-      pendingWaveCopyDocumentName = documentName;
-      pendingWaveCopyButton = button || null;
+      const request = { documentName, button };
+      pendingWaveCopy = request;
       pendingWaveCopyCompatibility = null;
       document.getElementById('wave-copy-standard').hidden = false;
       document.getElementById('wave-copy-compatibility').hidden = true;
-      document.getElementById('wave-copy-modal-title').textContent = '选择复制格式（Word / PPT / Markdown）';
+      const title = document.getElementById('wave-copy-modal-title');
+      const images = waveCopyModal.querySelectorAll('[data-copy-mode]:not([data-copy-mode="link"])');
+      const pending = pendingHistoryForWave(documentName);
+      images.forEach(option => { option.disabled = !!pending; });
       waveCopyModal.hidden = false;
-      const first = waveCopyModal.querySelector('[data-copy-mode]');
-      if (first) requestAnimationFrame(() => first.focus());
       vwdDebugLog('wave-screenshot', { phase: 'chooser-open', documentName });
+      // Wait before the format click so clipboard access keeps its user gesture.
+      if (pending) {
+        title.textContent = '正在等待撤销或重做完成…';
+        waveCopyCancel.focus({ preventScroll: true });
+        try {
+          await requireRestoredWave(pending);
+        } catch (error) {
+          if (pendingWaveCopy !== request) return;
+          closeWaveCopyModal();
+          setStatus(false, '已取消截图：' + error.message);
+          return;
+        }
+        if (pendingWaveCopy !== request) return;
+        images.forEach(option => { option.disabled = false; });
+      }
+      title.textContent = '选择复制格式（Word / PPT / Markdown）';
+      requestAnimationFrame(() => {
+        if (pendingWaveCopy === request && (!pending || document.activeElement === waveCopyCancel)) images[0]?.focus();
+      });
     }
 
     function openWaveCopyCompatibility(documentName, html, plainText) {
+      // An earlier copy can fail while the user is choosing another format.
+      // Never replace the open picker with the previous document's image.
+      if (pendingWaveCopy) return;
       pendingWaveCopyCompatibility = { documentName, html, plainText };
       document.getElementById('wave-copy-standard').hidden = true;
       document.getElementById('wave-copy-compatibility').hidden = false;
@@ -24986,8 +28638,8 @@ ${lines.join('\n')}`;
         ? bigWaveViewportState.window : null;
       const entry = waveLibraryCardCache.get(documentName);
       const svg = entry?.previewHost?.querySelector('svg');
-      const viewport = measureWaveViewport(entry?.previewScroller || entry?.canvas, svg, source);
       const offset = active?.start || 0;
+      const viewport = measureWaveViewport(entry?.previewScroller || entry?.canvas, svg, source, offset);
       const limit = Math.min(active?.end ?? totalColumns, totalColumns);
       if (!viewport) return active ? { start: offset, end: limit } : null;
       const start = Math.min(limit - 1, offset + viewport.start);
@@ -25038,7 +28690,63 @@ ${lines.join('\n')}`;
       });
     }
 
-    function renderWaveScreenshotSnapshot(snapshot, metrics, range) {
+    async function drawScreenshotBuses(svg, indexes, checkCurrent) {
+      const state = svg.__vwdRowRenderState;
+      const lanes = getWaveLaneGroups(svg);
+      const scale = Math.min(100, Math.max(1, Math.round(Number(state.source.config?.hscale)) || 1));
+      let deadline = performance.now() + 12;
+      for (const index of indexes) {
+        const draw = lanes[index].querySelector('[id^="wavelane_draw_"]');
+        const signal = state.rows[index];
+        if (!window.VisualWaveDromWaveGeometry.drawScreenshotBus(draw, signal, scale)) {
+          drawWaveRowBatch(svg, state, [{ draw, signal, index }], true);
+        }
+        state.loaded.add(index);
+        if (performance.now() >= deadline) {
+          await yieldBrowserTask();
+          checkCurrent();
+          deadline = performance.now() + 12;
+        }
+      }
+    }
+
+    function detachScreenshotGlyphs(rows) {
+      // WaveDrom draws glyphs before the data labels. Keep the text in place
+      // so measuring it doesn't also lay out thousands of SVG use instances.
+      const parts = [];
+      for (const { draw, texts } of rows) {
+        if (!draw?.querySelector('use')) continue;
+        const range = document.createRange();
+        range.selectNodeContents(draw);
+        if (texts.length) range.setEndBefore(texts[0]);
+        parts.push([draw, range.extractContents()]);
+      }
+      return () => {
+        for (const [draw, nodes] of parts) draw.prepend(nodes);
+      };
+    }
+
+    function prepareScreenshotLabelRuns(texts) {
+      // A snapshot has no editable cells. Group plain numbers at their exact
+      // x coordinates, but leave individually fitted or styled labels alone.
+      const runs = [];
+      let run;
+      for (const text of texts) {
+        if (text.parentNode || text.hasAttribute('textLength') || text.hasAttribute('style')
+            || text.hasAttribute('class') || !/^\d+$/.test(text.textContent)) return texts;
+        if (!run || run.childElementCount >= 48 || run.getAttribute('transform') !== text.getAttribute('transform')) {
+          run = text.cloneNode(false);
+          runs.push(run);
+        }
+        const span = document.createElementNS(text.namespaceURI, 'tspan');
+        span.setAttribute('x', text.getAttribute('x'));
+        span.textContent = text.textContent;
+        run.appendChild(span);
+      }
+      return runs;
+    }
+
+    async function renderWaveScreenshotSnapshot(snapshot, metrics, range, checkCurrent) {
       const source = snapshot.renderSource;
       const api = getBigWaveApi();
       if (range && !api) throw new Error('大波形截图模块不可用');
@@ -25064,16 +28772,71 @@ ${lines.join('\n')}`;
         const renderSource = getWaveRenderSource(renderWindow
           ? renderWindow.source : projectShortSparseWave(source, metrics), true, true);
         // Export every lane, including those outside the editor's row window.
-        const projection = range && projectWaveRows(renderSource);
+        const projection = range && projectWaveRows(renderSource, { screenshot: true });
         const projectedRows = projection?.source || renderSource;
         const svg = renderWaveSvg(display, prefix, projectedRows, projection?.shareSkin);
         if (!svg) throw new Error('所选列范围未生成 SVG');
         initializeWaveRows(svg, renderSource, projectedRows);
-        alignWaveDataToCycleGrid(svg, renderSource, projection?.repeated);
+        // Multiline rows measure group brackets while preparing the geometry
+        // and must remain attached. A missing viewBox also needs full bounds.
+        const viewBox = svg.viewBox?.baseVal;
+        const geometry = window.VisualWaveDromWaveGeometry;
+        const state = svg.__vwdRowRenderState;
+        const deferGlyphs = projection?.shareSkin && state.rows.length >= 120
+          && viewBox?.width > 0 && viewBox.height > 0 && geometry.prepareDataLanes && geometry.finishDataTransitions;
+        const deferred = [];
+        let prepared, restoreGlyphs;
+        if (deferGlyphs || projection?.exportBuses.length) {
+          // A detached export cannot affect live SVG IDs or trigger page
+          // layout between batches. Reattach once for font measurements.
+          host.remove();
+          if (deferGlyphs) {
+            await yieldBrowserPaint();
+            checkCurrent();
+          }
+          if (projection.exportBuses.length) await drawScreenshotBuses(svg, projection.exportBuses, checkCurrent);
+          if (deferGlyphs) {
+            const lanes = geometry.prepareDataLanes(svg, renderSource);
+            if (projection.repeated.size) {
+              // Keep predictable digit labels out of the layout used to measure
+              // names and arcs. Parameter decoration still needs every slot.
+              if (!snapshot.source?.parameterTables?.length && projection.repeated.size >= 32) {
+                state.deferRowLabels = (draw, texts) => deferred.push({ draw, texts: prepareScreenshotLabelRuns(texts) });
+              }
+              const batch = planRepeatedWaveRows(svg, projection.repeated);
+              const step = Math.max(2, Math.floor(768 / range.size));
+              let deadline = performance.now() + 12;
+              for (let i = 0; i < batch.length; i += step) {
+                drawWaveRowBatch(svg, state, batch.slice(i, i + step), true);
+                if (performance.now() >= deadline) {
+                  await yieldBrowserTask();
+                  checkCurrent();
+                  deadline = performance.now() + 12;
+                }
+              }
+            }
+            prepared = geometry.finishDataTransitions(svg, renderSource, lanes);
+            if (prepared.rows) restoreGlyphs = detachScreenshotGlyphs(prepared.rows);
+            await yieldBrowserPaint();
+            checkCurrent();
+          }
+          if (snapshot.parameterRevision !== window.VisualWaveDromParameters.getRevision()) {
+            throw new Error('参数已更新，请重新截图');
+          }
+          document.body.appendChild(host);
+        }
+        alignWaveDataToCycleGrid(svg, renderSource, projection?.repeated, prepared);
         window.VisualWaveDromParameters.decorate(display, snapshot.source, renderWindow);
+        let exportMetrics;
+        if (restoreGlyphs) {
+          exportMetrics = getWaveScreenshotMetrics(svg);
+          svg.remove();
+          restoreGlyphs();
+          for (const { draw, texts } of deferred) draw.append(...texts);
+        }
         // Serialization finishes synchronously. PNG encoding and clipboard
         // permission prompts no longer need the temporary document tree.
-        return renderWaveSvgScreenshot(svg, null, true);
+        return renderWaveSvgScreenshot(svg, exportMetrics, true, checkCurrent);
       } finally {
         host.remove();
       }
@@ -25097,7 +28860,6 @@ ${lines.join('\n')}`;
 
     async function copyWaveDocumentScreenshot(documentName, button, copyMode) {
       const mode = copyMode || 'image';
-      if (mode === 'link') return copyWaveDocumentLink(documentName);
       if (!button || button.dataset.copying === '1') return false;
       const entry = waveLibraryCardCache.get(documentName);
       const tag = getSavedTagByName(documentName);
@@ -25106,8 +28868,14 @@ ${lines.join('\n')}`;
         return false;
       }
       const libraryUnchanged = captureWaveLibraryWriteTarget();
+      const sequence = ++waveCopySequence;
+      const isCurrent = () => sequence === waveCopySequence && libraryUnchanged();
+      const checkCurrent = () => {
+        if (!isCurrent()) throw new DOMException('复制请求已失效', 'AbortError');
+      };
+      if (mode === 'link') return copyWaveDocumentLink(documentName, isCurrent);
       if (tag.deferred && !await ensureWaveDocumentLoaded(documentName)) return false;
-      if (!libraryUnchanged()) return false;
+      if (!isCurrent()) return false;
       const browserCompatibility = getBrowserCompatibilityState();
       const clipboardApi = window.VisualWaveDromImageClipboard;
       const clipboardCapabilities = clipboardApi.capabilities();
@@ -25134,6 +28902,7 @@ ${lines.join('\n')}`;
       }
       // A different library can contain the same document ID. Never mix its link
       // or title with the drawing used to choose a column range.
+      if (sequence !== waveCopySequence) return false;
       if (!libraryUnchanged()) {
         setStatus(false, '波形库已切换，请重新截图');
         return false;
@@ -25179,10 +28948,16 @@ ${lines.join('\n')}`;
         const matchesPreview = documentName === editingWaveDocumentName
           ? lastRenderedWaveText === snapshot.content && lastRenderedParameterRevision === snapshot.parameterRevision
           : entry.renderedContent === snapshot.content && entry.renderedParameterRevision === snapshot.parameterRevision;
-        const useWindow = screenshotMetrics.maxWaveLength >= 200 || screenshotMetrics.signalCount >= 120;
+        // Even a short chart can show only a window of rows and columns after an import.
+        const useWindow = screenshotMetrics.maxWaveLength >= 200 || screenshotMetrics.signalCount >= 120
+          || (documentName === editingWaveDocumentName && bigWaveViewportState.enabled);
         const svg = !useWindow && matchesPreview && entry.previewHost.querySelector('svg.WaveDrom');
-        const renderPromise = svg ? renderWaveSvgScreenshot(svg)
-          : renderWaveScreenshotSnapshot(snapshot, screenshotMetrics, useWindow ? screenshotRange : null);
+        const renderPromise = (svg ? renderWaveSvgScreenshot(svg, null, false, checkCurrent)
+          : renderWaveScreenshotSnapshot(snapshot, screenshotMetrics, useWindow ? screenshotRange : null, checkCurrent))
+          .then((result) => {
+            checkCurrent();
+            return result;
+          });
         const titleText = window.VisualWaveDromParameters.text(snapshot.title || documentName, snapshot.source)
           || 'VisualWaveDrom';
         const markdown = mode === 'linked-markdown' ? buildWaveMarkdownLink(titleText, deepLink) : '';
@@ -25193,7 +28968,7 @@ ${lines.join('\n')}`;
           let copied = false;
           if (markdown) {
             try {
-              await copyTextWithFallback(markdown);
+              await copyTextWithFallback(markdown, isCurrent);
               copied = true;
             } catch (error) {
               vwdDebugLog('wave-screenshot', {
@@ -25201,6 +28976,7 @@ ${lines.join('\n')}`;
               });
             }
           }
+          if (!isCurrent()) return false;
           setStatus(!markdown || copied, !markdown
             ? '当前浏览器不支持图片剪贴板，PNG 已自动下载'
             : copied ? '已下载 PNG，并已复制 Markdown 超链接'
@@ -25221,6 +28997,7 @@ ${lines.join('\n')}`;
           htmlPromise = renderPromise
             .then(async (result) => {
               const dataUrl = await blobToDataUrl(result.blob);
+              checkCurrent();
               // Keep Office's pasted display size independent of the high-resolution PNG scale.
               const imageSize = mode === 'linked-image'
                 ? ' width="' + Math.max(1, Math.round(result.width / result.scale))
@@ -25252,6 +29029,7 @@ ${lines.join('\n')}`;
         let clipboardResult;
         try {
           clipboardResult = await clipboardApi.write(clipboardData, {
+            checkCurrent,
             allowHtmlOnly: mode === 'linked-image',
             allowPngText: mode === 'linked-markdown',
             onAttempt: (attempt) => vwdDebugLog('wave-screenshot', Object.assign({
@@ -25262,10 +29040,12 @@ ${lines.join('\n')}`;
           // Rendering errors must not be reported as clipboard permission failures.
           screenshotStage = 'render';
           const rendered = await renderPromise;
+          if (!isCurrent()) return false;
           if (mode !== 'linked-image' && ['NotSupportedError', 'DataError'].includes(error.name)) {
             return await downloadScreenshot(rendered);
           }
           const html = htmlPromise ? await (await htmlPromise).text() : '';
+          if (!isCurrent()) return false;
           screenshotStage = 'clipboard';
           if (mode !== 'linked-image' || !html) throw error;
           vwdDebugLog('wave-screenshot', {
@@ -25275,6 +29055,7 @@ ${lines.join('\n')}`;
           return false;
         }
         const result = await renderPromise;
+        if (!isCurrent()) return false;
         setStatus(true, mode === 'linked-markdown'
           ? ('Markdown 图片和超链接已复制：' + titleText)
           : (mode === 'linked-image'
@@ -25301,6 +29082,7 @@ ${lines.join('\n')}`;
         }, 1500));
         return true;
       } catch (error) {
+        if (!isCurrent()) return false;
         const message = error && error.message ? error.message : String(error);
         setStatus(false, screenshotStage === 'clipboard'
           ? '剪贴板写入失败（' + (error.name || 'Error') + '），请检查浏览器权限；详细原因见 Debug Mode'
@@ -25318,12 +29100,120 @@ ${lines.join('\n')}`;
       }
     }
 
+    function sourceWithWaveMetadata(source, content, text, key, value) {
+      const next = { ...source, [key]: value };
+      if (value === undefined) delete next[key];
+      const labels = waveRenderLabelIndexes.get(source);
+      if (labels?.text === content) waveRenderLabelIndexes.set(next, { text, index: labels.index });
+      if (compactEditorSources.get(source) === content) compactEditorSources.set(next, text);
+      return next;
+    }
+
+    function restoreWaveMetadata(source, content, text, key, range) {
+      const value = range ? JSON.parse(text.slice(range[0], range[1])) : undefined;
+      return sourceWithWaveMetadata(source, content, text, key, value);
+    }
+
+    function applyWaveMetadataEdit(content, updated, reason) {
+      pushUndoBeforeChange(undefined, reason);
+      const entry = pendingEditorHistoryEntry;
+      const exact = entry?.reason === reason && sameWaveText(entry.content, content);
+      // The editor already uses LF and the serialized field contains no raw CR.
+      applyEditorChange(updated.text, editor.selectionStart, editor.selectionEnd, {
+        skipFocus: true, source: updated.source, normalized: exact
+      });
+      if (exact && entry.patch) entry.patch.metadataRanges = updated.ranges;
+    }
+
+    function updateWaveTimingConfig({ content, source }, config) {
+      if (!Array.isArray(source.signal)) throw new Error('请先修正原图的 signal 数组');
+      const key = 'timingCheck';
+      const previous = source[key];
+      if (previous && previous.tolerance === config.tolerance && previous.gapContent === config.gapContent
+          && previous.cycleTimeNs === config.cycleTimeNs) return null;
+
+      return rewriteWaveMetadata(source, content, key, current => {
+        const updated = { ...current, ...config };
+        if (config.cycleTimeNs === undefined) delete updated.cycleTimeNs;
+        return updated;
+      });
+    }
+
+    // Rewrite just one top-level field. Reformatting the signal arrays would
+    // turn a few bytes of undo history into a second copy of all samples.
+    function planWaveFieldEdit(source, content, key, change) {
+      let start, end, encoded;
+      let previousRange = null;
+      let prefix = '';
+      if (Object.prototype.hasOwnProperty.call(source, key)) {
+        const range = findTopLevelPropertyValueRange(content, key);
+        if (!range) throw new Error('无法定位 ' + key + '，请检查原图 JSON');
+        const fragment = content.slice(range.valueStart, range.valueEnd);
+        const codec = waveEditJson(fragment);
+        const updated = change(codec.parse(fragment), range.duplicate);
+        start = range.valueStart;
+        end = range.valueEnd;
+        previousRange = [start, end];
+        if (updated === undefined) {
+          start = range.keyStart;
+          let before = start;
+          while (before > 0 && /\s/.test(content[before - 1])) before--;
+          if (content[before - 1] === ',') start = before - 1;
+          else {
+            while (end < content.length && /\s/.test(content[end])) end++;
+            if (content[end] === ',') end++;
+          }
+          encoded = '';
+        } else encoded = codec.stringify(updated);
+      } else {
+        const close = content.lastIndexOf('}');
+        end = close;
+        while (end > 0 && /\s/.test(content[end - 1])) end--;
+        const padding = content.includes('\n') ? '\n' + getIndentAt(content, close) + '  ' : '';
+        const updated = change(undefined, false);
+        if (updated === undefined) return null;
+        start = end;
+        encoded = JSON.stringify(updated);
+        prefix = (content[end - 1] === '{' ? '' : ',') + padding + JSON.stringify(key) + ':' + (padding ? ' ' : '');
+      }
+      return { start, end, prefix, encoded, previousRange };
+    }
+
+    function rewriteWaveMetadata(source, content, key, change) {
+      const edit = planWaveFieldEdit(source, content, key, change);
+      if (!edit) return { text: content, source };
+      const { start, end, prefix, encoded, previousRange } = edit;
+      const text = content.slice(0, start) + prefix + encoded + content.slice(end);
+      const valueStart = start + prefix.length;
+      const next = sourceWithWaveMetadata(source, content, text, key, encoded ? JSON.parse(encoded) : undefined);
+      const projection = jsonWindowProjections.get(source);
+      if (projection?.text === content && projection.codec === JSON) {
+        jsonWindowProjections.set(next, { text, source: next, codec: JSON, literal: projection.literal });
+      }
+      return { text, source: next, ranges: [previousRange, encoded ? [valueStart, valueStart + encoded.length] : null] };
+    }
+
     function openWaveTimingPreview(documentName) {
       if (!prepareWaveViewDraft(documentName, 'open-timing')) return;
       const libraryId = currentWaveLibraryId;
       let lastMeta = null, lastParameterRevision = -1, prepared = null, timingDisposed = false;
+      let timingWindow;
       const getMeta = async (applying = false) => {
         if (currentWaveLibraryId !== libraryId) throw new Error('波形库已切换，请关闭并重新打开时延检查');
+        const pending = pendingHistoryForWave(documentName);
+        if (pending) {
+          try {
+            await requireRestoredWave(pending);
+          } catch (error) {
+            // A new preview would retry on the next poll and silently analyze
+            // the pre-undo document. Already loaded previews stay live.
+            if (!lastMeta && !timingDisposed && timingWindow && !timingWindow.closed) {
+              timingWindow.close();
+              setStatus(false, '打开时延检查失败：' + error.message);
+            }
+            throw error;
+          }
+        }
         const tag = await ensureWaveDocumentLoaded(documentName);
         if (!tag) throw new Error('波形图已删除或尚未加载');
         if (currentWaveLibraryId !== libraryId) throw new Error('波形库已切换，请重新打开时延检查');
@@ -25340,7 +29230,7 @@ ${lines.join('\n')}`;
         return { tag, meta };
       };
       try {
-        window.VisualWaveDromTiming.open({
+        timingWindow = window.VisualWaveDromTiming.open({
           id: libraryId + ':' + documentName,
           read: async () => {
             const { tag, meta } = await getMeta();
@@ -25370,21 +29260,23 @@ ${lines.join('\n')}`;
           },
           apply: async (config) => {
             const { tag, meta } = await getMeta(true);
-            const editJson = waveEditJson(meta.content);
-            const parsed = editJson.parse(meta.content);
-            parsed.timingCheck = Object.assign({}, parsed.timingCheck, config);
-            if (!Object.prototype.hasOwnProperty.call(config, 'cycleTimeNs')) delete parsed.timingCheck.cycleTimeNs;
-            const next = editJson.stringify(parsed, null, 2);
-            if (next === meta.content) return;
+            const updated = updateWaveTimingConfig(meta, config);
+            if (!updated) return;
+            const next = updated.text;
             if (documentName === editingWaveDocumentName) {
-              pushUndoBeforeChange(next);
-              applyEditorChange(next, editor.selectionStart, editor.selectionEnd, { skipFocus: true });
+              applyWaveMetadataEdit(meta.content, updated, 'timing-config');
             } else {
               const before = beginWaveLibraryChange();
               if (!before) throw new Error(statusText.textContent || '请先修正当前波形图的 JSON');
-              upsertSavedTag(documentName, Object.assign({}, tag, { content: next }), { skipSort: true });
+              if (!sameWaveText(getSavedTagByName(documentName)?.content, meta.content)) {
+                throw new Error('原图内容已变化，请重新应用时延配置');
+              }
+              upsertSavedTag(documentName, { ...tag, content: next }, { skipSort: true, prepared: updated });
               activeTagName = before.activeTagName;
-              pushWaveLibraryHistory(before, captureWaveLibrarySnapshot());
+              const after = captureWaveLibrarySnapshot();
+              before.timingEdit = { name: documentName, range: updated.ranges[0] };
+              after.timingEdit = { name: documentName, range: updated.ranges[1] };
+              pushWaveLibraryHistory(before, after);
               refreshWaveDocumentCard(documentName); renderNavTree();
             }
             vwdDebugLog('timing-check', { phase: 'config-applied', documentName, config });
@@ -25404,10 +29296,13 @@ ${lines.join('\n')}`;
             if (svg) {
               const lanes = getWaveLaneGroups(svg);
               restoreWaveSelection(lanes, buildSignalSourceMap(editor.value));
-              if (lanes[rowIndex]) lanes[rowIndex].scrollIntoView({ block: 'center', inline: 'nearest' });
+              if (lanes[rowIndex]) {
+                revealWaveLaneName(lanes[rowIndex]);
+                lanes[rowIndex].scrollIntoView({ block: 'center', inline: 'nearest' });
+              }
             }
           },
-          dispose: () => { timingDisposed = true; lastMeta = prepared = null; lastParameterRevision = -1; },
+          dispose: () => { timingDisposed = true; timingWindow = lastMeta = prepared = null; lastParameterRevision = -1; },
           log: (event) => vwdDebugLog('timing-check', Object.assign({ documentName }, event))
         });
       } catch (error) { setStatus(false, '无法打开时延检查：' + error.message); }
@@ -25674,20 +29569,38 @@ ${lines.join('\n')}`;
     }
 
     function releaseWaveDocumentPreview(entry, reason) {
-      if (!entry || entry.documentName === editingWaveDocumentName) return false;
+      if (!entry) return false;
+      if (entry.documentName === editingWaveDocumentName) {
+        // The editor can stay live outside the library while browsing folders.
+        if (reason !== 'directory-change' || entry.card.contains(waveContainer)) return false;
+        return clearWavePreviewDisplay(entry, reason);
+      }
       const name = entry.documentName;
       waveDocumentLoadPromises.get(name)?.cancelPreview?.();
       const tag = getSavedTagByName(name);
-      const summary = previewDocumentSummaries.get(tag);
+      let summary = previewDocumentSummaries.get(tag);
+      if (!summary && openedDocumentSummaries.has(tag) && suspendedWaveEditor?.name !== name
+          && pendingWaveActivation?.name !== name && !pendingScopeHistorySync.has(tag)) {
+        const history = documentEditorHistories.get(waveHistoryKey(name));
+        if (!history?.undo.length && !history?.redo.length) summary = openedDocumentSummaries.get(tag);
+      }
       if (summary && tag.revision === summary.revision && !dirtyWaveDocumentNames.has(name)
           && !pendingWaveDocumentDeletes.has(name)) {
-        const deferred = { ...summary, titleCache: tag.titleCache,
-          descriptionCache: tag.descriptionCache || waveDocumentMetaCache.get('saved:' + name)?.description || '' };
+        const captions = largeWaveCaptions.get(tag);
+        const deferred = { ...summary, titleCache: tag.titleCache || captions?.title || summary.titleCache,
+          presentation: tag.presentation ?? summary.presentation,
+          parameterTables: captions?.parameterTables || tag.parameterTables,
+          descriptionCache: tag.descriptionCache || captions?.description || waveDocumentMetaCache.get('saved:' + name)?.description || '' };
+        if (bigWaveBookmarks.has(tag)) bigWaveBookmarks.set(deferred, bigWaveBookmarks.get(tag));
         savedTags[findSavedTagIndex(name)] = deferred;
         savedTagByName.set(name, deferred);
       }
       waveDocumentMetaCache.delete('saved:' + name);
       waveDocumentMetaCache.delete('editor:' + name);
+      return clearWavePreviewDisplay(entry, reason);
+    }
+
+    function clearWavePreviewDisplay(entry, reason) {
       entry.queuedContent = null;
       entry.previewAnalysis = null;
       const display = ensureWavePreviewDisplay(entry);
@@ -25715,6 +29628,11 @@ ${lines.join('\n')}`;
         if (!candidate || candidate.documentName === editingWaveDocumentName) return;
         if (candidate.previewDisplay.querySelector('svg, .wave-fast-preview, .wave-error')) {
           rendered.push(candidate);
+        } else if (!candidate.previewNearViewport && candidate.previewObserved && !candidate.previewQueued
+            && candidate.documentName !== suspendedWaveEditor?.name && candidate.documentName !== pendingWaveActivation?.name
+            && openedDocumentSummaries.has(getSavedTagByName(candidate.documentName))) {
+          // A quick jump can leave before a preview paints, so it never enters the rendered LRU.
+          releaseWaveDocumentPreview(candidate, 'preview-skipped');
         }
       });
       rendered.sort((a, b) => a.lastPreviewUse - b.lastPreviewUse);
@@ -25751,7 +29669,40 @@ ${lines.join('\n')}`;
 
     const previewPalette = { codes: previewTokenCodes, other: previewFallbackCode };
 
-    function drawDensePreviewRow(context, pixels, left, y, rowHeight) {
+    const previewRowColors = ['#ffffff', '#f8fafc'];
+
+    function previewRgba(hex) {
+      const c = parseInt(hex.slice(1), 16);
+      return new Uint32Array(Uint8Array.of(c >> 16, c >> 8, c, 255).buffer)[0];
+    }
+
+    const previewRowPixels = previewRowColors.map(previewRgba);
+    const previewBodyPixels = previewBodyColors.map(color => color && previewRgba(color));
+    const previewLowPixel = previewRgba(previewColors['0']);
+    const previewHighPixel = previewRgba(previewColors['1']);
+
+    function drawDensePreviewRow(context, pixels, left, y, rowHeight, raster, background) {
+      // A fragmented row can otherwise issue thousands of fillRect calls.
+      // Reuse a single strip, with the same body and level bands as the runs below.
+      let changes = 0;
+      for (let x = 1; x < pixels.length && changes < 32; x++) {
+        if (pixels[x] !== pixels[x - 1]) changes++;
+      }
+      if (changes >= 32) {
+        const { image, words } = raster;
+        const stride = image.width;
+        for (let x = 0; x < pixels.length; x++) {
+          const bits = pixels[x];
+          const body = previewBodyPixels[bits >> 2] || background;
+          for (let i = x; i < (image.height - 1) * stride; i += stride) words[i] = body;
+          if (bits & 2) words[x + stride] = words[x + 2 * stride] = previewHighPixel;
+          const last = x + (image.height - 1) * stride;
+          words[last] = background;
+          if (bits & 1) words[last] = words[last - stride] = previewLowPixel;
+        }
+        context.putImageData(image, left, y + 5, 0, 0, pixels.length, image.height);
+        return;
+      }
       for (let x = 0; x < pixels.length;) {
         const bits = pixels[x];
         let end = x + 1;
@@ -25773,7 +29724,7 @@ ${lines.join('\n')}`;
       }
     }
 
-    function renderLargeWaveCanvasPreview(entry, source, metrics, compact) {
+    async function renderLargeWaveCanvasPreview(entry, source, metrics, compact, isCurrent) {
       const api = getBigWaveApi();
       const rows = api.previewRows(source.signal);
       const visibleRows = rows.slice(0, WAVE_PREVIEW_ROW_LIMIT);
@@ -25797,9 +29748,12 @@ ${lines.join('\n')}`;
       context.font = '12px Arial, sans-serif';
       context.textBaseline = 'middle';
       const colors = previewColors;
-      visibleRows.forEach((signal, rowIndex) => {
+      const image = previewScale < 1 ? context.createImageData(width - labelWidth, rowHeight - 9) : null;
+      const raster = image && { image, words: new Uint32Array(image.data.buffer) };
+      let previousWave, previousPixels;
+      function drawRow(signal, rowIndex) {
         const y = 28 + rowIndex * rowHeight;
-        context.fillStyle = rowIndex % 2 ? '#f8fafc' : '#ffffff';
+        context.fillStyle = previewRowColors[rowIndex % 2];
         context.fillRect(0, y, width, rowHeight);
         context.fillStyle = '#334155';
         context.fillText(String(signal.name || ''), 8, y + rowHeight / 2);
@@ -25825,8 +29779,15 @@ ${lines.join('\n')}`;
         }
         const wave = typeof signal.wave === 'string' ? signal.wave : '';
         if (previewScale < 1) {
-          const pixels = compact?.masks[rowIndex] || api.previewPixels(wave, maxWaveLength, width - labelWidth, previewPalette);
-          drawDensePreviewRow(context, pixels, labelWidth, y, rowHeight);
+          let pixels = compact?.masks[rowIndex];
+          if (!pixels) {
+            if (wave !== previousWave) {
+              previousWave = wave;
+              previousPixels = api.previewPixels(wave, maxWaveLength, width - labelWidth, previewPalette);
+            }
+            pixels = previousPixels;
+          }
+          drawDensePreviewRow(context, pixels, labelWidth, y, rowHeight, raster, previewRowPixels[rowIndex % 2]);
           return;
         }
         let previous = 'x';
@@ -25852,26 +29813,42 @@ ${lines.join('\n')}`;
           }
         }
         flushRun(limit);
-      });
+      }
+      // Paint offscreen. Yield between batches, never in the middle of a DOM swap.
+      let deadline = performance.now() + WAVE_PREVIEW_SLICE_MS;
+      for (let i = 0; i < visibleRows.length; i++) {
+        drawRow(visibleRows[i], i);
+        if (i + 1 < visibleRows.length && performance.now() >= deadline) {
+          // Boosted scheduler.yield continuations can run back to back before paint.
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (!isCurrent()) {
+            canvas.width = canvas.height = 0;
+            return null;
+          }
+          deadline = performance.now() + WAVE_PREVIEW_SLICE_MS;
+        }
+      }
       context.fillStyle = '#475569';
       context.fillText('大型波形快速预览，打开后可完整编辑', 8, 14);
-      entry.previewDisplay.replaceChildren(canvas);
+      const fragment = document.createDocumentFragment();
+      fragment.appendChild(canvas);
       if (rowCount > visibleRows.length) {
         const note = document.createElement('div');
         note.className = 'wave-fast-preview-note';
         note.textContent = '预览显示前 ' + visibleRows.length + ' 行，共 ' + rowCount + ' 行';
-        entry.previewDisplay.appendChild(note);
+        fragment.appendChild(note);
       }
-      return true;
+      return fragment;
     }
 
     let wavePreviewSkin = null;
 
-    function renderWaveSvg(display, prefix, source, reuseSkin) {
+    function renderWaveSvg(display, prefix, source, reuseSkin, preparedSvg) {
       // Inserting or removing duplicate skin IDs invalidates every live SVG use.
       // Keep the default skin outside the scrolling cards, including when no editor is mounted.
       const share = !!reuseSkin && Array.isArray(source.signal) && (!source.config?.skin || source.config.skin === 'default');
-      WaveDrom.RenderWaveForm(0, source, prefix, share && !!wavePreviewSkin);
+      if (preparedSvg) display.appendChild(preparedSvg);
+      else WaveDrom.RenderWaveForm(0, window.VisualWaveDromWaveGeometry.prepareClockSource(source), prefix, share && !!wavePreviewSkin);
       const svg = display.querySelector('svg');
       if (!svg) return null;
       if (share && !wavePreviewSkin) {
@@ -25900,7 +29877,7 @@ ${lines.join('\n')}`;
       return tag.deferred ? tag : tag.content;
     }
 
-    function renderWaveDocumentPreview(entry, tag, preparedAnalysis, options) {
+    async function renderWaveDocumentPreview(entry, tag, preparedAnalysis, options) {
       const opts = options || {};
       if (!entry || !tag || tag.name === editingWaveDocumentName || !entry.card.isConnected) return false;
       const compact = tag.deferred ? preparedAnalysis : null;
@@ -25915,30 +29892,30 @@ ${lines.join('\n')}`;
         return true;
       }
 
-      const viewport = captureWaveLibraryViewport();
-      clearFrozenWaveLabelsForHost(display);
-      display.querySelectorAll('canvas').forEach(canvas => { canvas.width = 0; canvas.height = 0; });
-      display.innerHTML = '';
-      syncWaveDocumentDescriptionWidth(display);
+      const key = wavePreviewKey(tag);
+      const libraryId = currentWaveLibraryId;
+      const isCurrent = () => {
+        const current = getSavedTagByName(entry.documentName);
+        return !pageExitStateFlushed && entry.card.isConnected && currentWaveLibraryId === libraryId
+          && entry.documentName !== editingWaveDocumentName && entry.queuedContent !== null
+          && (!entry.previewObserved || entry.previewNearViewport)
+          && waveLibraryCardCache.get(entry.documentName) === entry
+          && current && wavePreviewKey(current) === key
+          && window.VisualWaveDromParameters.getRevision() === parameterRevision;
+      };
       const hasPrepared = preparedAnalysis && preparedAnalysis.text === tag.content;
       const meta = compact ? {
         source: compact.source, renderSource: getWaveRenderSource(compact.source, false, false)
       } : hasPrepared ? {
         source: preparedAnalysis.ok ? preparedAnalysis.source : null,
-        renderSource: preparedAnalysis.ok ? getWaveRenderSource(preparedAnalysis.source, false, false, tag.content) : null,
+        renderSource: preparedAnalysis.parameterRevision === parameterRevision && preparedAnalysis.renderSource
+          ? preparedAnalysis.renderSource
+          : (preparedAnalysis.ok ? getWaveRenderSource(preparedAnalysis.source, false, false, tag.content) : null),
         error: preparedAnalysis.ok ? null : new Error(preparedAnalysis.error || '无效 JSON')
       } : getWaveDocumentMeta(tag, false);
-      if (meta.error || !meta.renderSource) {
-        showWaveError(display, '波形图渲染失败: ' + (meta.error && meta.error.message ? meta.error.message : '无效 JSON'));
-        entry.renderedContent = wavePreviewKey(tag);
-        entry.renderedParameterRevision = parameterRevision;
-        entry.lastPreviewUse = ++waveLibraryPreviewUseSequence;
-        setWavePreviewLoadingState(entry, false);
-        trimRenderedWavePreviews(entry);
-        restoreWaveDocumentViewport(viewport);
-        return false;
-      }
+      let viewport;
       try {
+        if (meta.error || !meta.renderSource) throw meta.error || new Error('无效 JSON');
         const metrics = compact || hasPrepared ? preparedAnalysis.metrics
           : (getBigWaveApi() ? getBigWaveApi().measureSource(meta.renderSource) : null);
         const useCanvas = !opts.forceSvg && metrics && (
@@ -25946,8 +29923,18 @@ ${lines.join('\n')}`;
           || metrics.maxWaveLength >= WAVE_PREVIEW_CANVAS_COLUMN_THRESHOLD
           || (metrics.sparseCount && metrics.maxWaveLength > BIG_WAVE_MAX_WINDOW_COLUMNS)
         );
+        const preview = useCanvas
+          ? await renderLargeWaveCanvasPreview(entry, meta.renderSource, metrics, compact, isCurrent) : null;
+        if (!isCurrent()) return false;
+        // Capture only after drawing: the user may have scrolled during a batch.
+        viewport = captureWaveLibraryViewport();
+        clearFrozenWaveLabelsForHost(display);
+        display.querySelectorAll('canvas').forEach(canvas => { canvas.width = 0; canvas.height = 0; });
+        display.replaceChildren();
+        syncWaveDocumentDescriptionWidth(display);
         if (useCanvas) {
-          if (!renderLargeWaveCanvasPreview(entry, meta.renderSource, metrics, compact)) throw new Error('未生成 Canvas');
+          if (!preview) throw new Error('未生成 Canvas');
+          display.appendChild(preview);
         } else {
           const renderSource = getWaveRenderSource(projectShortSparseWave(meta.renderSource, metrics), true, true);
           renderWavePreviewSvg(entry, display, renderSource);
@@ -25968,6 +29955,8 @@ ${lines.join('\n')}`;
         });
         return true;
       } catch (error) {
+        if (!isCurrent()) return false;
+        if (!viewport) viewport = captureWaveLibraryViewport();
         showWaveError(display, '波形图渲染失败: ' + (error && error.message ? error.message : '无效 JSON'));
         entry.renderedContent = wavePreviewKey(tag);
         entry.renderedParameterRevision = parameterRevision;
@@ -25981,8 +29970,17 @@ ${lines.join('\n')}`;
       }
     }
 
-    function runWaveLibraryPreviewQueue() {
-      waveLibraryPreviewWorkHandle = null;
+    async function runWaveLibraryPreviewQueue() {
+      // Keep the queue reserved while the detached canvas yields to input.
+      try {
+        await processWaveLibraryPreviewQueue();
+      } finally {
+        waveLibraryPreviewWorkHandle = null;
+        scheduleWaveLibraryPreviewWork();
+      }
+    }
+
+    async function processWaveLibraryPreviewQueue() {
       // An idle callback can still fire between beforeunload and pagehide.
       if (pageExitStateFlushed) return;
       if (waveLibraryPreviewQueue.length > 1) {
@@ -26007,15 +30005,16 @@ ${lines.join('\n')}`;
           // A queued preview must not restart a failed open. Explicit opens still retry.
           if (entry.failedLoadTag === tag) continue;
           if (entry.previewAnalysis?.content === tag) {
-            renderWaveDocumentPreview(entry, tag, entry.previewAnalysis.result);
+            const prepared = entry.previewAnalysis.result;
             entry.previewAnalysis = null;
+            await renderWaveDocumentPreview(entry, tag, prepared);
             break;
           }
           // Limit large buffers and worker heaps to one background document.
           if (canCompactWavePreview(tag)) {
-            const busy = Array.from(waveDocumentLoadPromises.values()).find(job => job.cancelPreview);
+            const busy = Array.from(waveDocumentLoadPromises.values()).find(job => job.cancelPreview || job.previewWait);
             if (busy) {
-              busy.promise.then(() => {
+              (busy.previewWait || busy.promise).then(() => {
                 if (entry.card.isConnected && getSavedTagByName(tag.name) === tag) {
                   queueWaveLibraryPreview(entry, tag, false);
                 }
@@ -26023,7 +30022,7 @@ ${lines.join('\n')}`;
               continue;
             }
           }
-          ensureWaveDocumentLoaded(tag.name, true).then((loaded) => {
+          ensureWaveDocumentLoaded(tag.name, 'preview').then((loaded) => {
             if (loaded && entry.card.isConnected && loaded === getSavedTagByName(tag.name)) {
               queueWaveLibraryPreview(entry, loaded, true);
             }
@@ -26048,14 +30047,13 @@ ${lines.join('\n')}`;
               }
             });
           } else if (!entry.analysisPending) {
-            renderWaveDocumentPreview(entry, tag, prepared && prepared.result);
             entry.previewAnalysis = null;
+            await renderWaveDocumentPreview(entry, tag, prepared && prepared.result);
           }
         }
         // Yield between previews even when an idle deadline still has time remaining.
         break;
       }
-      if (waveLibraryPreviewQueue.length > 0) scheduleWaveLibraryPreviewWork();
     }
 
     function scheduleWaveLibraryPreviewWork() {
@@ -26139,6 +30137,16 @@ ${lines.join('\n')}`;
       display.replaceChildren();
       entry.renderedContent = null;
       setWavePreviewLoadingState(entry, true);
+      // Reuse the exact full source just rendered, not the visible row/column window.
+      if (tag && !tag.deferred && tag.content.length >= WAVE_PREVIEW_WORKER_PARSE_THRESHOLD
+          && tag.content === lastRenderedWaveText && tag.content === jsonDocumentSourceText
+          && lastRenderedWaveShape?.document === currentName && lastRenderedWaveShape.library === currentWaveLibraryId
+          && jsonDocumentSource && lastRenderedWaveSource && lastRenderedParameterRevision === window.VisualWaveDromParameters.getRevision()) {
+        entry.previewAnalysis = { content: tag.content, result: {
+          ok: true, text: tag.content, source: jsonDocumentSource, renderSource: lastRenderedWaveSource,
+          parameterRevision: lastRenderedParameterRevision, metrics: getBigWaveApi()?.measureSource(lastRenderedWaveSource)
+        } };
+      }
       if (tag) queueWaveLibraryPreview(entry, tag, true);
     }
 
@@ -26196,6 +30204,7 @@ ${lines.join('\n')}`;
           entry.previewNearViewport = false;
         }
         entry.previewQueued = false;
+        entry.previewAnalysis = null;
         waveContainer.hidden = false;
         const hostChanged = waveContainer.parentNode !== entry.previewHost
           || entry.previewHost.childNodes.length !== 1
@@ -26266,14 +30275,12 @@ ${lines.join('\n')}`;
 
     function renderWaveLibrary() {
       if (!waveLibraryContainer) return;
-      if (!isWaveDromReady() || !navTreeState) {
-        waveLibraryContainer.hidden = true;
-        return;
-      }
-
-      const selected = getNavNodeById(navTreeState, selectedNavNodeId) || navTreeState;
-      // A cached preview must not become editable before its actual library has loaded.
-      if (waveLibraryInitializationError || waveLibraryInitializationPending
+      // Mount the verified single document before measuring its column window.
+      // Measuring the hidden outer panel binds the navigator to the wrong host.
+      const mountingSingle = singleWaveViewActive && applyingWaveLibraryBundle
+        && editingWaveDocumentName === requestedWaveDocumentName
+        && !savedTagByName.get(requestedWaveDocumentName)?.deferred;
+      if (waveLibraryInitializationError || (waveLibraryInitializationPending && !mountingSingle)
           || (singleWaveViewActive && !savedTagByName.has(requestedWaveDocumentName))) {
         mountWaveContainerOutsideLibrary();
         waveContainer.hidden = true;
@@ -26309,6 +30316,11 @@ ${lines.join('\n')}`;
         waveLibraryContainer.hidden = false;
         return;
       }
+      if (!isWaveDromReady() || !navTreeState) {
+        waveLibraryContainer.hidden = true;
+        return;
+      }
+      const selected = getNavNodeById(navTreeState, selectedNavNodeId) || navTreeState;
       const documentEntries = singleWaveViewActive
         ? [{
           name: requestedWaveDocumentName,
@@ -26322,8 +30334,9 @@ ${lines.join('\n')}`;
       const showStandaloneWave = !singleWaveViewActive
         && selected.id === 'nav-root'
         && documentNames.length === 0;
-      snapshotActiveWavePreview(activeName);
+      if (activeName) snapshotActiveWavePreview(activeName);
       if (!activeName) {
+        if (waveContainer.closest('.wave-document-card')) clearFrozenWaveLabelsForHost(waveContainer);
         mountWaveContainerOutsideLibrary();
         waveContainer.hidden = !showStandaloneWave;
       } else {
@@ -26393,6 +30406,9 @@ ${lines.join('\n')}`;
 
       if (!isWaveDromReady()) return;
 
+      // These standalone images use the same default skin. Build it once,
+      // then copy just the glyphs referenced after transition alignment.
+      let skin;
       LEGEND_ITEMS.forEach((item, index) => {
         const container = document.getElementById('legend-wave-' + index);
         if (!container) return;
@@ -26401,16 +30417,27 @@ ${lines.join('\n')}`;
         displayDiv.id = prefix + '0';
         container.appendChild(displayDiv);
         try {
-          WaveDrom.RenderWaveForm(0, item.wave, prefix, false);
-          alignWaveDataToCycleGrid(displayDiv, item.wave);
-          // Each WaveDrom SVG embeds the whole skin with the same IDs. Isolate
-          // the legend from live waveforms and keep only its referenced glyphs.
+          WaveDrom.RenderWaveForm(0, item.wave, prefix, !!skin);
           const svg = displayDiv.querySelector('svg');
           svg.remove();
-          const glyphs = new Set(Array.from(svg.querySelectorAll('use'), use => use.href.baseVal));
-          // Data transitions also reference clip paths, not just <use> glyphs.
-          for (const def of svg.querySelectorAll('defs > g[id]')) {
-            if (!glyphs.has('#' + def.id)) def.remove();
+          if (!skin) {
+            const defs = svg.querySelector('defs');
+            const glyphs = new Map();
+            for (const def of svg.querySelectorAll('defs > g[id]')) {
+              glyphs.set('#' + def.id, def);
+              def.remove();
+            }
+            skin = { style: svg.querySelector('style'), defs: defs.cloneNode(true), glyphs };
+          } else {
+            svg.prepend(skin.style.cloneNode(true), skin.defs.cloneNode(true));
+          }
+          // Legends have no data labels or edges to measure in the live page.
+          window.VisualWaveDromWaveGeometry.prepareDataTransitions(svg, item.wave);
+          const refs = new Set(Array.from(svg.querySelectorAll('use'), use => use.href.baseVal));
+          const defs = svg.querySelector('defs');
+          for (const ref of refs) {
+            const glyph = skin.glyphs.get(ref);
+            if (glyph) defs.appendChild(glyph.cloneNode(true));
           }
           const preview = document.createElement('img');
           preview.alt = '';
@@ -27150,6 +31177,7 @@ ${lines.join('\n')}`;
     function cloneSignalRow(signal) {
       const copy = JSON.parse(JSON.stringify(signal || {}));
       delete copy.node;
+      if (copy.scope) delete copy.scope.importPreset;
       return copy;
     }
 
@@ -27232,11 +31260,20 @@ ${lines.join('\n')}`;
       }
       const locations = collectSignalLocations(parsed.signal);
       const occupied = new Set(locations.map(location => arrayMemberKey(location.signal)).filter(Boolean));
+      const cut = vimRegister.cut;
+      const moving = cut && cut.documentName === editingWaveDocumentName && cut.isCurrentLibrary();
+      // Undo or a fresh import may already have restored the original row.
+      const ownedNames = moving && new Set(locations.filter(({ signal }) => signal.scope?.importPreset)
+        .map(({ signal }) => signal.name));
       let bindings = captureSignalConfigs(parsed);
       const rows = [];
       for (let i = 0; i < repeat; i++) {
         register.rows.forEach((row, index) => {
           const copy = cloneSignalRow(row);
+          if (moving && cut.presets[index] && !ownedNames.has(copy.name)) {
+            copy.scope.importPreset = cut.presets[index];
+            ownedNames.add(copy.name);
+          }
           // A cut member can rejoin its array; a duplicate would invalidate the whole group.
           const member = arrayMemberKey(copy);
           if (member && occupied.has(member)) detachArrayMember(copy);
@@ -27261,9 +31298,7 @@ ${lines.join('\n')}`;
         insertedFlatIndex = locations.length;
       }
 
-      restoreSignalConfigs(parsed, bindings);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, locations.map((location) => location.signal));
-      pushUndoBeforeChange();
+      if (!prepareSignalRowChange(parsed, locations.map(location => location.signal), bindings)) return false;
       const newText = editJson.stringify(parsed, null, 2);
       rows.forEach((_row, offset) => {
         adjustConnectionPointAfterRowInsert(insertedFlatIndex + offset);
@@ -27273,6 +31308,7 @@ ${lines.join('\n')}`;
       const entry = buildSignalSourceMap(newText)[newIndex];
       setSelectedSignal(newIndex, Math.max(0, selectedWaveColumnIndex));
       applyEditorChange(newText, entry ? entry.start : newText.length, entry ? entry.end : newText.length);
+      delete vimRegister.cut;
       scheduleFormatAfterWaveChange();
       setStatus(true, '已粘贴 ' + rows.length + ' 行（未复制 node）');
       return true;
@@ -27337,6 +31373,12 @@ ${lines.join('\n')}`;
       const deleted = locations.slice(start, end + 1);
       const bindings = captureSignalConfigs(parsed);
       const register = makeRowRegister(deleted.map(item => cloneSignalRow(item.signal)), start, parsed, bindings, locations, editJson);
+      // Only the first paste back into this chart is a move. Keep the normal
+      // register rows detached for copies, repeated pastes and other charts.
+      const presets = deleted.map(({ signal }) => signal.scope?.importPreset);
+      if (presets.some(Boolean)) {
+        register.cut = { presets, documentName: editingWaveDocumentName, isCurrentLibrary: captureWaveLibraryWriteTarget() };
+      }
       for (let i = end; i >= start; i--) {
         const location = locations[i];
         const liveIndex = location.parent.indexOf(location.signal);
@@ -27344,11 +31386,8 @@ ${lines.join('\n')}`;
       }
       pruneEmptySignalGroups(parsed.signal, new Set(deleted.map(item => item.parent)));
 
-      restoreSignalConfigs(parsed, bindings);
       cleanupConnectionsAfterRowDelete(parsed);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, locations.map((location) => location.signal));
-
-      pushUndoBeforeChange();
+      if (!prepareSignalRowChange(parsed, locations.map(location => location.signal), bindings)) return false;
       vimRegister = register;
       const newText = editJson.stringify(parsed, null, 2);
       for (let i = end; i >= start; i--) {
@@ -27396,9 +31435,7 @@ ${lines.join('\n')}`;
         parsed.signal.push(row);
         newIndex = locations.length;
       }
-      restoreSignalConfigs(parsed, bindings);
-      adjustEdgeLabelOffsetsAfterRowChange(parsed, locations.map(location => location.signal));
-      pushUndoBeforeChange();
+      if (!prepareSignalRowChange(parsed, locations.map(location => location.signal), bindings)) return false;
       const newText = editJson.stringify(parsed, null, 2);
       adjustConnectionPointAfterRowInsert(newIndex);
       adjustPendingNameEditAfterRowInsert(newIndex);
@@ -27625,7 +31662,7 @@ ${lines.join('\n')}`;
       const drawGroup = lane && lane.querySelector('[id^="wavelane_draw_"]');
       if (!drawGroup) return false;
       const dataText = drawGroup.querySelector(
-        'text.wave-data-text[data-vwd-data-index="' + slot.dataIdx + '"]'
+        '.wave-data-text[data-vwd-data-index="' + slot.dataIdx + '"]'
       );
       const renderContext = getBigWaveRowRenderContext(
         selectedSignalIndex,
@@ -27649,10 +31686,8 @@ ${lines.join('\n')}`;
         dataText,
         Number.NaN
       );
-      const dataValues = normalizeWaveDataValues(entry.signal.data);
-      const value = dataValues[slot.dataIdx] !== undefined
-        ? String(dataValues[slot.dataIdx])
-        : '';
+      const label = waveDataLabelAt(entry.signal, slot);
+      const value = label === undefined ? '' : String(label);
       vimDirectInlineEditActive = true;
       startInlineEdit(dataText || { textContent: value }, entry, 'data', slot.dataIdx, anchor);
       if (!inlineEditActive) {
@@ -27876,6 +31911,17 @@ ${lines.join('\n')}`;
         : recover();
     }
 
+    async function waitForWaveHistoryBeforeSave(run, message) {
+      const previous = message?.textContent;
+      if (message) message.textContent = '正在等待撤销或重做完成…';
+      const completed = await run.done;
+      if (message) message.textContent = previous;
+      if (completed && run.isCurrent() && !waveHistoryRun) return true;
+      waveLibrarySaveErrorMessage = '撤销或重做未完成，已停止保存。请核对当前内容后重试。';
+      setStatus(false, waveLibrarySaveErrorMessage);
+      return false;
+    }
+
     async function performCurrentWaveLibrarySave(options = {}) {
       if (pendingWaveDocumentDeletes.size) {
         const generation = waveLibraryLoadGeneration;
@@ -27951,7 +31997,7 @@ ${lines.join('\n')}`;
 
     function openWaveLibrarySaveAs() {
       if (waveLibraryInitializationPending || !currentWaveLibraryId || waveLibrarySaveOperation) return;
-      const modal = document.getElementById('wave-library-save-as-modal');
+      const modal = waveLibrarySaveAsModal;
       const input = document.getElementById('wave-library-save-as-path');
       const original = currentWaveLibraryPath || currentWaveLibraryFile || 'wave-library.sqlite';
       input.value = original.replace(/\.sqlite$/i, '') + '-copy.sqlite';
@@ -27964,12 +32010,13 @@ ${lines.join('\n')}`;
 
     async function saveWaveLibraryAs() {
       if (waveLibrarySaveOperation) return;
-      const modal = document.getElementById('wave-library-save-as-modal');
+      const modal = waveLibrarySaveAsModal;
       const input = document.getElementById('wave-library-save-as-path');
       const status = document.getElementById('wave-library-save-as-status');
       const target = input.value.trim();
       if (!/\.sqlite$/i.test(target)) { status.hidden = false; status.textContent = '请填写 .sqlite 文件名或路径'; return; }
       const libraryId = currentWaveLibraryId;
+      const pendingHistory = waveHistoryRun;
       status.hidden = false; status.textContent = '正在另存为...';
       modal.querySelectorAll('button, input').forEach(node => { node.disabled = true; });
       const operation = (async () => {
@@ -27982,6 +32029,9 @@ ${lines.join('\n')}`;
             ? await window.showSaveFilePicker({ suggestedName: fileName, types: [{ description: 'SQLite 波形库', accept: {'application/vnd.sqlite3': ['.sqlite']} }] })
             : null;
           if (handle && (await handle.getFile()).size > 0) throw new Error('目标文件已存在，请选择新的文件名，避免覆盖其他波形库');
+          if (pendingHistory && !await waitForWaveHistoryBeforeSave(pendingHistory, status)) {
+            throw new Error(waveLibrarySaveErrorMessage);
+          }
           if (waveLibraryServerMode && waveLibraryServerRecovery && !await ensureWaveLibraryServiceForSave(modal)) {
             throw new Error(waveLibrarySaveErrorMessage || '本地服务未恢复');
           }
@@ -28046,8 +32096,8 @@ ${lines.join('\n')}`;
       const operation = (async () => {
         let saved = false;
         try {
-          let ready = !waveLibraryServerMode || !waveLibraryServerRecovery
-            || await ensureWaveLibraryServiceForSave();
+          let ready = !waveHistoryRun || await waitForWaveHistoryBeforeSave(waveHistoryRun, waveLibrarySaveMessage);
+          if (ready && waveLibraryServerMode && waveLibraryServerRecovery) ready = await ensureWaveLibraryServiceForSave();
           if (ready) saved = await performCurrentWaveLibrarySave();
           if (!saved && ready && waveLibraryServerMode && waveLibraryServerRecovery) {
             const result = await probeWaveLibraryService();
@@ -28154,8 +32204,8 @@ ${lines.join('\n')}`;
       vwdDebugLog('vim', { phase: 'command', action, scope, count: data.count, direction: data.direction });
       switch (action) {
         case 'escape': return escapeVimMode();
-        case 'undo': undo(); return true;
-        case 'redo': redo(); return true;
+        case 'undo': requestWaveHistoryShortcut(false, data.repeat); return true;
+        case 'redo': requestWaveHistoryShortcut(true, data.repeat); return true;
         case 'open-command': return openVimCommandBar();
         case 'show-help': showVimHelp(); return true;
         case 'save-library': void saveCurrentWaveLibrary(); return true;
@@ -28194,7 +32244,7 @@ ${lines.join('\n')}`;
             refreshVimWaveSelection();
             if (vimController) vimController.setMode('normal');
           } else {
-            beginGroupPick();
+            toggleGroupPick();
           }
           return true;
         }
@@ -28239,7 +32289,9 @@ ${lines.join('\n')}`;
     }
 
     editor.addEventListener('input', () => {
+      clearSourcePickState('json-edit');
       waveInteractionRevision++;
+      clearCompactEditPlan();
       pendingWaveJsonSelection = null;
       updateLineNumbers();
       captureUndoIfNeeded();
@@ -28262,6 +32314,11 @@ ${lines.join('\n')}`;
 
     document.addEventListener('pointerdown', (e) => {
       const target = e.target && e.target.closest ? e.target : null;
+      if (e.isPrimary !== false && e.button === 0) {
+        waveSelectionDrag?.interrupt();
+        waveDataFillDrag?.cancel();
+        if (edgeLabelDragState) finishEdgeLabelDrag(null, true);
+      }
       if (e.pointerType === 'touch' && !e.isPrimary) {
         if (waveSelectionDrag) waveSelectionDrag.tap = null;
         waveClassGesture?.cancel();
@@ -28288,6 +32345,7 @@ ${lines.join('\n')}`;
       const interactiveWaveControl = !!(target && target.closest('input, textarea, select, button, [contenteditable="true"], .wave-document-description-shell'));
       if (e.button === 0) vimController?.cancelSequence();
       if (insideJsonEditor) {
+        refreshPendingJsonView();
         setKeyboardInputScope('json', 'json-pointer');
       } else if (insideWaveArea && !interactiveWaveControl) {
         if (e.button === 0 && vimController?.getState().mode === 'visual') {
@@ -28295,7 +32353,9 @@ ${lines.join('\n')}`;
           vimController.setMode('normal');
         }
         setKeyboardInputScope('wave', 'wave-pointer');
-        if (wavePanel) {
+        // Blurring on press can redraw the SVG before release and swallow the
+        // click on the next cell. Leave focus on the draft until that click.
+        if (wavePanel && !keepDataEditorFocus(e)) {
           try { wavePanel.focus({ preventScroll: true }); } catch (_e) { wavePanel.focus(); }
         }
       } else {
@@ -28338,6 +32398,37 @@ ${lines.join('\n')}`;
       finalizeUndoBurst();
     });
 
+    // Disabling a button or tabbing out can leave focus on the body.
+    // Intercept before either the parameter or the waveform shortcuts run.
+    const waveActionModals = [waveLibrarySaveModal, waveLibrarySaveAsModal, waveCopyModal, waveScreenshotRangeModal];
+    window.addEventListener('keydown', (event) => {
+      const modal = waveActionModals.find(node => node && !node.hidden);
+      if (!modal) return;
+      if (event.key === 'Escape' && (modal === waveCopyModal || modal === waveScreenshotRangeModal)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (modal === waveCopyModal) closeWaveCopyModal();
+        else closeWaveScreenshotRangeModal(null);
+        return;
+      }
+      if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const controls = Array.from(modal.querySelectorAll('button:enabled, input:enabled'))
+          .filter(node => node.getClientRects().length);
+        if (!controls.length) return;
+        const index = controls.indexOf(document.activeElement);
+        const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
+        controls[next].focus({ preventScroll: true });
+        return;
+      }
+      if (!modal.contains(event.target)) {
+        event.stopImmediatePropagation();
+        if (isUndoShortcut(event) || isRedoShortcut(event)
+            || (!event.ctrlKey && !event.metaKey && !event.altKey)) event.preventDefault();
+      }
+    }, true);
+
     document.addEventListener('keydown', (e) => {
       if (presenterWaveViewActive || scopeWaveViewActive) return;
       if (edgeLabelDragState) {
@@ -28361,6 +32452,14 @@ ${lines.join('\n')}`;
       }
       const target = e.target && e.target.closest ? e.target : null;
       if (target?.closest('.modal-overlay, dialog[open], .wave-document-description-editor, .vwd-big-wave-jump')) return;
+      if (groupPickActive && e.key === 'Escape' && !e.defaultPrevented && !e.isComposing
+          && e.keyCode !== 229 && !isJsonEditorTarget(target) && !isVisibleModalOpen() && !inlineEditActive
+          && !target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelGroupPick();
+        return;
+      }
       if (handleTextEditModeEscape(e)) return;
       // Text fields own their draft and native undo chain. Only the JSON editor uses wave history.
       if (!isJsonEditorTarget(target) && target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
@@ -28549,7 +32648,7 @@ ${lines.join('\n')}`;
       closeWaveLibrarySaveModal();
     });
     document.getElementById('wave-library-save-as-confirm').addEventListener('click', () => { void saveWaveLibraryAs(); });
-    document.getElementById('wave-library-save-as-cancel').addEventListener('click', () => { document.getElementById('wave-library-save-as-modal').hidden = true; });
+    document.getElementById('wave-library-save-as-cancel').addEventListener('click', () => { waveLibrarySaveAsModal.hidden = true; });
     document.getElementById('wave-library-save-as-browse').addEventListener('click', () => {
       void pickWaveLibraryPath('save-library', document.getElementById('wave-library-save-as-path'), document.getElementById('wave-library-save-as-status'));
     });
@@ -28678,27 +32777,13 @@ ${lines.join('\n')}`;
         const option = event.target && event.target.closest
           ? event.target.closest('[data-copy-mode]')
           : null;
-        if (!option) return;
-        const documentName = pendingWaveCopyDocumentName;
-        const button = pendingWaveCopyButton;
+        if (!option || option.disabled || !pendingWaveCopy) return;
+        const { documentName, button } = pendingWaveCopy;
         const mode = option.dataset.copyMode;
         closeWaveCopyModal();
         void copyWaveDocumentScreenshot(documentName, button, mode);
       });
     }
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && waveCopyModal && !waveCopyModal.hidden) {
-        event.preventDefault();
-        closeWaveCopyModal();
-        return;
-      }
-      if (event.key === 'Escape'
-          && waveScreenshotRangeModal
-          && !waveScreenshotRangeModal.hidden) {
-        event.preventDefault();
-        closeWaveScreenshotRangeModal(null);
-      }
-    }, true);
     document.getElementById('btn-undo').addEventListener('click', undo);
     document.getElementById('btn-redo').addEventListener('click', redo);
     bindEditorHistorySettings();
@@ -28754,7 +32839,7 @@ ${lines.join('\n')}`;
           const checkCancellation = () => {
             if (cancellationAllowed) throwIfImportAborted(signal);
           };
-          const reportApplyStage = async (stage, yieldBeforeWork) => {
+          const reportApplyStage = async (stage, yieldBeforeWork, paint = false) => {
             checkCancellation();
             if (importOptions && typeof importOptions.onProgress === 'function') {
               importOptions.onProgress({ phase: 'applying', stage });
@@ -28765,7 +32850,8 @@ ${lines.join('\n')}`;
               elapsedMs: Date.now() - applyStartedAt
             });
             if (yieldBeforeWork) {
-              await new Promise((resolve) => setTimeout(resolve, 0));
+              if (paint) await yieldBrowserPaint();
+              else await new Promise((resolve) => setTimeout(resolve, 0));
               checkCancellation();
             }
           };
@@ -28789,16 +32875,27 @@ ${lines.join('\n')}`;
           await reportApplyStage('writing', true);
           checkCancellation();
           checkImportTarget(true);
-          if (importOptions && typeof importOptions.onCancelableChange === 'function') {
-            importOptions.onCancelableChange(false);
+          const scrollEnd = reserveImportScrollRange(resolvedPayload.updates?.length || 0);
+          let result, largeChange;
+          try {
+            result = await applyImportedWaveRows(resolvedPayload, {
+              target: importOptions.target,
+              signal,
+              onCommit() {
+                cancellationAllowed = false;
+                importOptions.onCancelableChange?.(false);
+              },
+              createMissing: true,
+              replaceScopeFormulas: true,
+              replaceScopeMultiWaves: true
+            });
+            // Let the scheduled SVG swap paint before serializing the recovery
+            // record. Both can be expensive on a large preset replacement.
+            largeChange = result.changed && !scopeWaveViewActive && editor.value.length >= JSON_LARGE_TEXT_THRESHOLD;
+            await reportApplyStage('reconciling', true, largeChange);
+          } finally {
+            scrollEnd?.remove();
           }
-          cancellationAllowed = false;
-          const result = applyImportedWaveRows(resolvedPayload, {
-            createMissing: true,
-            replaceScopeFormulas: true,
-            replaceScopeMultiWaves: true
-          });
-          await reportApplyStage('reconciling', true);
           checkImportTarget();
           const previousScopeState = scopeTransientStates.get(scopeTransientStateKey(currentWaveLibraryId, documentName));
           const scopeTransientState = reconcileScopeTransientStateAfterCollectionImport(
@@ -28811,12 +32908,12 @@ ${lines.join('\n')}`;
           const pendingChanges = waveLibraryStructureDirty || dirtyWaveDocumentNames.size || deletedDocumentRevisions.size
             || getSavedTagByName(documentName)?.content !== editor.value;
           if (result.changed || pendingChanges) {
-            await reportApplyStage('saving', true);
+            await reportApplyStage('saving', true, largeChange);
             checkImportTarget();
             await persistImportedWaveRows(result);
             checkImportTarget();
           }
-          if (result.changed || JSON.stringify(previousScopeState ?? null) !== JSON.stringify(scopeTransientState)) {
+          if (result.changed || JSON.stringify(previousScopeState ?? null) !== JSON.stringify(scopeStateWithoutImport(scopeTransientState))) {
             await reportApplyStage('notifying', true);
             checkImportTarget();
             if (!scopeWaveViewActive) notifyOpenScopeWindowsAfterCollectionImport(documentName, scopeTransientState);
@@ -28837,9 +32934,21 @@ ${lines.join('\n')}`;
       document.getElementById('btn-import-wave-collection-shortcut')
     ].forEach((importWaveCollectionButton) => {
       if (!importWaveCollectionButton) return;
-      importWaveCollectionButton.addEventListener('click', () => {
+      importWaveCollectionButton.addEventListener('click', async () => {
         if (!waveCollectionImporter) {
           setStatus(false, '预设集合导入模块未加载');
+          return;
+        }
+        // A preview can be visible before the selected chart owns the editor.
+        if (waveLibraryInitializationPending && waveLibraryInitializationOperation) {
+          const library = currentWaveLibraryId;
+          const target = pendingInitialWaveOpen?.name || pendingWaveActivation?.name;
+          await waveLibraryInitializationOperation;
+          if (waveLibraryInitializationError || (library && library !== currentWaveLibraryId)
+              || (target && target !== (pendingWaveActivation?.name || editingWaveDocumentName))) return;
+        }
+        if (pendingWaveActivation) {
+          pendingWaveActivation.afterOpen = () => waveCollectionImporter.open();
           return;
         }
         waveCollectionImporter.open();
@@ -28858,7 +32967,8 @@ ${lines.join('\n')}`;
           throw new Error('波形图或波形库已切换，请重新打开 RTL 导入');
         }
         checkWaveImportTarget(target);
-        const result = applyImportedWaveRows(payload, {
+        const result = await applyImportedWaveRows(payload, {
+          target,
           createMissing: true, replaceScopeFormulas: true, replaceScopeMultiWaves: true
         });
         await persistImportedWaveRows(result, payload);
@@ -28880,7 +32990,7 @@ ${lines.join('\n')}`;
     document.getElementById('btn-copy-wave-selection').addEventListener('click', copySelectedWaveRange);
     document.getElementById('btn-paste-wave-selection').addEventListener('click', pasteCopiedWaveRange);
     document.getElementById('btn-delete-signal').addEventListener('click', () => deleteSelectedSignalRow());
-    document.getElementById('btn-group-signal').addEventListener('click', () => groupSelectedSignalRow());
+    document.getElementById('btn-group-signal').addEventListener('click', toggleGroupPick);
     document.getElementById('btn-move-signal-up').addEventListener('click', () => { void moveSelectedSignalRow(-1); });
     document.getElementById('btn-move-signal-down').addEventListener('click', () => { void moveSelectedSignalRow(1); });
     document.getElementById('btn-add-connection').addEventListener('click', () => {
@@ -28922,6 +33032,7 @@ ${lines.join('\n')}`;
       window.__vwdGetDebugLogText = () => getDebugLogText();
       window.__vwdClearDebugLogs = () => {
         vwdDebugLogEntries.length = 0;
+        debugLogChars = 0;
       };
       window.__vwdGetConnectionState = () => ({
         connectionPickActive,
@@ -29066,6 +33177,11 @@ ${lines.join('\n')}`;
         }, 110);
       }
       wavePanel.addEventListener('wheel', handleWavePanelWheelPaging, { passive: false });
+      // Cancel the focus change, not pointerdown: WebKit needs that event
+      // to generate a click after a tap.
+      wavePanel.addEventListener('mousedown', event => {
+        if (keepDataEditorFocus(event)) event.preventDefault();
+      }, true);
       wavePanel.addEventListener('pointerdown', event => {
         cancelWavePanelWheelScroll();
         bigWaveViewportState.wheelStart = null;
@@ -29080,16 +33196,24 @@ ${lines.join('\n')}`;
         if (scroller === wavePanel) {
           const top = wavePanel.scrollTop, now = performance.now();
           if (Math.abs(top - wavePanelScrollSample.top) > 0.5) {
+            if (pendingWaveActivation) {
+              pendingWaveActivation.heldTop = null;
+              pendingWaveActivation.scrollOnOpen = false;
+            }
             waveLibraryPreviewResumeAt = now + 100;
             deferWaveHover();
           }
           wavePanelScrollSample = { top, time: now };
+          waveSelectionDrag?.refresh(null, 'vertical');
+          if (edgeLabelDragState) scheduleEdgeLabelDrag();
           if (wavePanelWheelScroll && Math.abs(top - wavePanelWheelScroll.lastTop) > 1) cancelWavePanelWheelScroll();
         }
         if (!scroller || !scroller.classList
             || !scroller.classList.contains('wave-document-preview-scroll')
             || !scroller.contains(waveContainer)) return;
         deferWaveHover();
+        waveSelectionDrag?.refresh();
+        if (edgeLabelDragState) scheduleEdgeLabelDrag();
         scheduleJsonWindowFromNativeScroller();
       }, { capture: true, passive: true });
     }
@@ -29548,6 +33672,40 @@ ${lines.join('\n')}`;
       }));
     }
 
+    function parameterReferenceColumn(source, target) {
+      const rows = flattenSignals(source.signal || []);
+      const api = getBigWaveApi();
+      const matches = value => window.VisualWaveDromParameters.matchesReference(
+        value, source, target.tableId, target.name);
+      for (const row of rows) {
+        if (typeof row.wave !== 'string' || row.scope?.arrayGroup) continue;
+        const data = row.data;
+        const packed = typeof data === 'string';
+        if (packed ? !data.includes('$') : !Array.isArray(data) || !data.length) continue;
+        // Consume just the labels with real bus cells. For a packed string
+        // use the same bounded tokenizer as rendering, including spaces in formulas.
+        let slot = 0;
+        for (let col = 0; col < row.wave.length; col++) {
+          if (!isWaveDataColumn(row.wave, col)) continue;
+          const label = packed ? api.dataLabelAt(row, slot) : data[slot];
+          if (label === undefined) break;
+          if (matches(label)) return col;
+          slot++;
+        }
+      }
+      // The renderer omits edges fully outside the current column window.
+      let positions;
+      for (const edge of Array.isArray(source.edge) ? source.edge : []) {
+        const { from, to, label } = parseEdgeString(edge);
+        if (!matches(label)) continue;
+        positions ||= rows.map(signal => ({ signal }));
+        const start = findConnectionPointByNodeId(positions, from);
+        const end = findConnectionPointByNodeId(positions, to);
+        if (start && end) return Math.floor((start.colIndex + end.colIndex) / 2);
+      }
+      return -1;
+    }
+
     async function revealParameterReference(target) {
       if (target.libraryId !== currentWaveLibraryId) throw new Error('波形库已切换');
       if (singleParameterViewActive) {
@@ -29566,17 +33724,11 @@ ${lines.join('\n')}`;
       if (waveParameterRefreshPending) refreshWaveParameterViews();
       else renderWaveform(editor.value);
       if (bigWaveViewportState.enabled && !waveContainer.querySelector('text.parameter-reference-highlight')) {
-        const source = JSON.parse(editor.value);
-        const rows = flattenSignals(source.signal || []);
-        for (const row of rows) {
-          const index = normalizeWaveDataValues(row.data).findIndex((value) =>
-            window.VisualWaveDromParameters.matchesReference(value, source, target.tableId, target.name));
-          if (index < 0) continue;
-          const slot = getWaveDataSlots(row.wave)[index];
-          if (slot && ensureBigWaveColumnVisible(slot.col, 'parameter-reference')) {
-            await new Promise((resolve) => scheduleRenderWaveform(editor.value, resolve));
-          }
-          break;
+        const source = jsonDocumentSource && jsonDocumentSourceText === editor.value
+          ? jsonDocumentSource : JSON.parse(editor.value);
+        const col = parameterReferenceColumn(source, target);
+        if (ensureBigWaveColumnVisible(col, 'parameter-reference')) {
+          await new Promise((resolve) => scheduleRenderWaveform(editor.value, resolve));
         }
       }
       focusWaveDocument(target.waveId);
@@ -29594,7 +33746,12 @@ ${lines.join('\n')}`;
       waveParameterRefreshPending = false;
       if (window.VisualWaveDromParameters.page() !== 'wave') return;
       if (editor.value) renderWaveform(editor.value);
-      renderNavTree();
+      // Parameter changes can affect titles, not directory membership. Replacing
+      // the button between pointerdown and pointerup would swallow the click.
+      navTreeEl?.querySelectorAll('.nav-tree-document-label').forEach(button => {
+        const tag = getSavedTagByName(button.dataset.documentName);
+        if (tag) setNavDocumentCaption(button, getSavedTagTitle(tag));
+      });
       renderWaveLibrary();
     }
 
@@ -29606,7 +33763,10 @@ ${lines.join('\n')}`;
       referenceTargetRank: (name) => waveLibraryInitializationPending || singleParameterViewActive || scopeWaveViewActive || presenterWaveViewActive
         ? -1 : singleWaveViewActive ? (requestedWaveDocumentName === name ? 0 : -1) : getSavedTagByName(name) ? 1 : -1,
       identity: () => currentWaveLibraryId,
-      historyChanged: updateUndoRedoButtons,
+      historyChanged: () => {
+        if (window.VisualWaveDromParameters.page() === 'parameters') cancelWaveHistoryRead();
+        updateUndoRedoButtons();
+      },
       prepareClipboardTarget,
       clipboardEventTarget,
       historyShortcut: (event) => isUndoShortcut(event) ? 'undo' : isRedoShortcut(event) ? 'redo' : '',

@@ -41,11 +41,18 @@
       showPanel(app.dataset.panel === id ? null : id);
     }));
     shade.addEventListener('click', () => showPanel(null));
-    window.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || !app.dataset.panel || drag || event.defaultPrevented) return;
+    function dismissPanel() {
       const button = Array.from(toggles).find(b => b.getAttribute('aria-expanded') === 'true');
       showPanel(null);
       if (button) button.focus({ preventScroll: true });
+    }
+    window.addEventListener('vwd-wave-document-selected', dismissPanel);
+    window.addEventListener('vwd-wave-collection-imported', () => {
+      if (app.dataset.panel === sidebar.id) dismissPanel();
+    });
+    window.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !app.dataset.panel || drag || event.defaultPrevented) return;
+      dismissPanel();
     });
     const persist = () => {
       try { localStorage.setItem(storageKey, JSON.stringify(state)); }

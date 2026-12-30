@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func testLibrary(content string) waveLibrary {
@@ -20,6 +21,63 @@ func testLibrary(content string) waveLibrary {
 			"waveEditMode": "modify", "revision": 0, "savedAt": isoNow(),
 			"custom": "preserved",
 		}},
+	}
+}
+
+func TestDocumentChunkUnits(t *testing.T) {
+	supplementary := "\U00020000"
+	for _, content := range []string{
+		"", "a\t一" + supplementary + "\r\n",
+		strings.Repeat("0", documentChunkThreshold-1),
+		strings.Repeat("1", documentChunkThreshold),
+		strings.Repeat("汉", documentChunkThreshold-1),
+		strings.Repeat(supplementary, documentChunkThreshold/2),
+		strings.Repeat("x", documentChunkSize-1) + supplementary + strings.Repeat("y", documentChunkThreshold),
+		strings.Repeat("0.\n汉字"+supplementary+"12", documentChunkSize),
+	} {
+		want := utf16.Encode([]rune(content))
+		chunks, length := splitDocumentContent(content)
+		if length != len(want) || utf16Length(content) != len(want) {
+			t.Fatalf("%d bytes: got %d UTF-16 units, want %d", len(content), length, len(want))
+		}
+		if length < documentChunkThreshold {
+			if chunks != nil {
+				t.Fatal("should be stored inline")
+			}
+			continue
+		}
+		if strings.Join(chunks, "") != content {
+			t.Fatal("chunking changed document")
+		}
+		for _, chunk := range chunks {
+			n := min(len(want), documentChunkSize)
+			if n == 0 {
+				t.Fatal("unexpected trailing chunk")
+			}
+			if utf16.IsSurrogate(rune(want[n-1])) && want[n-1] < 0xdc00 {
+				n--
+			}
+			if chunk != string(utf16.Decode(want[:n])) {
+				t.Fatalf("incorrect boundary at unit %d", length-len(want))
+			}
+			want = want[n:]
+		}
+		if len(want) > 0 {
+			t.Fatal("truncated document")
+		}
+	}
+}
+
+func BenchmarkWaveDocumentPreparation(b *testing.B) {
+	content := `{"description":"测试","signal":[{"wave":"` + strings.Repeat("0.", 19600000) + `"}]}`
+	doc := map[string]any{"name": "large", "content": content}
+	b.SetBytes(int64(len(content)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := prepareDocument(doc, 0); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

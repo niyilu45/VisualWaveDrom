@@ -269,7 +269,7 @@
       // Modified keys belong to shortcuts, not waveform character input.
       if (event.ctrlKey || event.metaKey || event.altKey) {
         if (key === '<C-r>') {
-          this.execute('redo', {}, { noRepeat: true });
+          this.execute('redo', { repeat: event.repeat }, { noRepeat: true });
           event.preventDefault();
           return true;
         }
@@ -385,7 +385,7 @@
       } else if (key === '<Enter>') {
         this.execute('activate', {}, { noRepeat: true });
       } else if (key === 'u') {
-        this.execute('undo', {}, { noRepeat: true });
+        this.execute('undo', { repeat: event.repeat }, { noRepeat: true });
       } else if (key === '.') {
         this.repeatLastChange();
       } else if (key === ':') {

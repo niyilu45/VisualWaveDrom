@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -23,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -1639,6 +1642,7 @@ func sendWaveDocument(writer http.ResponseWriter, request *http.Request, library
 	payload := map[string]any{"libraryId": libraryID, "file": file, "document": document}
 	content, _ := document["content"].(string)
 	writer.Header().Add("Vary", "Accept")
+	writer.Header().Add("Vary", "X-VWD-Binary")
 	if len(content) < documentChunkThreshold || request.Header.Get("Accept") != waveDocumentMediaType {
 		sendJSON(writer, http.StatusOK, payload)
 		return
@@ -1660,7 +1664,14 @@ func sendWaveDocument(writer http.ResponseWriter, request *http.Request, library
 		return
 	}
 	header = append(header, '\n')
-	writer.Header().Set("Content-Type", waveDocumentMediaType)
+	// WebKit may buffer a large vendor media type before exposing even its
+	// headers. Opt in to binary transport without changing the document frame.
+	if request.Header.Get("X-VWD-Binary") == "1" {
+		writer.Header().Set("Content-Type", "application/octet-stream")
+		writer.Header().Set("X-VWD-Document", waveDocumentMediaType)
+	} else {
+		writer.Header().Set("Content-Type", waveDocumentMediaType)
+	}
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
 	writer.Header().Set("Content-Length", strconv.Itoa(len(header)+len(content)))
 	if _, err := writer.Write(header); err != nil {
@@ -1678,7 +1689,49 @@ func sendWaveDocument(writer http.ResponseWriter, request *http.Request, library
 	}
 }
 
+// A large PATCH can use the same frame as a document GET: one JSON
+// metadata line, followed by exactly contentBytes bytes of editor text.
+func decodeWaveDocumentPatch(writer http.ResponseWriter, request *http.Request, payload map[string]any) error {
+	mediaType, _, _ := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if mediaType != waveDocumentMediaType {
+		return decodeJSONBody(writer, request, maxWaveLibraryRequestBytes, &payload)
+	}
+	reader := bufio.NewReaderSize(http.MaxBytesReader(writer, request.Body, maxWaveLibraryRequestBytes), 64*1024)
+	header, err := reader.ReadSlice('\n')
+	if err != nil {
+		return errors.New("invalid wave document header")
+	}
+	if err := decodeSingleJSON(bytes.NewReader(header), &payload); err != nil {
+		return err
+	}
+	length, valid := integerValue(payload["contentBytes"])
+	revision, hasRevision := integerValue(payload["expectedRevision"])
+	document, ok := payload["document"].(map[string]any)
+	_, duplicate := document["content"]
+	if !valid || length <= 0 || length > maxWaveLibraryRequestBytes-len(header) ||
+		!hasRevision || revision < 0 || !ok || duplicate {
+		return errors.New("invalid wave document frame")
+	}
+	if request.ContentLength >= 0 && request.ContentLength != int64(len(header)+length) {
+		return errors.New("wave document length mismatch")
+	}
+	var content strings.Builder
+	if request.ContentLength >= 0 {
+		content.Grow(min(length, 64<<20))
+	}
+	n, err := io.Copy(&content, io.LimitReader(reader, int64(length)+1))
+	if err != nil {
+		return err
+	}
+	if n != int64(length) || !utf8.ValidString(content.String()) {
+		return errors.New("invalid wave document body")
+	}
+	document["content"] = content.String()
+	return nil
+}
+
 func (s *service) handleWaveDocument(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("Accept-Patch", "application/json, "+waveDocumentMediaType)
 	switch request.Method {
 	case http.MethodGet:
 		sourcePath := s.resolveRequestSourceLibrary(request.URL, false)
@@ -1694,8 +1747,11 @@ func (s *service) handleWaveDocument(writer http.ResponseWriter, request *http.R
 			sendJSON(writer, 404, map[string]any{"error": "Wave document not found"})
 			return
 		}
-		document, err := readStoredDocument(db, waveID, request.URL.Query().Get("summary") == "1")
+		document, err := readStoredDocument(request.Context(), db, waveID, request.URL.Query().Get("summary") == "1")
 		db.Close()
+		if request.Context().Err() != nil {
+			return
+		}
 		if err != nil {
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
@@ -1707,7 +1763,7 @@ func (s *service) handleWaveDocument(writer http.ResponseWriter, request *http.R
 		sendWaveDocument(writer, request, libraryID, s.libraryNameFromPath(sourcePath), document)
 	case http.MethodPatch:
 		payload := make(map[string]any)
-		if err := decodeJSONBody(writer, request, maxWaveLibraryRequestBytes, &payload); err != nil {
+		if err := decodeWaveDocumentPatch(writer, request, payload); err != nil {
 			sendJSON(writer, 400, map[string]any{"error": err.Error()})
 			return
 		}

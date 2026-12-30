@@ -13,8 +13,11 @@
   const PATCH_CHUNK_THRESHOLD = 1024 * 1024;
 
   // Preserve non-round-tripping tokens across edits in both the editor and scope worker.
+  // A fixed prefix lets the regexp engine skip short integers in dense
+  // sample arrays without starting a 16-digit repetition at every digit.
+  const exactNumberCandidate = new RegExp('\\d'.repeat(16) + String.raw`|\d[.eE]\d|\d[eE][+-]\d|-0\b`);
   function mayContainExactNumbers(text) {
-    return /\d{16}|\d[.eE]\d|\d[eE][+-]\d|-0\b/.test(text);
+    return exactNumberCandidate.test(text);
   }
 
   // Short integers round-trip unchanged. Skip those samples and quoted wave
@@ -253,6 +256,66 @@
     });
   }
 
+  // The import source is plain JSON. Keep rows (including nested groups)
+  // separate, and let native JSON encode strings, keys and sample blocks.
+  function* compactImportParts(value, rows, positions, labelRow) {
+    if (Array.isArray(value)) {
+      const blockSize = 16384;
+      if (!rows && value.length <= blockSize) {
+        const part = JSON.stringify(value);
+        // The encoded labels already tell us if any line breaks are
+        // possible. Cache their height before the first viewport is built.
+        if (labelRow) bigData.prepareDataLines(labelRow, part);
+        yield part;
+        return;
+      }
+      yield '[';
+      for (let i = 0; i < value.length; i += rows ? 1 : blockSize) {
+        if (i) yield ',';
+        if (rows) yield* compactImportParts(value[i], true, positions);
+        else yield JSON.stringify(value.slice(i, i + blockSize)).slice(1, -1);
+      }
+      yield ']';
+    } else if (value && typeof value === 'object') {
+      const start = positions.offset;
+      yield '{';
+      let first = true;
+      for (const key of Object.keys(value)) {
+        if (value[key] === undefined) continue;
+        yield (first ? '' : ',') + JSON.stringify(key) + ':';
+        first = false;
+        yield* compactImportParts(value[key], key === 'signal' || key === 'children', positions,
+          rows && key === 'data' ? value : null);
+      }
+      yield '}';
+      if (rows) {
+        positions.rowEnds.set(start, positions.offset);
+        // Track the whole subtree: a parameter in a child also requires
+        // visiting its parent, even if all of the parent's labels are literal.
+        if (positions.lastExpression <= start) positions.literalRows.add(value);
+      }
+    } else {
+      yield JSON.stringify(value) ?? 'null';
+    }
+  }
+
+  async function encodeCompactImport(source, checkpoint) {
+    const parts = [];
+    // Count the emitted JSON, including escaping, in the editor's UTF-16 units.
+    const positions = { offset: 0, rowEnds: new Map(), lastExpression: 0, literalRows: new WeakSet() };
+    for (const part of compactImportParts(source, false, positions)) {
+      parts.push(part);
+      positions.offset += part.length;
+      // Native JSON strings keep '{' literal. A standalone opening brace
+      // here is an object delimiter, not the start of a parameter expression.
+      if (part !== '{' && part.includes('{')) positions.lastExpression = positions.offset;
+      const pause = checkpoint();
+      if (pause) await pause;
+    }
+    return { text: parts.join(''), literal: !positions.lastExpression,
+      literalRows: positions.lastExpression ? positions.literalRows : undefined, rowEnds: positions.rowEnds };
+  }
+
   function visitSignalObjects(signals, visit) {
     if (!Array.isArray(signals)) return;
     for (const signal of signals) {
@@ -288,7 +351,8 @@
         return;
       }
       if (key === 'node') {
-        copy.node = typeof signal.node === 'string' ? signal.node.slice(start, end) : signal.node;
+        // Unlike the wave cells, the editable nodes include the end boundary.
+        copy.node = typeof signal.node === 'string' ? signal.node.slice(start, end + 1) : signal.node;
         return;
       }
       if (key === 'data') return;
@@ -301,10 +365,19 @@
 
     if (Object.prototype.hasOwnProperty.call(signal, 'data')) {
       const fullWave = typeof signal.wave === 'string' ? signal.wave : '';
-      const first = countDataColumns(fullWave, start);
       const count = countDataColumns(copy.wave);
-      const values = normalizeDataValues(signal.data).slice(first, first + count);
-      copy.data = Array.isArray(signal.data) ? cloneValue(values) : values.join(' ');
+      const first = count ? bigData.countDataBefore(signal, fullWave, start) : 0;
+      if (Array.isArray(signal.data)) {
+        copy.data = cloneValue(signal.data.slice(first, first + count));
+      } else {
+        const values = [];
+        for (let i = 0; i < count; i++) {
+          const value = bigData.dataLabelAt(signal, first + i);
+          if (value === undefined) break;
+          values.push(value);
+        }
+        copy.data = values.join(' ');
+      }
     }
 
     if (Array.isArray(signal.children)) {
@@ -472,7 +545,7 @@
     }
 
     const fullNode = typeof fullSignal.node === 'string' ? fullSignal.node : '';
-    const originalNodeSlice = fullNode.slice(start, end);
+    const originalNodeSlice = fullNode.slice(start, end + 1);
     if (typeof windowSignal.node === 'string') {
       const windowNode = windowSignal.node;
       if (windowNode.length !== originalNodeSlice.length) {
@@ -481,7 +554,7 @@
         throw error;
       }
       if (windowNode !== originalNodeSlice || typeof fullSignal.node !== 'string') {
-        result.node = fullNode.slice(0, start) + windowNode + fullNode.slice(end);
+        result.node = fullNode.slice(0, start) + windowNode + fullNode.slice(end + 1);
       }
     }
 
@@ -774,7 +847,7 @@
     for (let index = list.length - 1; index >= 0; index -= 1) {
       const operation = list[index] || {};
       steps.push({
-        start: Math.max(0, Math.floor(Number(operation.start) || 0)),
+        start: operation.start,
         deleteText: String(operation.inserted == null ? '' : operation.inserted),
         insertText: String(operation.removed == null ? '' : operation.removed)
       });
@@ -804,21 +877,65 @@
     };
   }
 
-  function applyOperationPatch(sourceContent, patch) {
+  // Formatter edits are disjoint and ordered. Forward steps use offsets after
+  // preceding edits; undo runs right to left, so its offsets are in the source.
+  // Leave overlapping or unordered edits to the general sequential replay.
+  function applyOrderedPatch(source, patch, expectedText) {
+    const steps = patch.steps;
+    const reverse = steps[0]?.start > steps[steps.length - 1]?.start;
+    const parts = typeof expectedText === 'string' ? null : [];
+    let read = 0, written = 0;
+    const append = part => {
+      if (parts) parts.push(part);
+      else if (expectedText.slice(written, written + part.length) !== part) return false;
+      written += part.length;
+      return true;
+    };
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[reverse ? steps.length - 1 - i : i];
+      if (!Number.isSafeInteger(step?.start) || typeof step.deleteText !== 'string'
+          || typeof step.insertText !== 'string') return undefined;
+      const pos = reverse ? step.start : read + (step.start - written);
+      if (pos < read || pos > source.length) return undefined;
+      if (source.slice(pos, pos + step.deleteText.length) !== step.deleteText || !append(source.slice(read, pos))
+          || !append(step.insertText)) return undefined;
+      read = pos + step.deleteText.length;
+    }
+    if (!append(source.slice(read)) || written !== Number(patch.targetLength)) return null;
+    if (parts) {
+      // Large, sparsely edited waveforms are mostly long unchanged slices.
+      // Avoid growing a contiguous join buffer repeatedly in Firefox, but
+      // keep very fragmented edits from building a deep string tree.
+      if (source.length < PATCH_CHUNK_THRESHOLD || parts.length > 16384) return parts.join('');
+      let result = '';
+      for (let i = 0; i < parts.length; i++) result += parts[i];
+      return result;
+    }
+    return written === expectedText.length ? expectedText : null;
+  }
+
+  function applyOperationPatch(sourceContent, patch, expectedText) {
     const source = String(sourceContent == null ? '' : sourceContent);
     if (!patch || !Array.isArray(patch.steps) || source.length !== Number(patch.sourceLength)) {
       return null;
+    }
+    // Even a short row selection can span millions of unchanged samples.
+    // Replay verified row edits directly, without splitting the entire source.
+    if (patch.steps.length > 8 || (patch.waveRowRanges && source.length >= PATCH_CHUNK_THRESHOLD)) {
+      const result = applyOrderedPatch(source, patch, expectedText);
+      if (result !== undefined) return result;
     }
     const useChunks = source.length >= PATCH_CHUNK_THRESHOLD || patch.steps.length > 8;
     let value = useChunks ? new ChunkedText(source) : source;
     for (let index = 0; index < patch.steps.length; index += 1) {
       const step = patch.steps[index];
-      const start = Math.max(0, Math.floor(Number(step.start) || 0));
+      const start = step?.start;
+      // Slicing clamps invalid offsets. History must never move an insertion
+      // to the beginning or end of a different revision.
+      if (!Number.isSafeInteger(start) || start < 0 || start > value.length) return null;
       const deleteText = String(step.deleteText == null ? '' : step.deleteText);
       const insertText = String(step.insertText == null ? '' : step.insertText);
-      const actual = useChunks
-        ? value.slice(start, start + deleteText.length)
-        : value.slice(start, start + deleteText.length);
+      const actual = value.slice(start, start + deleteText.length);
       if (actual !== deleteText) return null;
       if (useChunks) {
         value.replace(start, start + deleteText.length, insertText);
@@ -826,8 +943,20 @@
         value = value.slice(0, start) + insertText + value.slice(start + deleteText.length);
       }
     }
-    const result = useChunks ? value.toString() : value;
-    return result.length === Number(patch.targetLength) ? result : null;
+    if (value.length !== Number(patch.targetLength)) return null;
+    if (!useChunks) return typeof expectedText === 'string' && expectedText !== value ? null : value;
+    // Recording undo already owns the target. Compare every character without
+    // joining another document-sized string just to discard it immediately.
+    if (typeof expectedText === 'string') {
+      if (expectedText.length !== value.length) return null;
+      let offset = 0;
+      for (const part of value.chunks) {
+        if (expectedText.slice(offset, offset + part.length) !== part) return null;
+        offset += part.length;
+      }
+      return expectedText;
+    }
+    return value.toString();
   }
 
   return {
@@ -835,6 +964,7 @@
     VIEW_METADATA_KEY: VIEW_METADATA_KEY,
     ChunkedText: ChunkedText,
     createWaveEditCodec,
+    encodeCompactImport,
     parseParameterJson,
     mayContainExactNumbers,
     hasExactNumberToken,

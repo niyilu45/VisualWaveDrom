@@ -9,6 +9,10 @@ from contextlib import contextmanager
 _shared_arrays = None
 
 
+class ArrayLengthError(Exception):
+    """The file is readable, but its indexed samples have different widths."""
+
+
 @contextmanager
 def shared_arrays():
     global _shared_arrays
@@ -123,33 +127,69 @@ def preview_npy(file_path, options):
                 "sequenceColumnHidden": has_index}
 
 
-def parse_npy(file_path, options):
+@contextmanager
+def _open_rows(file_path, options):
     has_index = bool(options.get("hasIndex", False))
     maximum = int(options.get("maxColumns", 10000000))
     with open_array(file_path) as array:
+        import numpy as np
         info = array_info(array, has_index)
         if array.size > maximum:
             raise ValueError("NPY array exceeds maxColumns (%d values)" % maximum)
-        points = []
-        previous = -1
-        repeated = info["arrayLength"] > 1
-        for row in range(info["rowCount"]):
-            values = row_values(array, row)
-            index = row
-            if has_index:
-                raw = values[0]
-                if (array.dtype.kind == "c" and raw.imag != 0):
+        matrix = np.asarray(array).reshape(info["rowCount"], -1, order="C")
+        indices = range(info["rowCount"])
+        repeated = False
+        if has_index:
+            previous = -1
+            for row, raw in enumerate(matrix[:, 0]):
+                if array.dtype.kind == "c" and raw.imag != 0:
                     raise ValueError("NPY row %d sequence number has an imaginary part" % (row + 1))
                 raw = raw.real
-                if not math.isfinite(float(raw)) or raw < 0 or raw != int(raw) or raw >= maximum:
+                # NumPy 2 can round a Python limit to the sample dtype (e.g.
+                # float16 rounds 2049 down to 2048). Compare native numbers.
+                value = raw.item()
+                if not math.isfinite(value) or value < 0 or value != int(value) or value >= maximum:
                     raise ValueError("NPY row %d has an invalid sequence number: %s" % (row + 1, raw))
-                index = int(raw)
+                index = int(value)
                 if index < previous or (index == previous and not options.get("groupRepeatedSequence")):
                     raise ValueError("NPY row %d sequence numbers must be monotonically increasing" % (row + 1))
                 repeated = repeated or index == previous
                 previous = index
-            for value in values[int(has_index):]:
-                points.append({"index": index, "value": scalar_value(value), "lineNumber": row + 1})
-        return {"points": points, "explicitIndex": has_index, "repeatedIndex": repeated,
+            indices = matrix[:, 0].real
+        yield matrix[:, int(has_index):], indices, info, repeated
+
+
+def parse_npy(file_path, options):
+    with _open_rows(file_path, options) as (matrix, indices, info, repeated):
+        points = [{"index": int(index), "value": scalar_value(value), "lineNumber": row + 1}
+                  for row, index in enumerate(indices) for value in matrix[row]]
+        return {"points": points, "explicitIndex": bool(options.get("hasIndex")),
+                "repeatedIndex": repeated or info["arrayLength"] > 1,
                 "sourceRowCount": info["rowCount"], "complexType": info["complexDetected"],
                 "valueMode": "data", "npyData": True}
+
+
+@contextmanager
+def open_columns(file_path, options):
+    """Expose signal columns only while the underlying NPY mapping is open."""
+    with _open_rows(file_path, options) as (matrix, indices, info, repeated):
+        if repeated:
+            import numpy as np
+            # Equal sequence numbers form one sample, in row-major element order.
+            first = info["firstIndexRows"]
+            boundaries = np.flatnonzero(indices[1:] != indices[:-1]) + 1
+            sizes = np.diff(np.r_[0, boundaries, len(indices)])
+            bad = np.flatnonzero(sizes != first)
+            if len(bad):
+                group = bad[0]
+                row = boundaries[group - 1]
+                raise ArrayLengthError(
+                    "line %d: sequence %d has %d array elements; expected %d (from sequence %d)"
+                    % (row + 1, indices[row], sizes[group] * matrix.shape[1],
+                       info["arrayLength"], indices[0])
+                )
+            indices = indices[::first]
+            matrix = matrix.reshape(len(indices), info["arrayLength"])
+        if options.get("hasIndex"):
+            indices = [int(index) for index in indices]
+        yield indices, matrix.T, info["complexDetected"]
