@@ -138,6 +138,8 @@
     });
     const cancelButton = document.getElementById('wave-collection-cancel');
     const savePresetButton = document.getElementById('wave-collection-save-preset');
+    const delayButton = document.getElementById('wave-collection-delays');
+    const delayDialog = document.getElementById('wave-collection-delay-dialog');
     const searchButton = document.getElementById('wave-collection-search');
     const confirmButton = document.getElementById('wave-collection-confirm');
 
@@ -656,13 +658,18 @@
       return Number(entry && entry.expanded ? entry.sourceIndex || 0 : entry && entry.index);
     }
 
-    function searchEntriesBySourceIndex(payload) {
+    function groupEntriesBySource(payload) {
       const grouped = new Map();
       searchEntriesByIndex(payload).forEach((entry) => {
         const index = entrySourceIndex(entry);
         if (!grouped.has(index)) grouped.set(index, []);
         grouped.get(index).push(entry);
       });
+      return grouped;
+    }
+
+    function searchEntriesBySourceIndex(payload) {
+      const grouped = groupEntriesBySource(payload);
       const indexed = new Map();
       grouped.forEach((entries, index) => {
         if (entries.length === 1) {
@@ -1630,7 +1637,7 @@
         if (Object.keys(table).length) config.tbl = table;
       }
       if (!fieldPath.endsWith('.autoGen') && value.dly !== undefined) {
-        config.dly = normalizePresetDelay(value.dly, fieldPath + '.dly');
+        config.dly = value.dly;
       }
       const columns = normalizeColumnRules(value.columns, value.renames, fieldPath);
       if (columns.length) config.columns = columns;
@@ -1642,6 +1649,302 @@
         throw validationError(fieldPath + ' 必须是 ±10000000 范围内的 0.5 cycle 倍数', fieldPath);
       }
       return value;
+    }
+
+    function delayMap(value, field) {
+      if (value === undefined) return Object.create(null);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw validationError(field + ' 必须是字典', field);
+      }
+      const result = Object.create(null);
+      for (const [name, delay] of Object.entries(value)) {
+        if (!name || name !== name.trim() || (field === 'delaySummary' && /[{}]/.test(name))) {
+          throw validationError(field + ' 中的名称无效：' + name, field);
+        }
+        result[name] = field === 'delaySummary' ? normalizePresetDelay(delay, field + '.' + name) : delay;
+      }
+      return result;
+    }
+
+    function resolveDelay(value, summary, field) {
+      if (typeof value !== 'string') return normalizePresetDelay(value, field);
+      const match = /^\{\$([^{}]+)\}$/.exec(value);
+      if (!match || !Object.prototype.hasOwnProperty.call(summary, match[1])) {
+        throw validationError(field + ' 未找到时延参数：' + value, field);
+      }
+      return summary[match[1]];
+    }
+
+    function signalDelay(preset, rule, name) {
+      const override = preset.signalDelays?.[name];
+      return resolveDelay(override ?? rule.dly ?? 0, preset.delaySummary || {}, name);
+    }
+
+    // Same flat numeric TOML format as the parameter table export, including formula comments.
+    function parseDelaySummary(text, filename) {
+      text = text.replace(/^\uFEFF/, '');
+      if (!/\.toml$/i.test(filename)) {
+        const json = JSON.parse(text);
+        return delayMap(json && typeof json.delaySummary === 'object' ? json.delaySummary : json, 'delaySummary');
+      }
+      const result = Object.create(null);
+      let hasHeader = false;
+      text.split(/\r\n?|\n/).forEach((raw, i) => {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) return;
+        if (!hasHeader && /^\[delaySummary\]\s*(?:#.*)?$/.test(line)) {
+          hasHeader = true;
+          return;
+        }
+        const field = 'TOML 第 ' + (i + 1) + ' 行';
+        const match = /^("(?:[^"\\]|\\.)*"|'[^']*'|[\w-]+)\s*=\s*([^\s#]+)\s*(?:#.*)?$/.exec(line);
+        if (!match) throw new Error(field + '：应为 参数名 = 数字');
+        let key = match[1];
+        if (key.startsWith("'")) key = key.slice(1, -1);
+        else if (key.startsWith('"')) {
+          try { key = JSON.parse(key); } catch (_error) { throw new Error(field + '：参数名无效'); }
+        }
+        if (key in result) throw new Error(field + '：参数名重复 ' + key);
+        const number = match[2].replace(/(\d)_(?=\d)/g, '$1');
+        if (!/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(number)) {
+          throw new Error(field + '：' + key + ' 必须是数字');
+        }
+        result[key] = normalizePresetDelay(Number(number), field + ' ' + key);
+      });
+      return delayMap(result, 'delaySummary');
+    }
+
+    function delaySummaryToml(values) {
+      return Object.entries(values).map(([key, value]) => {
+        const name = /^[\w-]+$/.test(key) ? key : JSON.stringify(key).replace(/\u007f/g, '\\u007f');
+        return name + ' = ' + value;
+      }).join('\n') + '\n';
+    }
+
+    function delayTargets(preset) {
+      const targets = [];
+      const pending = new Set(Object.keys(preset.signalDelays || {}));
+      const groups = searchResult && groupEntriesBySource(searchResult);
+      preset.paths.forEach(({ usrGen }, index) => {
+        const entries = groups?.get(index) || [];
+        const names = entries.flatMap(entry => isCollectionFileEntry(entry)
+          ? collectionEntryOutputNames(entry) : [entry.name]).filter(Boolean);
+        if (!names.length) {
+          const name = usrGen.name || usrGen.grepKeys || '规则 ' + (index + 1);
+          if (!pending.has(name)) targets.push({ name, index, value: usrGen.dly ?? 0 });
+          return;
+        }
+        for (const name of new Set(names)) {
+          // A rule can produce several columns, I/Q components, or variable combinations.
+          const independent = pending.delete(name) || names.length > 1 || name !== usrGen.name;
+          targets.push({
+            name, index: independent ? null : index,
+            value: preset.signalDelays?.[name] ?? usrGen.dly ?? 0
+          });
+        }
+      });
+      pending.forEach(name => targets.push({ name, index: null, value: preset.signalDelays[name] }));
+      return targets;
+    }
+
+    function openDelayEditor() {
+      if (busy || delayDialog.open) return;
+      let raw, preset;
+      try {
+        raw = JSON.parse(getPresetEditorValue());
+        preset = validatePresetShape(raw, true);
+      } catch (error) {
+        setHint(error.message, true);
+        return;
+      }
+      const targets = delayTargets(preset);
+      const find = selector => delayDialog.querySelector(selector);
+      const signals = find('[data-panel="signals"] tbody');
+      const parameters = find('[data-panel="summary"] tbody');
+      const common = find('#collection-common-delay');
+      const filter = find('[type="search"]');
+      const file = find('[type="file"]');
+      const notice = find('[role="alert"]');
+      const tabs = delayDialog.querySelectorAll('[data-tab]');
+      let summary = preset.delaySummary || Object.create(null);
+      const report = error => { notice.textContent = error?.message || ''; };
+      const action = (key, callback) => {
+        find('[data-action="' + key + '"]').onclick = async () => {
+          report();
+          try { await callback(); } catch (error) { report(error); }
+        };
+      };
+      const input = (row, label, type, value) => {
+        const el = document.createElement(type === 'select' ? 'select' : 'input');
+        el.setAttribute('aria-label', label);
+        el.className = 'modal-input';
+        if (type !== 'select') {
+          el.type = type;
+          el.value = value;
+          if (type === 'number') {
+            el.step = '0.5';
+            el.min = '-10000000';
+            el.max = '10000000';
+          }
+        }
+        row.insertCell().append(el);
+        return el;
+      };
+      function readNumber(el) {
+        return !el.value && !el.validity.badInput ? 0 : el.valueAsNumber;
+      }
+      function addParameter(name, delay) {
+        const row = parameters.insertRow();
+        const key = input(row, '参数名', 'text', name);
+        input(row, '时延（拍）', 'number', delay);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '删除';
+        remove.className = 'modal-btn';
+        remove.onclick = () => row.remove();
+        row.insertCell().append(remove);
+        return key;
+      }
+      function showSummary(values) {
+        parameters.replaceChildren();
+        Object.entries(values).forEach(([name, delay]) => addParameter(name, delay));
+        if (!parameters.rows.length) addParameter('', 0);
+      }
+      function readSummary() {
+        const values = Object.create(null);
+        for (const row of parameters.rows) {
+          const [key, input] = row.querySelectorAll('input');
+          const name = key.value.trim();
+          const delay = readNumber(input);
+          if (!name && delay === 0) continue;
+          if (!name) throw new Error('请填写时延参数名');
+          if (name in values) throw new Error('参数名重复：' + name);
+          values[name] = delay;
+        }
+        return delayMap(values, 'delaySummary');
+      }
+      function refreshTotal(target) {
+        const value = target.value;
+        const n = typeof value === 'string' ? summary[value.slice(2, -1)] : value;
+        target.number.readOnly = typeof value === 'string';
+        if (target.number.readOnly) target.number.value = n ?? '';
+        const sum = readNumber(common) + n;
+        target.total.textContent = Number.isFinite(sum) ? String(sum) : '未定义';
+      }
+      function showSignals() {
+        const names = Object.keys(summary);
+        const lazy = targets.length * names.length > 10000;
+        signals.replaceChildren();
+        for (const target of targets) {
+          const row = signals.insertRow();
+          row.insertCell().textContent = target.name;
+          const source = input(row, target.name + ' 偏移来源', 'select');
+          const number = input(row, target.name + ' 偏移（拍）', 'number', target.value);
+          target.number = number;
+          target.total = row.insertCell();
+          const reference = typeof target.value === 'string' ? target.value : '';
+          const options = () => {
+            source.replaceChildren(new Option('填写数字', ''));
+            for (const key of names) source.add(new Option(key, '{$' + key + '}'));
+            if (reference && !Object.prototype.hasOwnProperty.call(summary, reference.slice(2, -1))) {
+              source.add(new Option('缺少：' + reference, reference));
+            }
+            source.value = reference;
+          };
+          if (lazy) {
+            source.add(new Option(reference ? reference.slice(2, -1) : '填写数字', reference));
+            source.addEventListener('focus', options, { once: true });
+          } else options();
+          const edit = () => {
+            target.value = source.value || readNumber(number);
+            target.changed = true;
+            refreshTotal(target);
+          };
+          number.oninput = edit;
+          source.onchange = edit;
+          refreshTotal(target);
+        }
+        filter.oninput();
+      }
+      function switchTab(key) {
+        report();
+        if (key === 'signals') {
+          try { summary = readSummary(); } catch (error) { report(error); return; }
+          showSignals();
+        }
+        tabs.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.tab === key)));
+        delayDialog.querySelectorAll('[data-panel]').forEach(panel => {
+          panel.hidden = panel.dataset.panel !== key;
+        });
+      }
+      tabs.forEach(tab => { tab.onclick = () => switchTab(tab.dataset.tab); });
+      common.value = preset.commDly ?? 0;
+      common.oninput = () => targets.forEach(refreshTotal);
+      filter.value = '';
+      filter.oninput = () => {
+        const query = filter.value.trim().toLowerCase();
+        targets.forEach(target => {
+          target.number.closest('tr').hidden = !target.name.toLowerCase().includes(query);
+        });
+      };
+      action('add', () => addParameter('', 0).focus());
+      action('cancel', () => delayDialog.close());
+      action('load', () => { file.value = ''; file.click(); });
+      file.onchange = async () => {
+        const selected = file.files[0];
+        if (!selected) return;
+        try {
+          const data = parseDelaySummary(await selected.text(), selected.name);
+          if (!delayDialog.open || selected !== file.files[0]) return;
+          showSummary(data);
+          report();
+        } catch (error) { report(error); }
+      };
+      function download(format) {
+        const values = readSummary();
+        const text = format === 'toml' ? delaySummaryToml(values) : JSON.stringify(values, null, 2) + '\n';
+        const blob = new Blob([text], { type: 'application/' + format });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'delaySummary.' + format;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
+      action('export-json', () => download('json'));
+      action('export-toml', () => download('toml'));
+      action('apply', () => {
+        const next = JSON.parse(JSON.stringify(raw));
+        const values = readSummary();
+        if (Object.keys(values).length) next.delaySummary = values;
+        else delete next.delaySummary;
+        const delays = Object.assign(Object.create(null), preset.signalDelays);
+        const commDly = readNumber(common);
+        if (commDly !== 0 || next.commDly !== undefined) next.commDly = commDly;
+        targets.forEach(({ name, index, value, changed }) => {
+          if (!changed) return;
+          if (index === null) delays[name] = value;
+          else (next.paths[index].usrGen || next.paths[index]).dly = value;
+        });
+        if (Object.keys(delays).length) next.signalDelays = delays;
+        const normalized = validatePresetShape(next);
+        // Delay changes do not affect file matching or column selection.
+        if (searchResult) searchResult.preset = normalized;
+        setPresetEditorValue(JSON.stringify(next, null, 2), { keepHistory: true });
+        parseEditor(true);
+        scheduleRememberState('signal-delays');
+        delayDialog.close();
+      });
+      delayDialog.onclose = () => {
+        signals.replaceChildren();
+        parameters.replaceChildren();
+        file.value = '';
+        file.onchange = common.oninput = filter.oninput = null;
+        delayDialog.querySelectorAll('button').forEach(button => { button.onclick = null; });
+        delayDialog.onclose = null;
+      };
+      showSummary(summary);
+      switchTab('signals');
+      delayDialog.showModal();
     }
 
     function normalizeFormulaConfig(value, fieldPath) {
@@ -1716,6 +2019,7 @@
           grepKeys: entry.grepKeys,
           name: entry.name,
           tag: entry.tag,
+          dly: entry.dly,
           hasSeq: entry.hasSeq,
           tbl: entry.tbl
         }, path + '.usrGen');
@@ -1827,7 +2131,7 @@
       return generated;
     }
 
-    function validatePresetShape(value) {
+    function validatePresetShape(value, editingDelays = false) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw validationError('预设顶层必须是 JSON 对象', '');
       }
@@ -1854,6 +2158,16 @@
         declaredNames.push(normalizedName);
       });
       const paths = value.paths.map((entry, index) => normalizePresetPath(entry, index));
+      const delaySummary = delayMap(value.delaySummary, 'delaySummary');
+      const signalDelays = delayMap(value.signalDelays, 'signalDelays');
+      const check = (value, field) => {
+        if (editingDelays && typeof value === 'string') return;
+        resolveDelay(value, delaySummary, field);
+      };
+      paths.forEach(({ usrGen }, index) => {
+        if (usrGen.dly !== undefined) check(usrGen.dly, 'paths[' + index + '].usrGen.dly');
+      });
+      Object.entries(signalDelays).forEach(([name, delay]) => check(delay, 'signalDelays.' + name));
       const referencedNames = [];
       const referencedNameSet = new Set();
       paths.forEach((entry) => {
@@ -1878,8 +2192,12 @@
         addedNames.add(name);
         vars.push(name);
       });
-      return { vars, paths, ...(value.commDly === undefined
-        ? {} : { commDly: normalizePresetDelay(value.commDly, 'commDly') }) };
+      return {
+        vars, paths,
+        ...(value.commDly === undefined ? {} : { commDly: normalizePresetDelay(value.commDly, 'commDly') }),
+        ...(Object.keys(delaySummary).length ? { delaySummary } : {}),
+        ...(Object.keys(signalDelays).length ? { signalDelays } : {})
+      };
     }
 
     function synchronizeLoadedPresetVariables(preset) {
@@ -2176,7 +2494,7 @@
         formulaDiagnostics.set(index, Object.assign({}, item, {
           index,
           tag: entry.usrGen.tag,
-          dly: entry.usrGen.dly || 0,
+          dly: signalDelay(preset, entry.usrGen, item.name),
           valid: errors.length === 0,
           errors,
           error: errors.join('；')
@@ -2209,7 +2527,7 @@
           index,
           name,
           tag: entry.usrGen.tag,
-          dly: entry.usrGen.dly || 0,
+          dly: signalDelay(preset, entry.usrGen, name),
           sources: sources.slice(),
           scales: entry.usrGen.multiWaveScales || {},
           valid: errors.length === 0,
@@ -2596,6 +2914,7 @@
       cancelButton.disabled = busy
         && (busyAction !== 'import' || importCancelRequested || !importCancellationAllowed);
       savePresetButton.disabled = busy || !parsedPreset;
+      delayButton.disabled = busy;
       searchButton.disabled = busy || !canSearch;
       const retrySearch = searchResult?.needsRefresh;
       const label = busyAction === 'search' ? '正在搜索…' : retrySearch ? '重新搜索' : '搜索数据';
@@ -4507,6 +4826,7 @@
 
     function close() {
       if (busy) return;
+      if (delayDialog.open) delayDialog.close();
       // Escape can precede the change event and the debounced column update.
       const active = document.activeElement;
       modal.hidden = true;
@@ -4550,6 +4870,7 @@
     });
     loadPresetButton.addEventListener('click', () => { void loadPreset(presetPathInput.value); });
     savePresetButton.addEventListener('click', () => { void savePreset(); });
+    delayButton.addEventListener('click', openDelayEditor);
     searchButton.addEventListener('click', () => { void searchFiles(); });
     confirmButton.addEventListener('click', () => { void confirmImport(); });
     cancelButton.addEventListener('click', () => {
@@ -4632,7 +4953,7 @@
       }
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !modal.hidden) {
+      if (event.key === 'Escape' && !modal.hidden && !delayDialog.open) {
         const target = event.target && event.target.closest ? event.target : null;
         if (target && target.matches('.wave-collection-column-filter') && target.value) return;
         event.preventDefault();

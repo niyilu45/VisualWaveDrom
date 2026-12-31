@@ -1604,6 +1604,32 @@ Time(1fs)   valid   data[13:0]
 }
 ```
 
+#### 独立偏移与时延汇总表
+
+在预设内容旁点击 **信号偏移 / 时延汇总表**。偏移默认是 0，正数右移，负数左移，步长 0.5 拍。搜索前配置规则默认值；搜索后，可对拆分出的 I/Q、数组元素、CSV 各列和变量组合分别设置。修改偏移无需重新搜索。点击 **应用** 更新当前预设，**保存预设** 才会写入预设文件。
+
+```json
+{
+  "delaySummary": { "rxDelay": -1.5, "pipe": 3 },
+  "signalDelays": { "rx_I": 0, "rx_Q": "{$rxDelay}" },
+  "paths": [
+    { "usrGen": { "grepKeys": "^iq[.]txt$", "name": "rx", "hasSeq": false } },
+    { "usrGen": { "name": "sum", "formula": { "cycle0": "{rx_I} + {rx_Q}" }, "dly": "{$pipe}" } }
+  ]
+}
+```
+
+`delaySummary` 保存参数，`{$参数名}` 引用表中数值。`signalDelays` 按最终信号名精确匹配，优先于 `usrGen.dly`，包括显式写入的 0；两项都未指定则按 0 处理。最终偏移为公共偏移 `commDly` 加信号偏移。上例的三个偏移依次为 0、-1.5、3 拍。参数缺失或数值不是 0.5 拍的整数倍时不能应用。
+
+汇总表可独立导入、导出 JSON 或 TOML。JSON 为参数名到数值的字典，如 `{"rxDelay": -1.5, "pipe": 3}`。TOML 支持平铺的数值键值对、注释以及可选的 `[delaySummary]` 表头：
+
+```toml
+rxDelay = -1.5  # 接收延时
+pipe = 3
+```
+
+导入汇总表会替换弹窗中的参数列表，不会改写原始 JSON 或 TOML 文件。保存预设时会将参数和引用一起写进预设 JSON。
+
 <a id="batch-formula"></a>
 ### 9.13 导入公式波形
 

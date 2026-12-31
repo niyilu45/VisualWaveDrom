@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=cursor-jumps-v2';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=scroll-readout-v2';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -1044,6 +1044,7 @@
       this.cursorReadoutInFlight = false;
       this.cursorReadoutQueued = false;
       this.cursorPreviewActive = false;
+      this.pendingCursorValues = null;
       this.finishCursorReadout = debounce(() => { void this.updateCursorReadout(); }, 120);
       this.cursorValueTargets = new Map();
       this.measurementFrame = 0;
@@ -1215,6 +1216,7 @@
         'drag', 'overviewDrag', 'rowResize', 'signalRowDrag', 'multiWaveLegendDrag', 'signalNameEditor'].forEach((key) => { this[key] = null; });
       this.formulaDrafts.clear(); this.signalRowTargets.clear(); this.cursorValueTargets.clear();
       this.preparedSignalWindow = null;
+      this.pendingCursorValues = null;
       this.undoStack = []; this.redoStack = [];
       this.signalNames = []; this.rowOffsets = []; this.rowHeights = [];
       this.transientFormulaState = null;
@@ -4808,6 +4810,7 @@
         this.filterReadouts = saved;
       }
       this.cursorInspectSequence += 1;
+      this.pendingCursorValues = null;
       this.closeDisplayPopover();
       this.closeStylePopover();
       if (!this.rowHeight(this.activeCursorRow)) {
@@ -5830,7 +5833,7 @@
         if (!rows.has(row)) row.classList.remove('scope-row-ready');
       });
       this.preparedSignalWindow = { start, end, rows, offsets: this.rowOffsets };
-      if (this.cursorPreviewActive) this.scheduleCursorReadout();
+      if (this.pendingCursorValues) this.refreshExposedReadouts(rows);
     }
 
     resetWindowCache({ filterOnly = false } = {}) {
@@ -6283,6 +6286,8 @@
         rowStart,
         rowEnd,
         rowIndices,
+        // Share at most 4 MiB of extra sample storage across all rows of a view.
+        readoutBytes: this.deferSignalControls && !this.zoomPreview ? Math.floor(4194304 / config.rowCount) : 0,
         hiddenArrayElements: config.hiddenArrayElements,
         multiWaveHidden: config.multiWaveHidden,
         ...this.windowRowFormats(config, rowIndices)
@@ -6369,6 +6374,8 @@
         computedRowCount: config.filteredRows.length,
         complete: config.rowCount === config.filteredRows.length,
         sequence,
+        sessionRevision: this.windowSessionRevision,
+        formatRevision: config.formatRevision,
         viewportKey: key
       };
       // Mark hidden slots complete so background filling never requests them again.
@@ -9930,6 +9937,65 @@
       };
     }
 
+    cachedBusReadout(index, column, formatRevision) {
+      const cache = this.windowData;
+      if (!cache || cache.sessionRevision !== this.windowSessionRevision || cache.formatRevision !== formatRevision) return;
+      const row = cache.rows[index], data = row?.data;
+      if (row?.mode !== 'bus' || !data || data.packedArray) return;
+      const items = data.items;
+      if (items.readout) {
+        const { first, step, min, values } = items.readout;
+        const raw = column - items.delay;
+        if (raw < items.start || raw >= items.end) return;
+        const code = values[Math.floor(raw / step) - first];
+        if (code !== undefined) return global.VisualWaveDromScopeWorkerCore.formatBusValue(
+          String(code + min), this.busFormats[index]);
+        return;
+      }
+      if (data.kind !== 'segments') return;
+      const packed = items.packedBus && items.numbers;
+      let low = 0, high = items.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        const end = packed ? packed[2 * mid + 2] : items[mid].end;
+        if (end > column) high = mid;
+        else low = mid + 1;
+      }
+      if (low === items.length) return;
+      const segment = packed
+        ? global.VisualWaveDromScopeWorkerCore.readBusSegment(packed, low, {}) : items[low];
+      if (column >= segment.start && segment.kind === 'bus') return String(segment.value);
+    }
+
+    writeCursorReadout(target, row, reference, column) {
+      const { text, title } = this.cursorReadoutLabel(row, reference, column);
+      if (target.textContent !== text) target.textContent = text;
+      if (target.title !== title) target.title = title;
+    }
+
+    refreshExposedReadouts(rows) {
+      const { reference, formatRevision, ready } = this.pendingCursorValues;
+      let missing = false;
+      for (const node of rows) {
+        const index = Number(node.dataset.scopeSignalRow);
+        const target = this.cursorValueTargets.get(index);
+        if (!target || ready.has(target)) continue;
+        const row = this.displayedSimplifiedRow(index);
+        const value = row ? this.simplifiedValueAt(row, reference.column)
+          : this.cachedBusReadout(index, reference.column, formatRevision);
+        if (value !== undefined) {
+          this.writeCursorReadout(target, { value }, reference, reference.column);
+          ready.add(target);
+        } else {
+          // The old title contains the previous cursor's time as well as its value.
+          target.textContent = reference.label + '：…';
+          target.title = '';
+          missing = true;
+        }
+      }
+      if (missing && this.cursorPreviewActive) this.scheduleCursorReadout();
+    }
+
     cursorPreviewTargets() {
       const ready = this.preparedSignalWindow;
       if (!this.deferSignalControls || !ready || ready.offsets !== this.rowOffsets
@@ -9975,6 +10041,7 @@
       this.cursorReadoutSignature = '';
       this.filterReadouts = null;
       if (!reference) {
+        this.pendingCursorValues = null;
         this.cursorValueTargets.forEach((target) => {
           if (target.textContent !== '游标：--') target.textContent = '游标：--';
           if (target.title !== '请选择 A/B 游标或波形列') target.title = '请选择 A/B 游标或波形列';
@@ -9985,6 +10052,9 @@
       // During movement, update the list and its scroll margin. A partial
       // readout must never seed the filter cache.
       const targets = (moving && this.cursorPreviewTargets()) || this.cursorValueTargets;
+      if (this.deferSignalControls && this.pendingCursorValues?.signature !== signature) {
+        this.pendingCursorValues = { signature, reference, formatRevision: formats.formatRevision, ready: new WeakSet() };
+      }
       if (targets !== this.cursorValueTargets) {
         this.cursorPreviewActive = true;
         this.finishCursorReadout();
@@ -9996,11 +10066,13 @@
         result.rows.forEach((row) => {
           const target = this.cursorValueTargets.get(Number(row.index));
           if (!target) return;
-          const { text, title } = this.cursorReadoutLabel(row, reference, result.column);
-          if (target.textContent !== text) target.textContent = text;
-          if (target.title !== title) target.title = title;
+          this.writeCursorReadout(target, row, reference, result.column);
+          if (targets !== this.cursorValueTargets) this.pendingCursorValues?.ready.add(target);
         });
-        if (targets === this.cursorValueTargets) this.cursorReadoutSignature = signature;
+        if (targets === this.cursorValueTargets) {
+          this.cursorReadoutSignature = signature;
+          this.pendingCursorValues = null;
+        }
       } catch (error) {
         this.log('scope-cursor', {
           phase: 'inspect-error',

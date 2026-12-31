@@ -100,34 +100,36 @@ type collectionColumnConfig struct {
 }
 
 type collectionRuleConfig struct {
-	Dly         float64                  `json:"dly,omitempty"`
-	Folder      string                   `json:"folder,omitempty"`
-	GrepKeys    string                   `json:"grepKeys,omitempty"`
-	Name        string                   `json:"name,omitempty"`
-	Tag         string                   `json:"tag,omitempty"`
-	ImportMode  string                   `json:"importMode,omitempty"`
-	HeaderRow   int                      `json:"headerRow,omitempty"`
-	IndexColumn string                   `json:"indexColumn,omitempty"`
-	Delimiter   string                   `json:"delimiter,omitempty"`
-	HasSeq      *bool                    `json:"hasSeq,omitempty"`
-	Parser      string                   `json:"parser,omitempty"`
-	Columns     []collectionColumnConfig `json:"columns,omitempty"`
-	SchemaHash  string                   `json:"schemaHash,omitempty"`
-	Tbl         map[string]string        `json:"tbl,omitempty"`
-	Formula     *collectionFormulaConfig `json:"formula,omitempty"`
+	Dly             *collectionOffset        `json:"dly,omitempty"`
+	MultiWave       []string                 `json:"multiWave,omitempty"`
+	MultiWaveScales map[string]float64       `json:"multiWaveScales,omitempty"`
+	Folder          string                   `json:"folder,omitempty"`
+	GrepKeys        string                   `json:"grepKeys,omitempty"`
+	Name            string                   `json:"name,omitempty"`
+	Tag             string                   `json:"tag,omitempty"`
+	ImportMode      string                   `json:"importMode,omitempty"`
+	HeaderRow       int                      `json:"headerRow,omitempty"`
+	IndexColumn     string                   `json:"indexColumn,omitempty"`
+	Delimiter       string                   `json:"delimiter,omitempty"`
+	HasSeq          *bool                    `json:"hasSeq,omitempty"`
+	Parser          string                   `json:"parser,omitempty"`
+	Columns         []collectionColumnConfig `json:"columns,omitempty"`
+	SchemaHash      string                   `json:"schemaHash,omitempty"`
+	Tbl             map[string]string        `json:"tbl,omitempty"`
+	Formula         *collectionFormulaConfig `json:"formula,omitempty"`
 }
 
 type collectionPreset struct {
-	CommDly float64                `json:"commDly,omitempty"`
-	Vars    []string               `json:"vars"`
-	Paths   []collectionPresetPath `json:"paths"`
+	DelaySummary map[string]float64           `json:"delaySummary,omitempty"`
+	SignalDelays map[string]*collectionOffset `json:"signalDelays,omitempty"`
+	CommDly      float64                      `json:"commDly,omitempty"`
+	Vars         []string                     `json:"vars"`
+	Paths        []collectionPresetPath       `json:"paths"`
 }
 
 type collectionPresetFile struct {
-	InnerType string                 `json:"InnerType"`
-	CommDly   float64                `json:"commDly,omitempty"`
-	Vars      []string               `json:"vars"`
-	Paths     []collectionPresetPath `json:"paths"`
+	InnerType string `json:"InnerType"`
+	collectionPreset
 }
 
 type collectionPresetDocument struct {
@@ -542,6 +544,82 @@ func collectionDelay(raw map[string]any, key, field string) (float64, error) {
 	return number, nil
 }
 
+// Keep the reference when saving a preset, but only send resolved cycles to the waveform.
+type collectionOffset struct {
+	cycles float64
+	ref    string
+}
+
+func (offset collectionOffset) MarshalJSON() ([]byte, error) {
+	if offset.ref != "" {
+		return json.Marshal(offset.ref)
+	}
+	return json.Marshal(offset.cycles)
+}
+
+func (preset collectionPreset) parseOffset(raw map[string]any, key, field string) (*collectionOffset, error) {
+	if ref, ok := raw[key].(string); ok {
+		if len(ref) > 3 && strings.HasPrefix(ref, "{$") && strings.HasSuffix(ref, "}") {
+			if cycles, found := preset.DelaySummary[ref[2:len(ref)-1]]; found {
+				return &collectionOffset{cycles: cycles, ref: ref}, nil
+			}
+		}
+		return nil, fmt.Errorf("%s: 无效的时延参数 %q", field, ref)
+	}
+	cycles, err := collectionDelay(raw, key, field)
+	if err != nil {
+		return nil, err
+	}
+	return &collectionOffset{cycles: cycles}, nil
+}
+
+func (preset *collectionPreset) readOffsets(raw map[string]any) error {
+	for _, field := range []string{"delaySummary", "signalDelays"} {
+		value, supplied := raw[field]
+		if !supplied {
+			continue
+		}
+		items, ok := value.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s 必须是字典", field)
+		}
+		if field == "delaySummary" {
+			preset.DelaySummary = make(map[string]float64, len(items))
+		} else {
+			preset.SignalDelays = make(map[string]*collectionOffset, len(items))
+		}
+		for name := range items {
+			if name == "" || strings.TrimSpace(name) != name || (field == "delaySummary" && strings.ContainsAny(name, "{}")) {
+				return fmt.Errorf("%s 中的名称无效：%q", field, name)
+			}
+			if field == "delaySummary" {
+				n, err := collectionDelay(items, name, field+"."+name)
+				if err != nil {
+					return err
+				}
+				preset.DelaySummary[name] = n
+			} else {
+				offset, err := preset.parseOffset(items, name, field+"."+name)
+				if err != nil {
+					return err
+				}
+				preset.SignalDelays[name] = offset
+			}
+		}
+	}
+	return nil
+}
+
+func (preset collectionPreset) signalDelay(signal string, rule int) float64 {
+	if offset := preset.SignalDelays[signal]; offset != nil {
+		return offset.cycles
+	}
+	if offset := preset.Paths[rule].UsrGen.Dly; offset != nil {
+		return offset.cycles
+	}
+	return 0
+}
+
 func normalizeCollectionRuleConfig(
 	raw map[string]any,
 	fieldPath string,
@@ -553,8 +631,17 @@ func normalizeCollectionRuleConfig(
 		if config.Tag, err = collectionOptionalString(raw, "tag", fieldPath); err != nil {
 			return config, err
 		}
-		if config.Dly, err = collectionDelay(raw, "dly", fieldPath+".dly"); err != nil {
-			return config, err
+		if sources, present := raw["multiWave"]; present {
+			encoded, err := json.Marshal(sources)
+			if err != nil || json.Unmarshal(encoded, &config.MultiWave) != nil || len(config.MultiWave) == 0 {
+				return config, fmt.Errorf("%s.multiWave must be a list of signal names", fieldPath)
+			}
+			if scales, ok := raw["multiWaveScales"]; ok {
+				encoded, err := json.Marshal(scales)
+				if err != nil || json.Unmarshal(encoded, &config.MultiWaveScales) != nil {
+					return config, fmt.Errorf("%s.multiWaveScales must map names to numbers", fieldPath)
+				}
+			}
 		}
 	}
 	if config.Folder, err = collectionOptionalString(raw, "folder", fieldPath); err != nil {
@@ -825,6 +912,9 @@ func normalizeCollectionPreset(value any) (collectionPreset, error) {
 		return collectionPreset{}, delayErr
 	}
 	preset.CommDly = commDly
+	if err := preset.readOffsets(raw); err != nil {
+		return collectionPreset{}, err
+	}
 	declaredVariables := make([]string, 0, len(rawVars))
 	seenDeclaredVariables := make(map[string]bool)
 	for index, rawVariable := range rawVars {
@@ -898,7 +988,7 @@ func normalizeCollectionPreset(value any) (collectionPreset, error) {
 			}
 		} else {
 			// Legacy presets are migrated without changing their single-signal behavior.
-			for _, key := range []string{"folder", "grepKeys", "name", "tag", "tbl"} {
+			for _, key := range []string{"folder", "grepKeys", "name", "tag", "tbl", "dly"} {
 				if value, supplied := entry[key]; supplied {
 					usrRaw[key] = value
 				}
@@ -928,12 +1018,21 @@ func normalizeCollectionPreset(value any) (collectionPreset, error) {
 		if configErr != nil {
 			return collectionPreset{}, configErr
 		}
+		if _, supplied := usrRaw["dly"]; supplied {
+			usrGen.Dly, configErr = preset.parseOffset(usrRaw, "dly", fmt.Sprintf("paths[%d].usrGen.dly", index))
+			if configErr != nil {
+				return collectionPreset{}, configErr
+			}
+		}
 		autoGen, configErr := normalizeCollectionRuleConfig(
 			autoRaw, fmt.Sprintf("paths[%d].autoGen", index), true)
 		if configErr != nil {
 			return collectionPreset{}, configErr
 		}
-		if formula != nil {
+		if formula != nil || len(usrGen.MultiWave) > 0 {
+			if formula != nil && len(usrGen.MultiWave) > 0 {
+				return collectionPreset{}, fmt.Errorf("paths[%d] contains both formula and multiWave", index)
+			}
 			usrGen.Formula = formula
 			if usrGen.Name == "" {
 				return collectionPreset{}, fmt.Errorf(
@@ -1293,10 +1392,8 @@ func saveCollectionPreset(
 		return "", errors.New("preset save path points to a directory")
 	}
 	stored := collectionPresetFile{
-		InnerType: collectionPresetInnerType,
-		CommDly:   preset.CommDly,
-		Vars:      preset.Vars,
-		Paths:     preset.Paths,
+		InnerType:        collectionPresetInnerType,
+		collectionPreset: preset,
 	}
 	if err = writeJSONAtomically(resolved, stored); err != nil {
 		return "", err

@@ -44,6 +44,43 @@ func sharedImportRun(t *testing.T, manager *importManager, folder string, paths 
 	return result
 }
 
+func TestCollectionSignalDelayRoundTrip(t *testing.T) {
+	input := map[string]any{
+		"delaySummary": map[string]any{"rx": -1.5, "tx": 3},
+		"signalDelays": map[string]any{"sig_I": 0, "sig_Q": "{$tx}"},
+		"paths": []any{
+			map[string]any{"usrGen": map[string]any{"name": "sig", "grepKeys": "iq.txt", "dly": "{$rx}"}},
+			map[string]any{"usrGen": map[string]any{"name": "other", "grepKeys": "other.txt"}},
+			map[string]any{"usrGen": map[string]any{"name": "both", "multiWave": []any{"sig_I", "sig_Q"}, "dly": 0.5}},
+		},
+	}
+	preset, err := normalizeCollectionPreset(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path, err := saveCollectionPreset(filepath.Join(dir, "delays.json"), dir, preset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, _, err := loadCollectionPreset(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.signalDelay("sig_I", 0) != 0 || restored.signalDelay("sig_Q", 0) != 3 ||
+		restored.signalDelay("sig", 0) != -1.5 || restored.signalDelay("other", 1) != 0 ||
+		restored.signalDelay("both", 2) != 0.5 || restored.SignalDelays["sig_Q"].ref != "{$tx}" ||
+		restored.Paths[0].UsrGen.Dly.ref != "{$rx}" {
+		t.Fatal("independent signal delays or their references lost on reload")
+	}
+	for _, invalid := range []any{"{$missing}", 0.25, nil} {
+		input["signalDelays"] = map[string]any{"sig_I": invalid}
+		if _, err := normalizeCollectionPreset(input); err == nil {
+			t.Fatalf("accepted invalid signal delay %v", invalid)
+		}
+	}
+}
+
 func TestSharedTextFileDifferentSequenceModes(t *testing.T) {
 	manager := sharedImportTestManager(t)
 	folder := t.TempDir()

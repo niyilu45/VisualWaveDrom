@@ -2683,6 +2683,26 @@ function writeBusPixel(buffer, indices, pixel, flags, changes, first, last, valu
   numbers[p + 3] = label;
 }
 
+// Retain exact integers only when they fit the viewport's scroll budget.
+// A mixed pixel by itself cannot answer a point query.
+function compactReadout(row, start, end, limit) {
+  if (!limit || !row.range || row.exactSamples || Object.keys(row.valueTable || {}).length) return;
+  const { min, max } = row.range;
+  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || max - min > 65535) return;
+  const step = rowSampleStep(row);
+  const first = Math.max(0, Math.floor(start / step));
+  const count = Math.min(row.samples.length, Math.ceil(end / step)) - first;
+  const ArrayType = max - min < 256 ? Uint8Array : Uint16Array;
+  if (count <= 0 || count * ArrayType.BYTES_PER_ELEMENT > limit) return;
+  const values = new ArrayType(count);
+  for (let i = 0; i < count; i++) {
+    const value = row.samples[i + first];
+    values[i] = value - min;
+    if (values[i] + min !== value) return;
+  }
+  return { first, step, min, values };
+}
+
 function sampledBucketsInWindow(row, start, end, width, mode, formatBus, busFormat, compact) {
   const bucketCount = Math.max(1, Math.floor(width));
   const span = end - start;
@@ -3024,11 +3044,12 @@ function rowSegmentsInWindow(row, start, end, width, mode, busFormat, options) {
         - Math.max(0, Math.floor(start / rowSampleStep(row)))
     );
     if (visibleSampleCount > windowPixelBudget(width)) {
-      return Object.assign({
-        kind: 'buckets',
-        items: sampledBucketsInWindow(row, start, end, width, mode, formatBus, busFormat,
-          options.omitBusDecorations && options.compactBusPixels)
-      }, decorations);
+      const items = sampledBucketsInWindow(row, start, end, width, mode, formatBus, busFormat,
+        options.omitBusDecorations && options.compactBusPixels);
+      if (items.sampled && options.readoutBytes) {
+        items.readout = compactReadout(row, start, end, Math.min(options.readoutBytes, items.numbers.byteLength / 8));
+      }
+      return Object.assign({ kind: 'buckets', items }, decorations);
     }
     selected = sampledSegmentsInWindow(row, start, end, mode, formatBus);
   } else {
@@ -5977,6 +5998,7 @@ function packWindowSeries(data, transfers, compactBus) {
   const { kind, items } = data;
   if (items?.numbers) {
     transfers.push(items.numbers.buffer);
+    if (items.readout) transfers.push(items.readout.values.buffer);
     return;
   }
   if (!items || items.length < 256) return;

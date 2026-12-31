@@ -1,5 +1,32 @@
 [
   {
+    "version": "2026.12.31.26",
+    "date": "2026-12-31T03:55:57Z",
+    "head": "f9fb0113475d59d53fdb407978a6c09bbecbddeb",
+    "notes": [
+      "导入波形预设集合支持逐信号设置偏移拍数、选择时延参数，导入和导出 JSON 或 TOML 时延汇总表，并保留参数引用和独立信号配置。"
+    ],
+    "commits": [],
+    "uncommitted": true
+  },
+  {
+    "version": "2026.12.31.25",
+    "date": "2026-12-31T03:32:47Z",
+    "head": "f9fb0113475d59d53fdb407978a6c09bbecbddeb",
+    "notes": [
+      "修复示波器连续跳转和快速上下滚动时，新露出的信号可能短暂显示旧时刻读数的问题。优先复用精确总线片段和简化点，对密集整数数据限制额外缓存，其他数据等精确读数返回后显示。"
+    ],
+    "commits": [
+      {
+        "id": "f9fb0113475d59d53fdb407978a6c09bbecbddeb",
+        "date": "2026-12-31T11:12:18+08:00",
+        "title": "Release VisualWaveDrom 2026.12.31.24: add signal tags and improve large waveform interactions",
+        "body": "Preserve optional signal tags across single and preset imports, and filter by tag in the oscilloscope and comparison views. Update the examples and include matching Windows and Linux services.\n\nPrioritize visible rows while preparing large views and navigating cursors. Keep jump results and readouts together, handle delayed responses and filter changes, and refine analog traces, timing, formulas and parameter views."
+      }
+    ],
+    "uncommitted": true
+  },
+  {
     "version": "2026.12.31.24",
     "date": "2026-12-31T03:11:01Z",
     "head": "f3dc2cd0c689760967939bd798d7a45b9d707027",

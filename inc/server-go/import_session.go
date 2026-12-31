@@ -274,7 +274,7 @@ func (s *service) parseCollectionImportGroup(ctx context.Context, catalog import
 				result = s.parseCollectionEntry(ctx, catalog, search, entry, preset.Paths[ruleIndex])
 				for _, update := range result.updates {
 					update["commDly"] = preset.CommDly
-					update["dly"] = preset.Paths[ruleIndex].UsrGen.Dly
+					update["dly"] = preset.signalDelay(stringValue(update["signal"]), ruleIndex)
 					if tag := preset.Paths[ruleIndex].UsrGen.Tag; tag != "" {
 						update["tag"] = tag
 					}

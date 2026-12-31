@@ -29,7 +29,7 @@
   <script src="inc/visualwavedrom-settings.js?v=cache-location-v2"></script>
   <script src="inc/visualwavedrom-sidebar.js?v=compact-wave-import-v2"></script>
   <link rel="stylesheet" href="inc/codemirror.css?v=5.65.21">
-  <link rel="stylesheet" href="inc/visualwavedrom.css?v=wave-controls-v4">
+  <link rel="stylesheet" href="inc/visualwavedrom.css?v=signal-delays-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-scope.css?v=filter-tag-list-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-scope-compare.css?v=compare-layout-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-presenter.css?v=presenter-zoom-v2">
@@ -915,6 +915,7 @@
         <section class="wave-collection-section">
           <div class="wave-collection-section-title">
             <strong>预设内容</strong>
+            <button type="button" class="modal-btn" id="wave-collection-delays">信号偏移 / 时延汇总表</button>
             <span id="wave-collection-preset-state">尚未读取预设</span>
           </div>
           <div class="wave-collection-preset-workspace">
@@ -955,6 +956,44 @@
         <button type="button" class="modal-btn modal-btn-primary" id="wave-collection-confirm" disabled>确定导入</button>
       </div>
     </div>
+    <dialog id="wave-collection-delay-dialog" aria-label="信号偏移与时延汇总表">
+      <div class="delay-tabs">
+        <button type="button" aria-pressed="true" data-tab="signals">信号偏移</button>
+        <button type="button" aria-pressed="false" data-tab="summary">时延汇总表</button>
+      </div>
+      <section data-panel="signals">
+        <div class="delay-controls">
+          <input type="search" class="modal-input" aria-label="筛选信号名" placeholder="筛选信号名">
+          <label>公共偏移（拍）<input type="number" class="modal-input" id="collection-common-delay" step="0.5" min="-10000000" max="10000000"></label>
+        </div>
+        <div class="delay-grid">
+          <table>
+            <thead><tr><th>信号名</th><th>偏移来源</th><th>偏移（拍）</th><th>合计（拍）</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <section data-panel="summary" hidden>
+        <div class="delay-controls">
+          <button type="button" class="modal-btn" data-action="add">新增参数</button>
+          <button type="button" class="modal-btn" data-action="load">导入 JSON / TOML</button>
+          <input type="file" accept=".json,.toml,application/json,application/toml" hidden>
+          <button type="button" class="modal-btn" data-action="export-json">导出 JSON</button>
+          <button type="button" class="modal-btn" data-action="export-toml">导出 TOML</button>
+        </div>
+        <div class="delay-grid">
+          <table>
+            <thead><tr><th>参数名</th><th>时延（拍）</th><th>操作</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <div class="modal-footer">
+        <span role="alert"></span>
+        <button type="button" class="modal-btn" data-action="cancel">取消</button>
+        <button type="button" class="modal-btn modal-btn-primary" data-action="apply">应用</button>
+      </div>
+    </dialog>
   </div>
 
   <div class="modal-overlay ui-settings-overlay" id="ui-settings-modal" hidden>
@@ -1085,11 +1124,11 @@
     <script src="inc/visualwavedrom-json-bigdata.js?v=import-literals-v3"></script>
     <script src="inc/visualwavedrom-formula.js?v=stream-formula-v2"></script>
     <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-scalar-v1"></script>
-    <script src="inc/visualwavedrom-scope-worker.js?v=cursor-jumps-v2"></script>
+    <script src="inc/visualwavedrom-scope-worker.js?v=scroll-readout-v2"></script>
     <script src="inc/visualwavedrom-scope-compare.js?v=compare-zoom-v4"></script>
     <script src="inc/visualwavedrom-scope-labels.js?v=analog-readout-v1"></script>
     <script src="inc/visualwavedrom-scope-signal-filter.js?v=filter-tag-list-v1"></script>
-    <script src="inc/visualwavedrom-scope.js?v=cursor-jumps-v2"></script>
+    <script src="inc/visualwavedrom-scope.js?v=scroll-readout-v2"></script>
     <script src="inc/visualwavedrom-presenter-notes.js?v=20260831-presenter-notes-v1"></script>
     <script src="inc/visualwavedrom-presenter-export.js?v=node-label-space-v1"></script>
     <script src="inc/gifenc.js?v=1.0.3"></script>
@@ -1097,7 +1136,7 @@
     <script src="inc/visualwavedrom-presenter-shortcuts.js?v=20260831-presenter-shortcuts-v1"></script>
     <script src="inc/visualwavedrom-presenter-split.js?v=lane-mirror-v1"></script>
     <script src="inc/visualwavedrom-presenter.js?v=presenter-wide-rows-v1"></script>
-    <script src="inc/visualwavedrom-import-collection.js?v=signal-tag-v1"></script>
+    <script src="inc/visualwavedrom-import-collection.js?v=signal-delays-v1"></script>
     <script src="inc/visualwavedrom-shortcuts.js?v=responsive-shortcuts-v2"></script>
   <div class="modal-overlay" id="tool-version-modal" hidden>
     <div class="modal-dialog tool-version-dialog" role="dialog" aria-modal="true" aria-labelledby="tool-version-title">
