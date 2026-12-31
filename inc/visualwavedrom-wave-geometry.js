@@ -914,6 +914,12 @@
     }
   }
 
+  function labelTransform(box, height, x, sx, overflowY) {
+    const sy = overflowY ? Math.min(1, (height - 2) / box.height) : 1;
+    const dy = overflowY ? height / 2 - (box.y + box.height / 2) * sy : 0;
+    return 'matrix(' + [sx, 0, 0, sy, x * (1 - sx), dy].join(' ') + ')';
+  }
+
   function fitDataLabels(texts, edgeLabels) {
     const transforms = [];
     const fontsReady = texts.length && document.fonts?.status === 'loaded';
@@ -974,9 +980,7 @@
       // Keep the numeric width fixed even if a tall font needs vertical
       // scaling. Scaling both axes can change glyph advances in Chromium.
       const sx = fitNumber ? 1 : Math.min(1, width / extent);
-      const sy = overflowY ? Math.min(1, (height - 2) / box.height) : 1;
-      const dy = overflowY ? height / 2 - (box.y + box.height / 2) * sy : 0;
-      const transform = 'matrix(' + [sx, 0, 0, sy, x * (1 - sx), dy].join(' ') + ')';
+      const transform = labelTransform(box, height, x, sx, overflowY);
       if (remember) fits.set(value, { extent, transform });
       transforms.push([text, transform]);
     }
@@ -1297,8 +1301,10 @@
       // the lane. Genuinely oversized fonts still need per-label fitting.
       if (!(box.height > 0) || box.height > 20) return null;
       if (array) {
-        if (box.y < 0 || box.y + box.height > 20 || !(box.width > 0)) return null;
-        return { arrayExtent: 2 * Math.max(-box.x, box.x + box.width) };
+        const overflow = box.y < 0 || box.y + box.height > 20;
+        if (!(box.width > 0) || (overflow && !forStrip)) return null;
+        return { arrayExtent: 2 * Math.max(-box.x, box.x + box.width),
+          transform: overflow ? labelTransform(box, 20, 0, 1, true) : null };
       }
       const widths = Array.from({ length: 10 }, (_, i) => sample.getSubStringLength(i, 1));
       const min = Math.min(...widths), max = Math.max(...widths);
@@ -2543,11 +2549,13 @@
     if (changes.length) resizeWaveFrame(svg, changes, offset, null, true);
   }
 
-  function updateCycleGrid(marks, grid) {
+  function updateCycleGrid(marks, grid = marks.querySelector('[data-vwd-cycle-grid]')) {
     // Use the same density threshold after editing and after reopening.
     // A half-cycle pan can change the line count without changing the span.
     const span = Number(marks.getAttribute('data-cycle-width'));
-    const needsTile = (height, count) => height * (span > 0 ? Math.floor(span) + 1 : count) >= 100000;
+    // The 1,3 dash pattern costs one dash every four units. Even a 32-row
+    // 4K view can already stall rasterization well below 25,000 dashes.
+    const needsTile = (height, count) => height * (span > 0 ? Math.floor(span) + 1 : count) >= 4 * 16384;
     if (grid) {
       const first = grid.__vwdFirstLine;
       const step = Number(grid.previousElementSibling?.getAttribute('width'));
@@ -2615,7 +2623,7 @@
     group.replaceChildren(tile, grid);
   }
 
-  function importNumberFitter(svg, rows, shortNumbers = false) {
+  function importLabelFitter(svg, rows, shortNumbers = false) {
     const skin = svg.__vwdPreviewSkin;
     if (svg.isConnected || !skin?.isConnected || svg.__vwdRowRenderState?.rowTilesLeft == null
         || document.fonts?.status !== 'loaded' || rows.some(row => row.added)
@@ -2624,24 +2632,28 @@
     // The detached import frame shares the editor's default skin. A tall
     // tabular font needs a transform even on short numbers. Fit those before
     // the swap so measuring the frozen names won't lay out the whole SVG twice.
-    const eligible = text => text.__vwdDataWidth && !text.hasAttribute('transform')
-      && !text.hasAttribute('style') && !text.hasAttribute('class') && !text.hasAttribute('textLength')
-      && text.getAttribute('y') === '15' && text.getAttribute('text-anchor') === 'middle'
-      && /^\d+$/.test(plainLabelNode(text)?.data);
-    for (const row of rows) {
-      const sample = row.texts.find(eligible);
-      if (!sample) continue;
-      const digits = svg.__vwdRowRenderState.sampleDigits === undefined
-        ? measureBusLabel(skin, sample) : svg.__vwdRowRenderState.sampleDigits;
-      if (!digits) return null;
+    let digits = svg.__vwdRowRenderState.sampleDigits;
+    let array;
+    return (text, isArray) => {
+      if (!text.__vwdDataWidth || text.hasAttribute('transform') || text.hasAttribute('style')
+          || text.hasAttribute('class') || text.hasAttribute('textLength') || text.hasAttribute('font-size')
+          || text.getAttribute('y') !== '15' || text.getAttribute('text-anchor') !== 'middle') return false;
+      const value = plainLabelNode(text)?.data;
+      if (isArray && value === 'arr') {
+        // All members use the same token, but a gap can narrow just one cell.
+        if (array === undefined) array = measureBusLabel(skin, text, true, true);
+        if (!array || array.arrayExtent + 1 > text.__vwdDataWidth) return false;
+        if (array.transform) text.setAttribute('transform', array.transform);
+        return true;
+      }
+      if (!/^\d+$/.test(value)) return false;
+      if (digits === undefined) digits = measureBusLabel(skin, text);
+      if (!digits) return false;
       // For a normal baseline only postpone labels known to fit at their
       // natural width. Keep all borderline and scaled text in the live pass.
-      if (!digits.tall) return shortNumbers
-        ? text => eligible(text) && busNumberWidth(text.textContent, digits, text.__vwdDataWidth) === 0
-        : null;
-      return text => eligible(text) && fitBusNumber(text, text.textContent, digits);
-    }
-    return null;
+      if (!digits.tall) return shortNumbers && busNumberWidth(value, digits, text.__vwdDataWidth) === 0;
+      return fitBusNumber(text, value, digits);
+    };
   }
 
   function prepareDataLanes(svg, source) {
@@ -2710,7 +2722,7 @@
     prepareClockSource: prepareClockSource,
     prepareDataLanes,
     finishDataTransitions,
-    importNumberFitter,
+    importLabelFitter,
     prepareDataTransitions: prepareDataTransitions,
     alignRow: alignRow,
     rowTemplateKey: rowTemplateKey,
@@ -2721,6 +2733,7 @@
     drawScreenshotBus: drawScreenshotBus,
     alignRows: alignRows,
     resizeDataRows: resizeDataRows,
+    updateCycleGrid,
     refreshWaveArcs: refreshWaveArcs,
     fitDataLabels: fitDataLabels,
     labelArea: labelArea,

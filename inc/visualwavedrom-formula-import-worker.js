@@ -2,7 +2,7 @@
 'use strict';
 
 if (!global.VisualWaveDromFormula && typeof global.importScripts === 'function') {
-  global.importScripts('visualwavedrom-formula.js?v=stream-formula-v1');
+  global.importScripts('visualwavedrom-formula.js?v=stream-formula-v2');
 }
 
 function analysisSummary(analysis) {

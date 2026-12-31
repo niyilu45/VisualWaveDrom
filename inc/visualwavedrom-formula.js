@@ -1414,7 +1414,26 @@
     return result;
   }
 
-  function evaluateDefinitionVector(item, halfCount, reference, options) {
+  // Run the same chunks synchronously in workers and cooperatively when the
+  // import falls back to the UI thread. No promise is created per sample.
+  function runFormulaSteps(steps, checkpoint) {
+    function advance() {
+      let step = steps.next();
+      while (!step.done) {
+        const pause = checkpoint?.();
+        if (pause) return pause.then(advance);
+        step = steps.next();
+      }
+      return step.value;
+    }
+    return advance();
+  }
+
+  function checkFormulaAbort(signal) {
+    if (signal?.aborted) throw Object.assign(new Error('公式计算已取消'), { name: 'AbortError' });
+  }
+
+  function* evaluateDefinitionVector(item, halfCount, reference, options) {
     const settings = options || {};
     const chunkSize = Math.max(
       1024,
@@ -1449,6 +1468,7 @@
             });
           } catch (_error) { /* progress must not stop evaluation */ }
         }
+        yield;
       }
     }
     const values = new Array(halfCount);
@@ -1474,6 +1494,10 @@
   }
 
   function evaluateDefinitions(definitions, signalNames, options) {
+    return runFormulaSteps(evaluateDefinitionSteps(definitions, signalNames, options));
+  }
+
+  function* evaluateDefinitionSteps(definitions, signalNames, options) {
     const settings = options || {};
     const now = () => (typeof performance !== 'undefined' && performance
       && typeof performance.now === 'function' ? performance.now() : Date.now());
@@ -1566,7 +1590,8 @@
       }
       return numericSource(requestedName, item.name);
     };
-    executable.forEach((item, formulaIndex) => {
+    for (let formulaIndex = 0; formulaIndex < executable.length; formulaIndex++) {
+      const item = executable[formulaIndex];
       const itemStartedAt = now();
       const progress = {
         name: item.name,
@@ -1594,11 +1619,11 @@
           evaluationMode: 'reused',
           durationMs: now() - itemStartedAt
         }, progress));
-        return;
+        continue;
       }
       const vectorResult = settings.vectorize === false
         ? null
-        : evaluateDefinitionVector(
+        : yield* evaluateDefinitionVector(
           item,
           halfCount,
           (requestedName) => numericReference(item, requestedName),
@@ -1667,6 +1692,7 @@
             end: chunkEnd,
             total: halfCount
           });
+          yield;
         }
         outputKnownCounts[item.name] = values.reduce((count, value) => (
           !isUnknown(value) && value != null && value !== ''
@@ -1682,7 +1708,7 @@
         evaluationMode: evaluationModes[item.name],
         durationMs: now() - itemStartedAt
       }, progress));
-    });
+    }
     return {
       analysis,
       outputs,
@@ -2342,13 +2368,15 @@
       });
     }
 
-    async evaluateLayer(items, availableSources, payload) {
+    async evaluateLayer(tasks, availableSources, payload, onStart) {
       const results = Object.create(null);
       let nextIndex = 0;
       await Promise.all(this.slots.map(async (slot) => {
-        while (nextIndex < items.length) {
-          const item = items[nextIndex];
+        while (nextIndex < tasks.length) {
+          const { item, progress } = tasks[nextIndex];
           nextIndex += 1;
+          onStart?.(progress);
+          if (!this.slots.length) return;
           // Buffers are immutable within a run. A self-reference can be replaced by
           // its computed output in a later layer, so compare identity, not only name.
           const sources = Object.create(null);
@@ -2409,6 +2437,7 @@
     const hitNames = [];
     const missNames = [];
     const largestLayer = plan.layers.reduce((maximum, layer) => Math.max(maximum, layer.length), 0);
+    const totalFormulas = plan.layers.reduce((count, layer) => count + layer.length, 0);
     const hardwareCount = global.navigator && Number(global.navigator.hardwareConcurrency) || 2;
     const requestedWorkers = Math.max(1, Math.floor(Number(settings.maxWorkers) || hardwareCount - 1));
     const workerCount = Math.min(4, requestedWorkers, largestLayer);
@@ -2420,9 +2449,16 @@
       && settings.workerUrl;
     let pool = null;
     let usedParallelWorkerCount = 0;
+    // A layer may finish sparse jobs before queued dense jobs. Number
+    // actual work in that order, counting cache hits and retries only once.
+    let started = 0;
+    function startFormula(progress) {
+      if (!progress.index) progress.index = ++started;
+      settings.onFormulaStart?.(progress);
+    }
 
-    const evaluateLocal = (item) => {
-      const evaluated = evaluateDefinitions(
+    function* evaluateLocal(item) {
+      const evaluated = yield* evaluateDefinitionSteps(
         [{ id: item.id, name: item.name, formula: item.formula }],
         evaluationSignalNames,
         {
@@ -2438,7 +2474,7 @@
         knownCount: Number(evaluated.knownCounts[item.name] || 0),
         evaluationMode: evaluated.evaluationModes[item.name] || 'scalar'
       };
-    };
+    }
 
     function record(item, entry, progress) {
       entries[item.name] = entry;
@@ -2458,7 +2494,7 @@
       settings.onFormulaComplete?.({ ...progress, knownCount: entry.knownCount, evaluationMode: entry.evaluationMode });
     }
 
-    function beginLayer(index) {
+    function* beginLayer(index) {
       const layer = plan.layers[index];
       settings.onLayerStart?.({ index: index + 1, total: plan.layers.length, names: layer.map(item => item.name) });
       const missing = [];
@@ -2471,7 +2507,9 @@
             && cached.changePoints?.totalSamples === halfCount && cached.changePoints.sampleStep === 0.5;
           const values = sparse ? null : derivedEntryValues(cached, halfCount);
           if (sparse || values) {
+            started++;
             record(item, { ...cached, values, cacheHit: true });
+            yield;
             continue;
           }
         }
@@ -2480,14 +2518,15 @@
       }
 
       const dense = [];
-      missing.forEach((item, itemIndex) => {
-        const progress = { name: item.name, index: itemIndex + 1, total: missing.length,
+      for (const item of missing) {
+        const progress = { name: item.name, index: 0, total: totalFormulas,
           layer: index + 1, layerTotal: plan.layers.length };
-        settings.onFormulaStart?.(progress);
+        yield;
         const entry = evaluateSparse?.(item, plan.infoByName[item.name]);
         if (entry) {
+          startFormula(progress);
           record(item, entry, progress);
-          return;
+          continue;
         }
         // Expand only the inputs actually read by a dense consumer. Its siblings
         // and their caches keep the change-point representation.
@@ -2498,51 +2537,65 @@
           if (values) availableSources[name] = values;
         }
         dense.push({ item, progress });
-      });
+      }
       return dense;
     }
 
-    function finishLayer(index, dense, results) {
+    function* finishLayer(index, dense, results) {
       for (const { item, progress } of dense) {
-        const result = results?.[item.name] || evaluateLocal(item);
+        if (!results) {
+          startFormula(progress);
+          yield;
+        }
+        const result = results?.[item.name] || (yield* evaluateLocal(item));
         const entry = createDerivedEntry(item, result.values, result.knownCount,
           plan.infoByName[item.name], result.evaluationMode, sparseLimit);
         entry.cacheHit = false;
         record(item, entry, progress);
+        yield;
       }
       settings.onLayerComplete?.({ index: index + 1, total: plan.layers.length,
         names: plan.layers[index].map(item => item.name) });
     }
 
     async function runParallel() {
+      const stopWorkers = () => pool?.close();
+      settings.signal?.addEventListener('abort', stopWorkers, { once: true });
       try {
         for (let index = 0; index < plan.layers.length; index++) {
-          const dense = beginLayer(index);
+          const dense = await runFormulaSteps(beginLayer(index), settings.checkpoint);
+          checkFormulaAbort(settings.signal);
           let results = null;
           if (dense.length > 1 && canParallelize) {
             try {
               if (!pool) pool = new FormulaWorkerPool(settings.workerUrl, Math.min(workerCount, dense.length));
-              results = await pool.evaluateLayer(dense.map(task => task.item), availableSources, {
+              results = await pool.evaluateLayer(dense, availableSources, {
                 signalNames: evaluationSignalNames, totalColumns, chunkSize: settings.chunkSize
-              });
+              }, startFormula);
               usedParallelWorkerCount = Math.max(usedParallelWorkerCount, pool.slots.length);
             } catch (_error) {
+              // Cancelling a pool rejects its outstanding jobs. Do not retry
+              // those jobs synchronously as if the worker had failed.
+              checkFormulaAbort(settings.signal);
               pool?.close();
               pool = null;
               canParallelize = false;
             }
           }
-          finishLayer(index, dense, results);
+          checkFormulaAbort(settings.signal);
+          await runFormulaSteps(finishLayer(index, dense, results), settings.checkpoint);
         }
       } finally {
+        settings.signal?.removeEventListener('abort', stopWorkers);
         pool?.close();
       }
       return result();
     }
 
-    if (canParallelize) return runParallel();
+    if (canParallelize || settings.checkpoint) return runParallel();
     for (let index = 0; index < plan.layers.length; index++) {
-      finishLayer(index, beginLayer(index));
+      const dense = runFormulaSteps(beginLayer(index));
+      runFormulaSteps(finishLayer(index, dense));
     }
     return result();
 
@@ -2934,26 +2987,25 @@
     return { sourceData, analysis, requiredSourceNames };
   }
 
-  function packageFormulaUpdates(sourceData, analysis, evaluated, options) {
+  function* packageFormulaSteps(sourceData, analysis, evaluated, options) {
     const settings = options || {};
     const updates = [];
     const allUnknown = [];
     const validItems = analysis.items.filter((item) => (
       item.valid && own(evaluated.outputs, item.name)
     ));
-    let packageIndex = 0;
-    analysis.items.forEach((item) => {
-      if (!item.valid || !own(evaluated.outputs, item.name)) return;
-      packageIndex += 1;
+    for (let index = 0; index < validItems.length; index++) {
+      const item = validItems[index];
       if (typeof settings.onFormulaPackageStart === 'function') {
         try {
           settings.onFormulaPackageStart({
             name: item.name,
-            index: packageIndex,
+            index: index + 1,
             total: validItems.length
           });
         } catch (_error) { /* progress must not stop packaging */ }
       }
+      yield;
       const values = evaluated.outputs[item.name];
       const entry = evaluated.entries && evaluated.entries[item.name];
       const knownCount = Number(evaluated.knownCounts[item.name] || 0);
@@ -2985,7 +3037,7 @@
       } else if (sampleKind === 'analog') update.values = values;
       else update.changePoints = entry ? entry.changePoints : compressChangePoints(values, 0.5);
       updates.push(update);
-    });
+    }
     return {
       updates,
       analysis,
@@ -3035,16 +3087,34 @@
       plan.sources = sourceData.materialize(prepared.requiredSourceNames);
       evaluated = evaluateDerivedDefinitions(definitions, sourceData.names, plan);
     }
-    return packageFormulaUpdates(sourceData, analysis, evaluated, settings);
+    return runFormulaSteps(packageFormulaSteps(sourceData, analysis, evaluated, settings));
   }
 
   async function buildFormulaUpdatesAsync(documentValue, importedUpdates, definitions, options) {
     const settings = options || {};
+    const signal = settings.signal;
+    checkFormulaAbort(signal);
+    let checkpoint;
+    if (signal) {
+      const pause = settings.yieldToBrowser || (() => new Promise(resolve => setTimeout(resolve, 0)));
+      let deadline = 0;
+      checkpoint = () => {
+        checkFormulaAbort(signal);
+        if (performance.now() < deadline) return;
+        return pause().then(() => {
+          checkFormulaAbort(signal);
+          deadline = performance.now() + 8;
+        });
+      };
+    }
     const prepared = prepareFormulaBuild(documentValue, importedUpdates, definitions, settings);
     const { sourceData, analysis } = prepared;
-    const evaluated = await evaluateDefinitionsLayeredAsync(definitions, sourceData.names,
-      formulaBuildOptions(prepared, settings));
-    return packageFormulaUpdates(sourceData, analysis, evaluated, settings);
+    const plan = formulaBuildOptions(prepared, settings);
+    const evaluated = await evaluateDefinitionsLayeredAsync(definitions, sourceData.names, {
+      ...plan, signal, checkpoint
+    });
+    checkFormulaAbort(signal);
+    return runFormulaSteps(packageFormulaSteps(sourceData, analysis, evaluated, settings), checkpoint);
   }
 
   function isReferenceName(name) {

@@ -61,12 +61,58 @@
     return 'n:' + (number.sign < 0 ? '-' : '') + number.digits + (exponent ? 'e' + exponent : '');
   }
 
-  function equalValues(a, b) {
+  // Return undefined when the exact decimal rules in valueKey are needed.
+  // A Number outside the safe integer range uses its displayed decimal
+  // spelling, whereas wide integer strings can be compared as BigInts.
+  function simpleScalar(value) {
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return 'x';
+      return Number.isInteger(value) && !Number.isSafeInteger(value) ? undefined : value;
+    }
+    if (typeof value !== 'string') return;
+    const text = value.trim();
+    if (!/^[+\d.-]/.test(text)) return text === 'X' ? 'x' : text;
+    const number = Number(text);
+    if (/^(?:[+-]?\d+|0x[\da-f]+|0b[01]+|0o[0-7]+)$/i.test(text)) {
+      return Number.isSafeInteger(number) ? number : BigInt(text);
+    }
+    if (Number.isSafeInteger(number) && /^[+-]?\d+\.0*$/.test(text)) return number;
+    if (!Number.isInteger(number) && Number.isFinite(number) && String(number) === text) return number;
+  }
+
+  // Some integer aliases and scientific notation need exact conversion. Bound
+  // this cache to one scan, never holding sample arrays or long labels.
+  function comparisonKey(value, keys) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.length <= 64)) return valueKey(value);
+    const known = keys.get(value);
+    if (known !== undefined) return known;
+    const key = valueKey(value);
+    if (keys.size < 2048) keys.set(value, key);
+    return key;
+  }
+
+  function equalValues(a, b, keys) {
     if (a === b) return true;
     if (typeof a === 'number' && typeof b === 'number') {
       return !Number.isFinite(a) && !Number.isFinite(b);
     }
-    return valueKey(a) === valueKey(b);
+    // Compare overlaid traces as tuples, without serializing every member
+    // at each transition. Scalar aliases still use the exact numeric rules.
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!equalValues(a[i], b[i], keys)) return false;
+      return true;
+    }
+    const x = simpleScalar(a);
+    if (x !== undefined) {
+      const y = simpleScalar(b);
+      if (y !== undefined) return x === y;
+    }
+    // A nonzero significand never equals zero, even below the smallest
+    // representable float. No need to encode or cache the exponent here.
+    if (a === 0 && typeof b === 'string') return numericParts(b.trim())?.sign === 0;
+    if (b === 0 && typeof a === 'string') return numericParts(a.trim())?.sign === 0;
+    return comparisonKey(a, keys) === comparisonKey(b, keys);
   }
 
   // Signal tables are replaced on edits. Index aliases once per table, without
@@ -184,6 +230,7 @@
       pairs.forEach((pair) => Object.assign(pair, { diagnostics: ['', ''], intervals: emptyIntervals, errorCount: 0 }));
       return { pairs, errors: new DifferenceIndex(pairs), total };
     }
+    const keys = new Map();
     let sliceStarted = performance.now();
     const yieldIfNeeded = () => {
       if (performance.now() - sliceStarted < 8) return null;
@@ -209,6 +256,8 @@
       pair.diagnostics = diagnostics;
       const fullReason = diagnostics.some(Boolean) ? '公式错误' : !a || !b ? '缺少信号' : '';
       const nextBoundary = !fullReason && api.next && (!api.useBoundaries || api.useBoundaries(a, b)) ? api.next : null;
+      const aReader = nextBoundary && api.reader?.(a, left);
+      const bReader = nextBoundary && api.reader?.(b, right);
       const aStart = !fullReason && api.start ? api.start(a, left) : 0;
       const bStart = !fullReason && api.start ? api.start(b, right) : 0;
       const first = Math.max(0, Math.min(aStart, bStart));
@@ -219,18 +268,19 @@
       const gapEnd = Math.ceil(Math.max(aStart, bStart) / step);
       for (let index = Math.floor(first / step); index < limit;) {
         const start = index * step;
-        const av = api.value(a, start, left);
-        const bv = api.value(b, start, right);
+        const av = aReader ? aReader.read(start) : api.value(a, start, left);
+        const bv = bReader ? bReader.read(start) : api.value(b, start, right);
         let next = fullReason ? limit : index + 1;
         if (index === gapStart && gapEnd > index && av == null && bv == null) {
           next = Math.min(limit, gapEnd);
         } else if (nextBoundary) {
-          const boundary = Math.min(nextBoundary(a, start, left), nextBoundary(b, start, right));
+          const boundary = Math.min(aReader ? aReader.next : nextBoundary(a, start, left),
+            bReader ? bReader.next : nextBoundary(b, start, right));
           next = Math.min(limit, Math.max(next, Math.ceil(boundary / step - 1e-9)));
         }
         const stop = Math.min(end, next * step);
         const reason = fullReason || (!padded && (start >= aLength || start >= bLength) ? '数据长度不同'
-          : equalValues(av, bv) ? '' : '值不同');
+          : equalValues(av, bv, keys) ? '' : '值不同');
         if (reason) {
           if (lastReason === reason && bounds[bounds.length - 1] === start * 2) bounds[bounds.length - 1] = stop * 2;
           else {

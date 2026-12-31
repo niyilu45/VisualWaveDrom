@@ -2,7 +2,6 @@
   'use strict';
   const NS = 'http://www.w3.org/2000/svg';
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-  const numberText = value => String(Number(Number(value).toPrecision(12)));
   class PointLabels {
     constructor(scope) {
       this.scope = scope; this.items = []; this.selectedId = ''; this.sequence = 0;
@@ -176,7 +175,8 @@
         if (!point) return;
         if (nodes.column !== item.column || nodes.value !== item.value || nodes.name !== item.name) {
           nodes.column = item.column; nodes.value = item.value; nodes.name = item.name;
-          nodes.xText.textContent = 'X: ' + item.column; nodes.yText.textContent = 'Y: ' + numberText(item.value);
+          nodes.xText.textContent = 'X: ' + item.column;
+          nodes.yText.textContent = 'Y: ' + item.value;
           nodes.card.title = item.name + ' · 拖动卡片调整位置，按 Del 删除';
         }
         const selected = item.id === this.selectedId;

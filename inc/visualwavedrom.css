@@ -2096,9 +2096,7 @@
     .rtl-import-dialog::backdrop { background: rgba(0, 0, 0, .55); }
     #undo-cache-dialog { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 24px); margin: auto; padding: 0; overflow: auto; }
     #undo-cache-dialog::backdrop { background: rgba(0, 0, 0, .55); }
-    #undo-cache-dialog .modal-footer,
-    .rtl-import-dialog .modal-footer,
-    .row-import-dialog .modal-footer { flex-wrap: wrap; }
+    #undo-cache-dialog .modal-footer { flex-wrap: wrap; }
     #undo-cache-limit { margin-top: 6px; }
     #undo-cache-usage { margin: 8px 0 0; }
     #undo-cache-trim[hidden] { display: none; }
@@ -2107,7 +2105,7 @@
     .rtl-import-rate label, .rtl-import-map-search label { display: grid; gap: 5px; }
     .rtl-import-map-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-bottom: 12px; }
     .rtl-import-body input[type="text"], .rtl-import-body select { box-sizing: border-box; width: 100%; min-width: 0; padding: 6px 8px; background: var(--surface); color: inherit; border: 1px solid var(--border); border-radius: 4px; }
-    .rtl-import-body [data-status] { min-height: 1.35em; overflow-wrap: anywhere; }
+    .rtl-import-dialog .wave-import-notice { flex-basis: 100%; }
     .rtl-import-body [data-preview] { margin-top: 8px; }
     .rtl-import-body [data-rows] { max-height: 32vh; overflow: auto; padding-top: 4px; }
     .rtl-import-body [data-rows] label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 2px 6px; padding: 3px 0; overflow-wrap: anywhere; }
@@ -2462,14 +2460,6 @@
       cursor: wait;
     }
 
-    .row-import-scheme-hint {
-      margin-top: 8px;
-    }
-
-    .row-import-scheme-hint.is-info {
-      color: var(--text-muted);
-    }
-
     .row-import-dialog {
       width: min(100%, 880px);
       max-height: calc(100vh - 32px);
@@ -2480,6 +2470,14 @@
     .row-import-body {
       min-height: 0;
       overflow-y: auto;
+    }
+
+    /* Scroll the form instead of shrinking the scheme list or clipping its preview. */
+    .row-import-body > *,
+    .rtl-import-body > * {
+      flex-shrink: 0;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .row-import-file-row,
@@ -3744,32 +3742,38 @@
       color: var(--error);
     }
 
-    .wave-collection-hint.is-info {
+    .wave-import-notice.is-info {
       color: var(--text-muted);
     }
 
-    .wave-collection-import-footer {
+    .wave-import-footer {
       flex: none;
       align-items: center;
       flex-wrap: wrap;
+    }
+
+    .wave-import-notice,
+    .wave-collection-import-progress {
+      flex: 1 1 320px;
+      min-width: 0;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
     }
 
     .wave-collection-import-progress {
       display: flex;
       align-items: center;
       gap: 10px;
-      flex: 1 1 320px;
-      min-width: 0;
       color: var(--text-muted);
-      font-size: 0.78rem;
-      line-height: 1.45;
-      overflow-wrap: anywhere;
     }
 
     .wave-collection-import-progress.is-error {
       color: var(--error);
     }
 
+    .wave-import-notice:empty,
+    .wave-collection-import-progress:not([hidden]) + .wave-collection-hint,
     .wave-collection-import-progress[hidden] {
       display: none;
     }
@@ -3777,6 +3781,10 @@
     #wave-collection-progress-detail {
       flex: 1;
       min-width: 0;
+    }
+
+    .wave-import-notice,
+    #wave-collection-progress-detail {
       max-height: min(4.35em, 18vh);
       overflow-y: auto;
       overscroll-behavior: contain;
@@ -3789,29 +3797,33 @@
     }
 
     @media (max-width: 820px), (max-height: 520px) {
+      .row-import-dialog .modal-header,
+      .rtl-import-dialog .modal-header,
       .wave-collection-import-dialog #wave-collection-import-title {
         padding: 6px 10px;
         font-size: min(.9rem, 20px);
         line-height: 1.25;
       }
 
-      .wave-collection-import-dialog .wave-collection-import-footer {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+      .modal-dialog .wave-import-footer {
         padding: 6px 10px;
         gap: 6px;
       }
 
-      .wave-collection-import-footer .modal-btn {
+      .wave-import-footer .modal-btn {
+        flex: 1 1 0;
+        min-width: 0;
         padding: 5px;
         font-size: min(.8125rem, 20px);
       }
 
+      .wave-import-notice,
       .wave-collection-import-progress {
-        grid-column: 1 / -1;
+        flex: 1 0 100%;
         font-size: min(.78rem, 18px);
       }
 
+      .wave-import-notice,
       #wave-collection-progress-detail {
         max-height: 2.9em;
       }
@@ -3897,8 +3909,12 @@
     }
 
     @media (max-width: 510px) {
-      .wave-collection-import-dialog .wave-collection-import-footer {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+      .wave-import-footer .modal-btn {
+        font-size: min(.8125rem, 16px);
+      }
+
+      .wave-collection-import-footer .modal-btn {
+        flex-basis: calc(50% - 3px);
       }
 
       .wave-collection-preset-workspace {

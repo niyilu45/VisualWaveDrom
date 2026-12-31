@@ -194,10 +194,10 @@
           <button class="modal-btn" type="button" data-search>搜索 TOML</button>
         </div>
         <label>信号映射 TOML <select data-mapping disabled><option value="">不使用映射</option></select></label>
-        <div data-status role="status" aria-live="polite"></div>
         <div data-preview hidden><label><input type="checkbox" checked data-all> 全选</label><div data-rows></div></div>
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer wave-import-footer">
+        <div class="wave-import-notice" data-status role="status" tabindex="0" aria-live="polite"></div>
         <button class="modal-btn" type="button" data-cancel>取消</button>
         <button class="modal-btn" type="button" data-parse>预览</button>
         <button class="modal-btn modal-btn-primary" type="button" data-import disabled>确认导入</button>
@@ -351,6 +351,7 @@
         const { timeUnit, sampleRate } = result.info;
         summary = `${result.updates.length} 条信号 · ${result.totalSamples} cycle · Time(${timeUnit}) · ${sampleRate}`;
         syncSelection();
+        preview.scrollIntoView({ block: 'start' });
       } catch (error) { if (!signal.aborted) status.textContent = error.message; }
       finally { if (task === controller) setControls(); }
     });

@@ -275,6 +275,9 @@ func (s *service) parseCollectionImportGroup(ctx context.Context, catalog import
 				for _, update := range result.updates {
 					update["commDly"] = preset.CommDly
 					update["dly"] = preset.Paths[ruleIndex].UsrGen.Dly
+					if tag := preset.Paths[ruleIndex].UsrGen.Tag; tag != "" {
+						update["tag"] = tag
+					}
 				}
 				if result.file != nil && scope.parser != nil {
 					result.file["sourceLoads"] = scope.parser.loads

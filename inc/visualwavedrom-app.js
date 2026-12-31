@@ -132,6 +132,7 @@ if (!window.VWDCodeEditorPairs) {
     const SIGNAL_DESCRIPTION_OVERLAY_OFFSET = 0;
     const BIG_WAVE_COLUMN_THRESHOLD = 2000;
     const BIG_WAVE_CELL_THRESHOLD = 5000;
+    const IMPORT_SLICE_CELL_THRESHOLD = 131072;
     const BIG_WAVE_MIN_WINDOW_COLUMNS = 24;
     const BIG_WAVE_MAX_WINDOW_COLUMNS = 320;
     const BIG_WAVE_WINDOW_PADDING_PX = 190;
@@ -1207,7 +1208,7 @@ ${lines.join('\n')}`;
     const WAVE_PREVIEW_WORKER_PARSE_THRESHOLD = 50000;
     const WAVE_PREVIEW_CANVAS_CELL_THRESHOLD = BIG_WAVE_CELL_THRESHOLD;
     const WAVE_PREVIEW_CANVAS_COLUMN_THRESHOLD = 1500;
-    const WAVE_ANALYSIS_WORKER_URL = 'inc/visualwavedrom-worker.js?v=sample-window-v3';
+    const WAVE_ANALYSIS_WORKER_URL = 'inc/visualwavedrom-worker.js?v=sample-window-v4';
     const WAVE_PATCH_WORKER_CHARS = 4 * 1024 * 1024;
     const DRAG_THRESHOLD = 5;
     let backBtnDrag = null;
@@ -1413,6 +1414,7 @@ ${lines.join('\n')}`;
     const rowImportModeInputs = Array.from(document.querySelectorAll('input[name="row-import-mode"]'));
     const rowImportSignalField = document.getElementById('row-import-signal-field');
     const rowImportSignalName = document.getElementById('row-import-signal-name');
+    const rowImportSignalTag = document.getElementById('row-import-signal-tag');
     const rowImportIndexField = document.getElementById('row-import-index-field');
     const rowImportHasIndex = document.getElementById('row-import-has-index');
     const rowImportHeaderField = document.getElementById('row-import-header-field');
@@ -5332,14 +5334,13 @@ ${lines.join('\n')}`;
         // Native scrollbar drags can retain input focus. Also catch a wheel
         // queued just before editing began, before it detaches the cell.
         const scrolling = requestedReason === 'virtual-scroll' || requestedReason === 'horizontal-wheel';
-        if (jsonWindowViewDirty || (scrolling && inlineEditActive)) {
-          bigWaveViewportState.wheelStart = null;
-          updateBigWaveNavigatorReadout();
-          syncBigWaveNavigatorScroll(bigWaveViewportState.navigator);
-          return;
-        }
-        if (requestedStart === bigWaveViewportState.start) {
-          if (requestedReason === 'horizontal-wheel') updateBigWaveNavigatorReadout();
+        const blocked = jsonWindowViewDirty || (scrolling && inlineEditActive);
+        if (blocked || requestedStart === bigWaveViewportState.start) {
+          if (blocked) bigWaveViewportState.wheelStart = null;
+          if (blocked || requestedReason === 'horizontal-wheel') updateBigWaveNavigatorReadout();
+          // A reverse wheel step can cancel the pan after a vertical jump
+          // has deferred its visible rows to this frame.
+          if (!immediate) flushVisibleWaveRows(waveContainer.querySelector('svg'));
           syncBigWaveNavigatorScroll(bigWaveViewportState.navigator);
           return;
         }
@@ -13422,7 +13423,17 @@ ${lines.join('\n')}`;
       const bands = batch.length > 1 && batch[0].pan != null ? new Map() : null;
       let pending;
       for (const row of batch) {
-        if (geometry.restoreRowTemplate(row, labels, bands)) continue;
+        // During import, reuse labels waiting for their paint batch on a pan.
+        // Leave the strip mounted only if its new text needs live measurement.
+        const slot = state.paintingImportLabels && row.pan != null ? row.draw.lastChild : null;
+        const strip = slot?.__vwdPendingStrip;
+        const before = labels.length;
+        if (strip) slot.replaceWith(strip);
+        const restored = geometry.restoreRowTemplate(row, labels, bands);
+        if (strip && restored && labels.length === before && strip.parentNode === row.draw) {
+          strip.replaceWith(slot);
+        }
+        if (restored) continue;
         if (row.templates) {
           const key = geometry.rowTemplateKey(row.signal);
           if (pending?.has(key)) {
@@ -13694,6 +13705,7 @@ ${lines.join('\n')}`;
         const delta = (width - priorWidth) * step;
         const size = svg.viewBox.baseVal.width + delta;
         marks.setAttribute('data-cycle-width', width);
+        window.VisualWaveDromWaveGeometry.updateCycleGrid(marks);
         for (const node of marks.children) {
           if (node.localName === 'text') node.setAttribute('x', width * step / 2);
         }
@@ -13746,6 +13758,7 @@ ${lines.join('\n')}`;
       // Cull here, in the same frame that will fill the newly visible lanes.
       const jumped = Math.abs(next.start - previous.start) >= next.size / 2;
       const catchUp = jumped || !!waveRowCullingFrame;
+      const fillVisible = catchUp || (state.frame && !state.paintingImportLabels);
       if (catchUp) {
         wavePanelScrollSample.top = wavePanel.scrollTop;
         updateActiveWaveRowCulling(svg);
@@ -13780,7 +13793,7 @@ ${lines.join('\n')}`;
         if (!state.loaded.has(index)) {
           // A column jump and a vertical reveal can land in one frame.
           // Draw the new visible lanes with this batch, not the old window.
-          if (catchUp && index >= state.visibleFirst && index <= state.visibleLast) batch.push({ draw, index, signal: row });
+          if (fillVisible && index >= state.visibleFirst && index <= state.visibleLast) batch.push({ draw, index, signal: row });
           continue;
         }
         if (!wanted.has(index)) continue;
@@ -13906,6 +13919,15 @@ ${lines.join('\n')}`;
       return true;
     }
 
+    function flushVisibleWaveRows(svg) {
+      const rows = svg?.__vwdRowRenderState;
+      if (rows?.frame && rows.wanted.some(index => index >= rows.visibleFirst
+          && index <= rows.visibleLast && !rows.loaded.has(index))) {
+        cancelAnimationFrame(rows.frame);
+        renderActiveWaveRows(svg, true);
+      }
+    }
+
     function renderActiveWaveRows(svg, fillVisible = false) {
       const state = svg.__vwdRowRenderState;
       if (!state || !svg.isConnected) return;
@@ -13918,6 +13940,14 @@ ${lines.join('\n')}`;
       }
       state.frame = 0;
       const pending = state.wanted.filter(index => !state.loaded.has(index));
+      // A queued column pan can paint newly revealed rows with their final
+      // values. Keep a fallback frame for overscan or a canceled pan.
+      if (!fillVisible && pending.length && !state.paintingImportLabels
+          && bigWaveViewportState.scrollFrame !== null && getBigWaveTargetStart() !== bigWaveViewportState.start
+          && !jsonWindowViewDirty && !inlineEditActive && renderWaveformRaf === null && formatAfterWaveChangeRaf === null) {
+        state.frame = requestAnimationFrame(() => renderActiveWaveRows(svg));
+        return;
+      }
       // Keyboard jumps land near a viewport edge. Render the cursor row
       // immediately instead of making it wait for every central batch.
       const cursor = pending.indexOf(selectedSignalIndex);
@@ -13934,7 +13964,9 @@ ${lines.join('\n')}`;
         count++;
       }
       let batchSize = Math.max(8, count);
-      if (fillVisible || wavePanelWheelScroll || state.viewportMoved) {
+      // During an import, the first screen is already mounting its labels in
+      // batches. Don't add a second screen of dense labels to the same frame.
+      if (fillVisible || (!state.paintingImportLabels && (wavePanelWheelScroll || state.viewportMoved))) {
         // A scrollbar drag or page jump can replace the entire viewport.
         // Finish its visible strip before paint, but keep overscan batched.
         for (let i = batchSize; i < pending.length; i++) {
@@ -17350,8 +17382,7 @@ ${lines.join('\n')}`;
           };
           drawGroup.__vwdBindDataTexts = bindDataTexts;
           if (rowState) drawGroup.__vwdRenderContext = renderContext;
-          if (!drawGroup.__vwdPreparedIndices || drawGroup.__vwdPreparedIndices !== renderContext.dataIndices
-              || entry.signal.scope?.arrayGroup) bindDataTexts();
+          if (!drawGroup.__vwdPreparedIndices || drawGroup.__vwdPreparedIndices !== renderContext.dataIndices) bindDataTexts();
           delete drawGroup.__vwdPreparedIndices;
           attachDataLabelTextEditHandler(lane, drawGroup, entry, svg, renderContext, idx);
         }
@@ -22507,6 +22538,7 @@ ${lines.join('\n')}`;
       invalidateRowImportPreview();
       if (rowImportFileInput) rowImportFileInput.value = '';
       if (rowImportSignalName) rowImportSignalName.value = '';
+      if (rowImportSignalTag) rowImportSignalTag.value = '';
       if (rowImportFileName) rowImportFileName.textContent = '尚未选择文件';
       if (rowImportFileMeta) rowImportFileMeta.textContent = '';
       if (rowImportSample) rowImportSample.textContent = '';
@@ -22659,6 +22691,13 @@ ${lines.join('\n')}`;
       });
     }
 
+    // Wide imports can pay for both a large JSON copy and a full viewport
+    // of SVG labels in the same frame, even with relatively few signals.
+    function shouldPrepareImportFrame(metrics) {
+      return metrics?.signalCount >= 120
+        || (metrics?.maxWaveLength >= BIG_WAVE_COLUMN_THRESHOLD && metrics.cellCount >= IMPORT_SLICE_CELL_THRESHOLD);
+    }
+
     // Build only the first viewport in cancellable slices. An import targets
     // the editor; an open targets the next card without changing the editor.
     function planImportFrame(source, text, metrics, target) {
@@ -22742,9 +22781,9 @@ ${lines.join('\n')}`;
         const rows = frame.layout.rows;
         if (!rows) return;
         if (performance.now() >= deadline && !await resume()) return;
-        const fitNumber = geometry.importNumberFitter(svg, rows, progressive);
-        if (fitNumber) frame.layout.pendingLabels = [];
-        if (!frame.window && !fitNumber) return;
+        const fitLabel = geometry.importLabelFitter(svg, rows, progressive);
+        if (fitLabel) frame.layout.pendingLabels = [];
+        if (!frame.window && !fitLabel) return;
         // Adding classes to thousands of live SVG texts invalidates layout.
         // Reuse the result only on the exact same horizontal window.
         const signals = flattenSignals(frame.source.signal);
@@ -22752,21 +22791,25 @@ ${lines.join('\n')}`;
           const { draw, texts } = rows[index];
           if (!texts.length) continue;
           const pending = frame.layout.pendingLabels?.length;
-          if (fitNumber) {
-            for (const text of texts) if (!fitNumber(text)) frame.layout.pendingLabels.push(text);
-          }
           const signal = signals[index];
-          const indices = frame.window?.rows[index]?.dataIndices;
-          if (indices && signal && !signal.scope?.arrayGroup && bindWaveDataTexts(draw, texts, signal, indices)) {
+          const array = !!signal?.scope?.arrayGroup;
+          if (fitLabel) {
+            for (const text of texts) if (!fitLabel(text, array)) frame.layout.pendingLabels.push(text);
+          }
+          const row = frame.window?.rows[index];
+          const indices = row?.dataIndices;
+          if (indices && signal && bindWaveDataTexts(draw, texts, signal, indices,
+              array ? arrayDisplaySlots(row.wave) : null)) {
             draw.__vwdPreparedIndices = indices;
-            // Only literal, already bound numbers can wait. Parameter hints,
-            // mixed labels and uncertain widths need the complete live SVG.
-            if (progressive && signal.scope?.importPreset && !signal.scope.formula && !signal.scope.tbl
+            // Natural-size "arr" labels are cheaper to paint together. Split
+            // arrays only when the font needs a transform for every cell.
+            if (progressive && (!array || texts[0].hasAttribute('transform'))
+                && signal.scope?.importPreset && !signal.scope.formula && !signal.scope.tbl
                 && indices.length === texts.length) {
               const strip = draw.lastElementChild;
               if (strip?.__vwdLabelOffset != null && (strip.__vwdSampleCells
-                  || fitNumber && pending === frame.layout.pendingLabels.length)) {
-                (frame.numberStrips ||= []).push({ strip, count: texts.length });
+                  || fitLabel && pending === frame.layout.pendingLabels.length)) {
+                (frame.labelStrips ||= []).push({ strip, count: texts.length, array, indices });
               }
             }
           }
@@ -22776,17 +22819,59 @@ ${lines.join('\n')}`;
     }
 
     // The editor swap is already queued. Avoid forcing thousands of SVG
-    // numbers through its first layout just to measure names and edge labels.
-    async function paintImportedNumbers(frame) {
-      const strips = frame.numberStrips;
-      delete frame.numberStrips;
+    // labels through its first layout just to measure names and edge labels.
+    async function paintImportedLabels(frame) {
+      const strips = frame.labelStrips;
+      delete frame.labelStrips;
       const count = strips.reduce((sum, row) => sum + row.count, 0);
-      if (count < 2400 || document.hidden || frame.svg.isConnected) return;
-      const batch = Math.max(1280, Math.ceil(count / 5));
+      // Array members have separate SVG text boxes, unlike compact digit runs.
+      const hasArrays = strips.some(row => row.array);
+      if (count < (hasArrays ? 1400 : 2400) || document.hidden || frame.svg.isConnected) return;
+      const batch = Math.max(hasArrays ? 768 : 1280, Math.ceil(count / 5));
+      const mount = ({ slot, strip, indices, band }) => {
+        // A pan can have mounted the strip or replaced its slot already.
+        band?.removeAttribute('display');
+        const draw = slot?.parentNode;
+        if (!draw) return; // The lane was rebuilt or evicted.
+        slot.replaceWith(strip);
+        // A pan can retain the lane when the labels look identical. While
+        // detached, the strip missed the update to the new source indices.
+        if (draw.__vwdRenderContext && draw.__vwdRenderContext.dataIndices !== indices) {
+          draw.__vwdBindDataTexts(null, 0, true);
+        }
+      };
+      // Firefox 116/128 stalls rasterizing a tall tiled grid in the swap
+      // frame. Newer versions paint faster with the grid and lanes together.
+      const { family, version } = getBrowserCompatibilityState();
+      const grid = !hasArrays && family === 'firefox' && version > 0 && version < 129
+        && frame.svg.querySelector('[data-vwd-cycle-grid]');
+      const state = frame.svg.__vwdRowRenderState;
+      state.paintingImportLabels = true;
+      let restoreGrid;
       let next = 0;
       try {
+        if (grid && !grid.hasAttribute('visibility')) {
+          let gridFrame;
+          restoreGrid = () => {
+            cancelAnimationFrame(gridFrame);
+            grid.removeAttribute('visibility');
+            restoreGrid = null;
+          };
+          grid.setAttribute('visibility', 'hidden');
+          gridFrame = requestAnimationFrame(() => {
+            gridFrame = requestAnimationFrame(restoreGrid);
+          });
+        }
         for (const row of strips) {
           row.slot = document.createComment('');
+          row.slot.__vwdPendingStrip = row.strip;
+          // Paint a dense bus with its values, not an entire screen of
+          // empty outlines first. Keep the band in place for reuse on pan.
+          const band = row.strip.previousElementSibling;
+          if (!row.array && band?.localName === 'g' && !band.hasAttribute('display')) {
+            row.band = band;
+            band.setAttribute('display', 'none');
+          }
           row.strip.replaceWith(row.slot);
         }
         while (next < strips.length) {
@@ -22795,15 +22880,16 @@ ${lines.join('\n')}`;
           let remaining = batch;
           while (next < strips.length && remaining > 0) {
             const row = strips[next++];
-            // A pan or eviction that rebuilt this lane also removed its slot.
-            row.slot.replaceWith(row.strip);
+            mount(row);
             remaining -= row.count;
           }
         }
       } finally {
+        delete state.paintingImportLabels;
+        restoreGrid?.();
         // A background tab can miss the scheduled swap. Leave a complete
         // diagram for the eventual render and never retain detached strips.
-        for (; next < strips.length; next++) strips[next].slot?.replaceWith(strips[next].strip);
+        for (; next < strips.length; next++) mount(strips[next]);
       }
     }
 
@@ -23005,6 +23091,13 @@ ${lines.join('\n')}`;
         const aligned = sparse ? { wave: '', extendedColumns: 0 }
           : importedWaveWithPreservedNodes(item.target.signal, item.wave);
         item.target.signal.wave = aligned.wave;
+        // A preset owns its tag, including removal on reimport. Unrelated
+        // imports that don't supply tag metadata leave a manual tag intact.
+        if (hasImportOrder || item.update.tag !== undefined) {
+          const tag = typeof item.update.tag === 'string' ? item.update.tag.trim() : '';
+          if (tag) item.target.signal.tag = tag;
+          else delete item.target.signal.tag;
+        }
         extendedColumns += aligned.extendedColumns;
         if (item.data.length) item.target.signal.data = item.data;
         else delete item.target.signal.data;
@@ -23133,7 +23226,7 @@ ${lines.join('\n')}`;
       restoreSignalConfigs(parsed, bindings);
       const api = getJsonBigDataApi();
       const metrics = api?.measureSource(parsed);
-      const split = codec === JSON && api?.encodeCompactImport && metrics?.cellCount >= 131072
+      const split = codec === JSON && api?.encodeCompactImport && metrics?.cellCount >= IMPORT_SLICE_CELL_THRESHOLD
         && metrics.maxWaveLength > JSON_WRAP_DISABLE_COLUMN_THRESHOLD;
       const encoded = split ? await api.encodeCompactImport(parsed, checkpoint) : null;
       const serialized = serializeWaveDocumentSource(parsed, null, codec, { metrics, ...encoded });
@@ -23170,7 +23263,7 @@ ${lines.join('\n')}`;
       let preparedMirror;
       let importFrame = null;
       if (changed && !scopeWaveViewActive) {
-        if (importOptions?.onCommit && serialized.metrics?.signalCount >= 120) {
+        if (importOptions?.onCommit && shouldPrepareImportFrame(serialized.metrics)) {
           try {
             importFrame = await prepareImportFrame(parsed, newText, serialized.metrics, checkpoint, validate,
               newText.length >= JSON_LARGE_TEXT_THRESHOLD);
@@ -23232,7 +23325,7 @@ ${lines.join('\n')}`;
         importedRows: true,
         metrics: serialized.metrics
       });
-      if (importFrame?.numberStrips) await paintImportedNumbers(importFrame);
+      if (importFrame?.labelStrips) await paintImportedLabels(importFrame);
       vwdDebugLog('collection-import', {
         phase: 'editor-applied', elapsedMs: Math.round(performance.now() - serializedAt),
         totalElapsedMs: Math.round(performance.now() - startedAt)
@@ -23250,7 +23343,7 @@ ${lines.join('\n')}`;
     }
 
     const FORMULA_IMPORT_WORKER_URL = 'inc/visualwavedrom-formula-import-worker.js'
-      + '?v=stream-formula-v1';
+      + '?v=stream-formula-v2';
     let formulaImportRequestSequence = 0;
 
     function formulaTransferSequence(values, transferList) {
@@ -23402,6 +23495,8 @@ ${lines.join('\n')}`;
           {
           parallel: true,
           totalColumns: sourceInput.totalColumns,
+          chunkSize: 4096,
+          yieldToBrowser: yieldBrowserPaint,
           workerUrl: 'inc/visualwavedrom-formula-eval-worker.js?v=stream-formula-v1',
           onFormulaStart: (progress) => {
             if (typeof onProgress === 'function') {
@@ -23523,8 +23618,8 @@ ${lines.join('\n')}`;
       const invalid = built.analysis.items.filter((item) => !item.valid);
       const merged = [];
       const positions = new Map();
-      const delays = new Map(definitions.map((item) => [item.name, { commDly: item.commDly, dly: item.dly }]));
-      importedUpdates.concat(built.updates.map((update) => Object.assign(update, delays.get(update.signal)))).forEach((update) => {
+      const metadata = new Map(definitions.map(({ name, tag, commDly, dly }) => [name, { tag, commDly, dly }]));
+      importedUpdates.concat(built.updates.map((update) => Object.assign(update, metadata.get(update.signal)))).forEach((update) => {
         const name = String(update && update.signal || '').trim();
         if (!name) return;
         if (positions.has(name)) {
@@ -23577,6 +23672,7 @@ ${lines.join('\n')}`;
       const updates = Array.isArray(payload.updates) ? payload.updates : [];
       const multiWaveUpdates = definitions.map((definition) => ({
         signal: String(definition && definition.name || '').trim(),
+        tag: definition.tag,
         wave: '',
         data: [],
         sampleKind: 'analog',
@@ -23981,6 +24077,7 @@ ${lines.join('\n')}`;
           || !String(rowImportPathInput && rowImportPathInput.value || '').trim();
       }
       if (rowImportSignalName) rowImportSignalName.disabled = rowImportSchemeBusy;
+      if (rowImportSignalTag) rowImportSignalTag.disabled = rowImportSchemeBusy;
       if (rowImportHasIndex) rowImportHasIndex.disabled = rowImportSchemeBusy;
       if (rowImportHeaderRow) rowImportHeaderRow.disabled = rowImportSchemeBusy;
       rowImportTableFields.disabled = rowImportSchemeBusy;
@@ -24010,7 +24107,10 @@ ${lines.join('\n')}`;
         button.classList.toggle('selected', selected);
         button.setAttribute('aria-pressed', selected ? 'true' : 'false');
       });
-      if (changed) invalidateRowImportPreview('scheme-change');
+      if (changed) {
+        invalidateRowImportPreview('scheme-change');
+        setRowImportSchemeHint('解析预设已切换，请重新生成效果图', false);
+      }
       updateRowImportActionState();
       vwdDebugLog('row-import', {
         phase: 'scheme-selected',
@@ -24270,6 +24370,7 @@ ${lines.join('\n')}`;
         rowImportPreviewPayload = payload;
         renderRowImportPreview(payload);
         setRowImportSchemeHint('效果图已生成，确认无误后点击“确认导入”', false);
+        rowImportPreview.scrollIntoView({ block: 'start' });
         setStatus(true, '波形数据预览已生成');
         vwdDebugLog('row-import', {
           phase: 'preview-complete',
@@ -24334,6 +24435,8 @@ ${lines.join('\n')}`;
       });
       try {
         checkWaveImportTarget(rowImportPreviewTarget);
+        const tag = rowImportSignalTag?.value.trim() || '';
+        for (const update of rowImportPreviewPayload.updates) update.tag = tag;
         const result = await applyImportedWaveRows(rowImportPreviewPayload, { createMissing: true, target: rowImportPreviewTarget });
         await persistImportedWaveRows(result, rowImportPreviewPayload);
         const createdMessage = result.createdCount
@@ -26495,12 +26598,7 @@ ${lines.join('\n')}`;
             }
             syncHscaleInputFromJson(jsonText, fullSource);
             attachWaveInteractivity(jsonText, fullSource, documentSource);
-            const rows = preparedLayout && svg.__vwdRowRenderState;
-            if (rows?.frame && rows.wanted.some(index => index >= rows.visibleFirst
-                && index <= rows.visibleLast && !rows.loaded.has(index))) {
-              cancelAnimationFrame(rows.frame);
-              renderActiveWaveRows(svg, true);
-            }
+            if (preparedLayout) flushVisibleWaveRows(svg);
             applyNavVisibilityToWave();
             renderConnectionEdgeList(fullSource);
             fitWaveSvgToContent();
@@ -26818,7 +26916,7 @@ ${lines.join('\n')}`;
             restoreHistoryFormat(entry, source, targetContent);
             const metrics = getJsonBigDataApi()?.measureSource(source);
             historyFrame = { text: targetContent, ok: true, source, metrics };
-            if (metrics?.signalCount >= 120) {
+            if (shouldPrepareImportFrame(metrics)) {
               historyFrame.importFrame = await prepareHistoryImportFrame(source, targetContent, metrics, current);
             }
           } catch (error) {
@@ -33270,7 +33368,9 @@ ${lines.join('\n')}`;
     }
     if (rowImportPathInput) {
       rowImportPathInput.addEventListener('input', () => {
-        if (rowImportSelectedFile && rowImportPathInput.value.trim() !== rowImportSelectedFile.sourcePath) {
+        // A failed read clears the file but leaves its diagnostics on screen.
+        if ((rowImportSelectedFile || rowImportAnalysisText?.textContent)
+            && rowImportPathInput.value.trim() !== rowImportSelectedFile?.sourcePath) {
           clearRowImportSource();
           setRowImportSchemeHint('路径已修改，请重新读取文件', false);
         }

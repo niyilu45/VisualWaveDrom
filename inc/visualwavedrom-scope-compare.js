@@ -14,6 +14,7 @@
   const CURSORS = ['A', 'B', 'C'];
   const SIDES = ['left', 'right'];
   const CAP_SIZE = 4;
+  const DENSE_MARKERS = 128;
   const capLeft = (x, dpr, first, last) => Math.max(first, Math.min(Math.round(x * dpr), last));
   const capRight = (x, dpr, left) => Math.max(left + 1, Math.round(x * dpr));
   const icons = {
@@ -508,8 +509,6 @@
       this.setBusy(true, refresh ? '正在同步比较数据…' : '正在载入比较图并计算公式…');
       this.cursorSequence++;
       this.result = this.cache = this.selectedError = null;
-      if (!reuseLeft) this.leftRenderer = null;
-      if (!reuseRight) this.rightRenderer = null;
       this.rowOffsets = [];
       this.displayRows = [];
       this.collapsedRuns?.clear();
@@ -518,6 +517,8 @@
       // Keep only the last painted pixels while refreshing the same charts.
       // The old comparison and its hit targets must no longer be usable.
       this.releaseCanvasBuffers(refresh);
+      if (!reuseLeft) this.leftRenderer = null;
+      if (!reuseRight) this.rightRenderer = null;
       if (!refresh) {
         this.releaseBusTiles();
         this.tags = [];
@@ -541,12 +542,10 @@
       }, 250);
       try {
         // Keep only the untouched source, not the old difference table or viewport.
-        const pending = [this.windowRequest, this.earlierRequest];
         this.resetWindowRequests();
-        await Promise.all([
-          this.scope.worker.call('compare-close', { keepLeft: reuseLeft, keepRight: reuseRight }),
-          ...pending.map(request => request?.catch(() => {}))
-        ]);
+        // Closing invalidates the worker snapshot. Late replies are discarded
+        // by readWindow; their delivery need not delay the next chart.
+        await this.scope.worker.call('compare-close', { keepLeft: reuseLeft, keepRight: reuseRight });
         if (!this.active || sequence !== this.sequence) return;
         const ownSource = this.scope.document.name;
         const documents = new Map();
@@ -641,8 +640,8 @@
       } catch (error) {
         if (this.active && sequence === this.sequence) {
           this.closeDelayCard();
-          this.result = this.cache = this.leftRenderer = this.rightRenderer = null;
           this.releaseCanvasBuffers();
+          this.result = this.cache = this.leftRenderer = this.rightRenderer = null;
           this.previewIds.clear();
           if (!anchor) this.pendingChanges.clear();
           await this.scope.worker.call('compare-close').catch(() => {});
@@ -768,6 +767,9 @@
     }
 
     rebuildRowOffsets() {
+      // The canvas can still show the previous rows while an expanded
+      // signal loads. Only draw() can make the new hit coordinates valid.
+      this.drawnView = null;
       this.rowOffsets = [0];
       this.displayRows = [];
       this.collapsedRuns = new Map();
@@ -779,21 +781,24 @@
           break;
         }
       }
-      let runStart = -1;
+      let run = null;
       this.result.pairs.forEach((pair, index) => {
         if (this.filteredPairs.has(pair.name)) {
-          runStart = -1;
           this.rowOffsets.push(this.rowOffsets.at(-1));
           return;
         }
         const collapsed = this.collapsedPairs.has(pair.name);
         let height;
         if (collapsed) {
-          height = runStart < 0 ? COLLAPSED_ROW_HEIGHT : 0;
-          if (runStart < 0) runStart = index;
-          this.collapsedRuns.set(runStart, index + 1);
+          // Consecutive visible rows may have filtered-out indices between them.
+          height = run ? 0 : COLLAPSED_ROW_HEIGHT;
+          if (!run) {
+            run = [];
+            this.collapsedRuns.set(index, run);
+          }
+          run.push(index);
         } else {
-          runStart = -1;
+          run = null;
           height = this.signalRowHeight ?? Math.max(
             pair.left < 0 ? 0 : this.leftRenderer.rowHeight(pair.left),
             pair.right < 0 ? 0 : this.rightRenderer.rowHeight(pair.right));
@@ -810,7 +815,11 @@
     }
 
     filterSignals() {
-      return this.result.pairs.map(pair => ({ id: pair.name, name: pair.name }));
+      const { pairs, left, right } = this.result;
+      return pairs.map(pair => {
+        const a = left.rows[pair.left]?.tag, b = right.rows[pair.right]?.tag;
+        return { id: pair.name, name: pair.name, tags: [a, b !== a && b].filter(Boolean) };
+      });
     }
 
     rebindSignals(anchor) {
@@ -818,7 +827,6 @@
       // also distinguish a preset signal from an independent copy with that name.
       const previous = this.pairKeys;
       const counts = new Map(), names = new Map();
-      const match = anchor ? 'binding' : 'byName';
       const reverse = this.loadedNames.left > this.loadedNames.right;
       const nextKey = (name, ...sources) => {
         const group = JSON.stringify([name, ...sources]);
@@ -834,12 +842,32 @@
         const a = left?.importPreset || '', b = right?.importPreset || '';
         const keys = {
           byName: nextKey(base),
-          binding: reverse ? nextKey(base, b, a) : nextKey(base, a, b)
+          binding: reverse ? nextKey(base, b, a) : nextKey(base, a, b),
+          members: reverse ? [right?.delayKey, left?.delayKey] : [left?.delayKey, right?.delayKey]
         };
         this.pairKeys.set(pair.name, keys);
-        names.set(keys[match], pair.name);
+        names.set(keys.byName, pair.name);
+        if (anchor) names.set(keys.binding, pair.name);
       }
-      const renamed = name => names.get(previous.get(name)?.[match]);
+      // Importing or removing a counterpart changes the binding, not the surviving
+      // signal. Never borrow a duplicate that already has an exact match.
+      if (anchor) {
+        const claimed = new Set();
+        for (const { binding } of previous.values()) {
+          if (names.has(binding)) claimed.add(names.get(binding));
+        }
+        for (const { binding, byName, members } of previous.values()) {
+          if (names.has(binding)) continue;
+          const candidate = names.get(byName);
+          if (candidate == null || claimed.has(candidate)) continue;
+          const next = this.pairKeys.get(candidate).members;
+          if (members.some((key, i) => key != null && key === next[i]
+              && (members[1 - i] == null) !== (next[1 - i] == null))) {
+            names.set(binding, candidate);
+          }
+        }
+      }
+      const renamed = name => names.get(previous.get(name)?.[anchor ? 'binding' : 'byName']);
       const remap = ids => new Set(Array.from(ids, renamed).filter(name => name != null));
       this.manuallyHiddenPairs = remap(this.manuallyHiddenPairs);
       this.collapsedPairs = remap(this.collapsedPairs);
@@ -906,7 +934,6 @@
       this.filteredPairs = ids;
       // Filtering changes row positions, not samples. Keep the last bounded
       // window, keyed by original pair index, until its replacement is ready.
-      this.drawnView = null;
       // A response for the previous filter cannot be painted. Do not make
       // the new selection wait for its computation or message delivery.
       if (this.loadingView) this.cancelWindow(this.loadingView);
@@ -927,7 +954,23 @@
         // A swap or reload while hidden invalidates both the rows and errors.
         if (previous?.view.generation === this.generation) this.cache = previous;
       }
-      if (!this.canPreview(this.cache?.view, this.viewport())) this.releaseCanvasBuffers(true);
+      // A narrower selection can fit the cached window without a new request.
+      // Evict only explicitly deselected rows and mark the holes so reselecting
+      // them requests fresh samples. A temporary cursor filter can reuse them.
+      if (this.cache && this.manuallyHiddenPairs.size) {
+        const { view, left, right, errors } = this.cache;
+        for (const index of view.indices) {
+          const pair = this.result.pairs[index];
+          if (!this.manuallyHiddenPairs.has(pair.name)) continue;
+          left.delete(pair.left);
+          right.delete(pair.right);
+          errors.delete(index);
+          view.filteredPairs.add(pair.name);
+        }
+      }
+      // Leave the controls beside the last painted rows until draw() replaces
+      // both together. A null drawnView prevents interaction with stale rows.
+      if (!this.canPreview(this.cache?.view, this.viewport())) this.resetPaneInteractions();
     }
 
     refreshCollapsedLayout(anchor) {
@@ -970,6 +1013,7 @@
 
     drawRowControls(pane, view, height, nameWidth) {
       const visible = new Set();
+      let previous = null;
       const width = nameWidth + 'px';
       if (pane.rowControls.style.width !== width) pane.rowControls.style.width = width;
       for (const index of view.indices) {
@@ -977,17 +1021,19 @@
         const rowHeight = this.pairContentHeight(index);
         if (!rowHeight || y + rowHeight <= 0 || y >= height) continue;
         visible.add(index);
-        const runEnd = this.collapsedRuns.get(index);
+        const run = this.collapsedRuns.get(index);
         let entry = pane.rowButtons.get(index);
-        if (!entry || entry.runEnd !== runEnd) {
+        if (entry?.run && run && entry.run !== run && entry.run.length === run.length
+            && run.every((row, i) => row === entry.run[i])) entry.run = run;
+        if (!entry || entry.run !== run) {
           const doc = pane.rowControls.ownerDocument;
           let element;
-          if (runEnd != null) {
+          if (run) {
             element = doc.createElement('div');
             element.className = 'scope-compare-collapsed-run';
             element.setAttribute('role', 'group');
-            element.setAttribute('aria-label', '连续收起的 ' + (runEnd - index) + ' 个信号');
-            for (let row = index; row < runEnd; row += 1) {
+            element.setAttribute('aria-label', '连续收起的 ' + run.length + ' 个信号');
+            for (const row of run) {
               element.appendChild(this.createPairToggle(doc, row, true));
             }
           } else {
@@ -1005,14 +1051,16 @@
             handle.setAttribute('aria-valuemax', String(MAX_ROW_HEIGHT));
             element.append(this.createPairToggle(doc, index, false), handle);
           }
+          // Preserve tab order while reusing the rows that stayed on screen.
           if (entry) entry.element.replaceWith(element);
-          else pane.rowControls.appendChild(element);
-          entry = { element, runEnd };
+          else pane.rowControls.insertBefore(element, previous ? previous.nextElementSibling : pane.rowControls.firstElementChild);
+          entry = { element, run };
           pane.rowButtons.set(index, entry);
         }
+        previous = entry.element;
         const top = y + 'px';
         if (entry.element.style.top !== top) entry.element.style.top = top;
-        if (runEnd == null) {
+        if (!run) {
           const height = rowHeight + 'px';
           if (entry.element.style.height !== height) {
             entry.element.style.height = height;
@@ -1071,7 +1119,7 @@
       };
       controls.addEventListener('pointerdown', event => {
         const handle = event.target.closest('[data-resize-pair]');
-        if (!handle || event.isPrimary === false || event.button !== 0 || this.busy || !this.result || this.rowResize) return;
+        if (!handle || event.isPrimary === false || event.button !== 0 || this.busy || !this.drawnView || this.rowResize) return;
         event.preventDefault();
         controls.setPointerCapture(event.pointerId);
         this.rowResize = {
@@ -1101,9 +1149,13 @@
         const handle = event.target.closest('[data-resize-pair]');
         if (!handle || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
         event.preventDefault();
-        // Repeated keys can update the offsets several times before a paint.
+        if (!this.drawnView || this.busy || this.rowResize) return;
+        // Accumulate key repeats before the next paint, just like a drag.
         const anchor = anchorFor(handle, this.scrollTop);
-        this.resizeSignalRows(this.pairContentHeight(anchor.index) + (event.key === 'ArrowDown' ? 4 : -4), anchor);
+        const current = this.pendingRowResize?.height ?? this.pairContentHeight(anchor.index);
+        const height = Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, current + (event.key === 'ArrowDown' ? 4 : -4)));
+        this.pendingRowResize = { height, anchor };
+        this.schedule();
       });
     }
 
@@ -1246,17 +1298,36 @@
       this.busTiles.clear();
     }
 
-    releaseCanvasBuffers(keepFrame = false) {
+    resetPaneInteractions() {
       this.finishPanDrag();
       this.drawnView = null;
       this.rowResize = null;
       this.pendingRowResize = null;
       this.panes?.forEach(pane => {
-        if (!keepFrame) pane.canvas.width = pane.canvas.height = pane.cursorCanvas.width = pane.cursorCanvas.height = 0;
         this.releasePanePan(pane);
         pane.rangeDrag = pane.cursorDrag = null;
-        pane.rowControls.replaceChildren();
         pane.rowControls.classList.remove('is-resizing');
+      });
+    }
+
+    releaseCanvasBuffers(keepFrame = false) {
+      this.resetPaneInteractions();
+      // Return scratch surfaces now, even when the last frame stays visible.
+      // Firefox shares its analog buffer with the main scope.
+      for (const renderer of [this.leftRenderer, this.rightRenderer]) {
+        const strip = renderer?.analogStrip;
+        if (strip?.ctx && strip !== this.scope.analogStrip) {
+          strip.ctx.canvas.width = strip.ctx.canvas.height = 0;
+          renderer.analogStrip = {};
+        }
+        renderer?.unknownStrips?.forEach(({ surface }) => {
+          if (surface) surface.canvas.width = surface.canvas.height = 0;
+        });
+        renderer?.unknownStrips?.clear();
+      }
+      this.panes?.forEach(pane => {
+        if (!keepFrame) pane.canvas.width = pane.canvas.height = pane.cursorCanvas.width = pane.cursorCanvas.height = 0;
+        pane.rowControls.replaceChildren();
         pane.rowButtons.clear();
       });
     }
@@ -1286,7 +1357,10 @@
         spacer.style.height = (this.result ? this.rowOffsets.at(-1) : 0) + 'px';
         viewport.appendChild(spacer);
         const canvas = document.createElement('canvas');
-        this.scope.preparePlotCanvas(canvas);
+        // The plot is always white-backed. Only the cursor layer needs alpha.
+        // An opaque canvas is initially black until its first complete frame.
+        canvas.style.visibility = 'hidden';
+        this.scope.preparePlotCanvas(canvas, { opaque: true });
         canvas.tabIndex = 0;
         const cursorCanvas = document.createElement('canvas');
         cursorCanvas.className = 'scope-compare-cursor-layer';
@@ -1299,7 +1373,7 @@
         this.bindRowResize(rowControls);
         rowControls.addEventListener('click', (event) => {
           const control = event.target.closest('button[data-pair]');
-          if (control) this.togglePairCollapsed(Number(control.dataset.pair), item);
+          if (control && this.drawnView) this.togglePairCollapsed(Number(control.dataset.pair), item);
         });
         body.append(viewport, canvas, cursorCanvas, rowControls);
         pane.append(heading, body);
@@ -1374,13 +1448,17 @@
             syncScroll();
           }
         }, { passive: false });
+        let stalePress = false;
         canvas.addEventListener('click', (event) => {
+          // A release can produce a click after the replacement frame arrives.
+          if (stalePress && event.detail) { stalePress = false; return; }
           if (performance.now() < (item.suppressClickUntil || 0)) return;
           void this.selectAt(event, item);
         });
         const startDrag = event => {
           if (event.isPrimary === false || item.drag || item.cursorDrag || item.rangeDrag) return;
-          if (!this.result || this.busy) return;
+          stalePress = event.button === 0 && (!this.drawnView || this.busy);
+          if (stalePress || !this.result || this.busy) return;
           // Suppress the click from the previous gesture, not a new press.
           item.suppressClickUntil = 0;
           const touch = event.pointerType === 'touch';
@@ -1606,6 +1684,7 @@
       }
       if (!precise) return true;
       const density = view.width / (view.end - view.start);
+      if (coverage.exactRows && density >= coverage.density) return true;
       return Math.abs(coverage.density - density) <= density * 0.05;
     }
 
@@ -1627,7 +1706,7 @@
         if (compatible && this.hasPair(old, i)) reuse.push(i);
         else pairIndices.push(i);
       }
-      const request = { start, end, width, generation, windowToken, rowStart, rowEnd, pairIndices };
+      const request = { start, end, width, generation, windowToken, rowStart, rowEnd, pairIndices, compactDifferences: true };
       for (const side of SIDES) {
         const renderer = side === 'left' ? this.leftRenderer : this.rightRenderer;
         const rows = pairIndices.map(i => this.result.pairs[i][side]).filter(i => i >= 0);
@@ -1690,6 +1769,20 @@
       const viewport = this.viewport();
       const step = this.drawnView ? viewport.first - this.drawnView.first : 0;
       const ready = this.covers(this.cache?.view, viewport);
+      const previewable = !ready && this.canPreview(this.cache?.view, viewport);
+      const span = viewport.end - viewport.start;
+      const pending = this.loadingView;
+      // Don't wait for an obsolete zoom response to release the read slot.
+      // Keep a useful intermediate frame if the cache can't show this range.
+      if (pending && !this.earlierView && !this.allowPanPreview && !step
+          && pending.generation === viewport.generation
+          && pending.origin.scrollTop === viewport.scrollTop
+          && Math.abs(pending.origin.end - pending.origin.start - span) > 1e-7
+          && !this.covers(pending, viewport)
+          && (ready || previewable || !this.canPreview(pending, viewport))) {
+        this.cancelWindow(pending);
+        this.resetWindowRequests();
+      }
       if (ready) {
         this.draw(viewport);
         if (!step || this.rendering) return;
@@ -1697,8 +1790,23 @@
         const edge = step < 0 ? viewport.first : viewport.first + viewport.indices.length - 1;
         const next = this.displayRows[Math.max(0, Math.min(this.displayRows.length - 1, edge + step * 2))];
         if (next == null || (this.cache.view.rowStart <= next && next < this.cache.view.rowEnd)) return;
-      } else if (this.canPreview(this.cache?.view, viewport)) this.draw(viewport);
-      else {
+      } else if (previewable) {
+        const cache = this.cache;
+        const ratio = cache.view.density * span / viewport.width;
+        if (!this.rendering && !step && !this.allowPanPreview && cache.view.zoomOvertaken
+            && span > 0.5 && span < this.result.total && ratio > 0.8 && ratio < 1.25) {
+          // During continuous zoom a nearby preview covers the next wheel
+          // step. Let that input replace this read before sending it.
+          this.draw(viewport);
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (!this.active || this.frame || this.rendering || this.cache !== cache || this.drawnView !== viewport) return;
+          return this.fetchWindow(viewport, step);
+        }
+        // Let the worker build full-resolution samples during the preview paint.
+        const request = !this.rendering && this.fetchWindow(viewport, step);
+        this.draw(viewport);
+        if (request) return request;
+      } else {
         const preview = this.scrollPreview(this.cache?.view, viewport);
         if (preview) this.draw(preview);
       }
@@ -1744,6 +1852,13 @@
       const previous = pending ? await pending : this.cache;
       if (view.cancelled || !this.result || view.generation !== this.generation || (reuse.length && !previous)) return null;
       const errors = new Map();
+      for (const { pair, ticks } of data.errorBounds || []) {
+        const items = new Array(ticks.length / 2);
+        for (let i = 0; i < items.length; i++) {
+          items[i] = { pair, start: ticks[i * 2] / 2, end: ticks[i * 2 + 1] / 2 };
+        }
+        errors.set(pair, items);
+      }
       data.errors.forEach(error => {
         if (!errors.has(error.pair)) errors.set(error.pair, []);
         errors.get(error.pair).push(error);
@@ -1751,6 +1866,17 @@
       const next = { view, errors,
         left: new Map(data.left.rows.map(row => [row.index, row])),
         right: new Map(data.right.rows.map(row => [row.index, row])) };
+      // Zoom in without another worker round trip only when every trace
+      // and difference is exact, including each visible multi-wave source.
+      const fullSeries = series => series.kind === 'points' && !series.decimated;
+      view.exactRows = (!reuse.length || previous.view.exactRows)
+        && SIDES.every(side => data[side].rows.every(({ mode, data }) => {
+          if (mode === 'analog') return data.kind === 'multi-analog'
+            ? data.series.every(entry => fullSeries(entry.data)) : fullSeries(data);
+          return mode === 'bus' && data.kind === 'segments' && !data.packedArray
+            && !data.clockEdges?.length && !data.gaps?.length;
+        }))
+        && !data.errors.some(error => error.bucketWidth);
       // Carry only the intersection forward, never retain scrolled-out rows.
       for (const i of reuse) {
         const pair = this.result.pairs[i];
@@ -1820,10 +1946,20 @@
             if (current.scrollTop !== target.scrollTop && current.start === target.start) follow = target;
             this.renderQueued = true;
           }
+          view.zoomOvertaken = !exact && !!this.frame && (target.end - target.start !== span);
           this.cache = next;
           // Paint the intermediate frame before the next result can replace
           // it. A prefetch alone changes no visible pixels.
           const drawn = this.drawnView;
+          // During a zoom the previous request can finish after the preview
+          // is already on screen. Go straight to the final resolution instead
+          // of drawing that preview again here and on the next animation frame.
+          if (!exact && !step && !parallel && this.renderQueued && !this.frame && current === target
+              && drawn?.start === target.start && drawn.end === target.end && drawn.scrollTop === target.scrollTop
+              && drawn.width === target.width && drawn.height === target.height) {
+            follow = target;
+            return;
+          }
           if ((!this.frame || this.earlierView === view) && (!ready || !drawn || current.scrollTop !== drawn.scrollTop
               || current.start !== drawn.start || current.end !== drawn.end
               || current.width !== drawn.width || current.height !== drawn.height)) this.draw(current);
@@ -1852,6 +1988,55 @@
           }
         }
       }
+    }
+
+    // Store just two scanlines per dense row: the translucent fill and
+    // the solid tips. The exact intervals stay intact for picking and jumps.
+    differenceStrip(pane, intervals, view, names, width, dpr, first, last) {
+      const span = view.end - view.start;
+      // At this zoom even a half-cycle has room for a regular outline.
+      if (intervals.length < DENSE_MARKERS || span * CAP_SIZE <= width / 2 || last < first || last < 0 || last >= 16384) return null;
+      const cache = pane.differenceStrips ??= new WeakMap();
+      const entry = cache.get(intervals);
+      if (entry && entry.start === view.start && entry.end === view.end
+          && entry.names === names && entry.width === width && entry.dpr === dpr) return entry;
+      const canvas = entry?.canvas || pane.canvas.ownerDocument.createElement('canvas');
+      if (canvas.height !== 2) canvas.height = 2;
+      if (canvas.width !== last + 1) canvas.width = last + 1;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      // putImageData copies synchronously: one scratch buffer serves all rows.
+      if (pane.stripImage?.width !== canvas.width) pane.stripImage = ctx.createImageData(canvas.width, 2);
+      const image = pane.stripImage;
+      const pixels = image.data;
+      pixels.fill(0);
+      const wide = entry?.wide || [];
+      wide.length = 0;
+      for (const error of intervals) {
+        if (error.end <= view.start) continue;
+        if (error.start >= view.end) break;
+        const left = Math.max(0, (error.start - view.start) / span * width);
+        const right = Math.min(width, (error.end - view.start) / span * width);
+        if (right <= left) continue;
+        if (right - left >= CAP_SIZE) { wide.push(error); continue; }
+        const from = (names + left) * dpr, to = (names + right) * dpr;
+        // Partial pixels carry only their share of the 12% background tint.
+        for (let x = Math.floor(from); x < to && x <= last; x++) {
+          const i = x * 4;
+          const alpha = 0.12 * (Math.min(x + 1, to) - Math.max(x, from));
+          pixels[i] = 189; pixels[i + 1] = 38; pixels[i + 2] = 56;
+          pixels[i + 3] += (255 - pixels[i + 3]) * alpha;
+        }
+        const x0 = capLeft(names + left, dpr, first, last);
+        const x1 = Math.min(last + 1, capRight(names + right, dpr, x0));
+        for (let x = x0; x < x1; x++) {
+          const i = (image.width + x) * 4;
+          pixels[i] = 189; pixels[i + 1] = 38; pixels[i + 2] = 56; pixels[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(image, 0, 0);
+      const strip = { canvas, wide, start: view.start, end: view.end, names, width, dpr };
+      cache.set(intervals, strip);
+      return strip;
     }
 
     draw(view = this.drawnView) {
@@ -1915,7 +2100,16 @@
           // strokes. Batch one row at a time to bound the temporary paths.
           let borders, caps, selectedBorder, activeTint;
           const selected = this.selectedError;
-          for (const error of errors.get(index) || []) {
+          const intervals = errors.get(index) || [];
+          const strip = selected?.pair === index ? null
+            : this.differenceStrip(pane, intervals, view, nameWidth, plotWidth, dpr, firstPixel, lastPixel);
+          if (strip) {
+            ctx.save();
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(strip.canvas, 0, 0, strip.canvas.width, 1, -nameWidth, y + 1, strip.canvas.width / dpr, rowHeight - 3);
+            ctx.restore();
+          }
+          for (const error of strip?.wide || intervals) {
             if (error.end <= view.start) continue;
             if (error.start >= view.end) break;
             const left = Math.max(0, renderer.xForColumn(error.start, plotWidth));
@@ -1961,6 +2155,14 @@
             ctx.restore();
           });
           ctx.strokeStyle = ctx.fillStyle = '#bd2638';
+          if (strip) {
+            const w = strip.canvas.width;
+            ctx.save();
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(strip.canvas, 0, 1, w, 1, -nameWidth, y, w / dpr, CAP_SIZE);
+            ctx.drawImage(strip.canvas, 0, 1, w, 1, -nameWidth, y + rowHeight - CAP_SIZE, w / dpr, CAP_SIZE);
+            ctx.restore();
+          }
           if (borders) ctx.stroke(borders);
           if (caps) ctx.fill(caps);
           if (selectedBorder) {
@@ -1998,6 +2200,7 @@
           ctx.fillText(status, ROW_NAME_X, y + h / 2 + 8);
         }
         ctx.restore();
+        if (pane.canvas.style.visibility === 'hidden') pane.canvas.style.visibility = '';
       }
       this.drawCursorOverlays();
     }

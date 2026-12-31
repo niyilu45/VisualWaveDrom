@@ -74,6 +74,85 @@ def scalar_value(value):
     return str(value)
 
 
+def _change_mask(values):
+    import numpy as np
+    changed = np.empty(len(values), dtype=bool)
+    changed[0] = True
+    np.not_equal(values[1:], values[:-1], out=changed[1:])
+    return changed
+
+
+def compact_signal(values, indices, options, threshold, component=False):
+    """Complete a numeric NPY column without creating a dictionary per sample."""
+    import numpy as np
+
+    # Keep the scalar path for unknowns, exact text and custom label/fill rules.
+    if (options.get("tbl") not in (None, {}) or options.get("stateMap", {}) != {}
+            or any(key in options for key in ("fillLeading", "fillMissing", "fillGap",
+                                              "fillTrailing", "targetLength"))):
+        return None
+    floating = values.dtype.kind == "f"
+    if floating and not np.isfinite(values).all():
+        return None
+    magnitude = max(abs(float(values.min())), abs(float(values.max())))
+    if magnitude >= 2 ** 53:
+        return None
+
+    explicit = bool(options.get("hasIndex"))
+    length = indices[-1] + 1
+    changed = _change_mask(values)
+    sparse = (explicit and options.get("sparseIndexedData") and length >= 2000
+              and (np.count_nonzero(changed) * 8 <= length
+                   or length - len(values) >= max(2000, threshold)))
+    if sparse:
+        offsets = np.flatnonzero(changed)
+        values = values[offsets]
+    elif length - indices[0] != len(values):
+        # Repeat the previous sample only for internal gaps. The leading
+        # unknowns are emitted separately, and sparse paths never expand.
+        counts = np.diff(np.asarray(indices + [length], dtype=np.intp))
+        values = np.repeat(values, counts)
+        changed = _change_mask(values)
+
+    integer = not floating or np.equal(values, np.trunc(values)).all()
+    # Above the exact integer range even integral float16/32 values may
+    # have a shorter decimal spelling (e.g. float16(57344) prints 57340).
+    if integer and (not floating or magnitude < 2 ** (np.finfo(values.dtype).nmant + 1)):
+        samples = values.astype(np.int64, copy=False).tolist()
+    else:
+        # float16/32 must use NumPy's shortest decimal, not the wider binary
+        # float produced by tolist() (e.g. 0.1 instead of 0.10000000149).
+        numbers = values.tolist() if values.itemsize == 8 else map(float, map(str, values))
+        samples = [int(v) if v.is_integer() else v for v in numbers]
+    result = {"pointCount": len(indices), "firstIndex": indices[0], "lastIndex": indices[-1],
+              "explicitIndex": explicit, "data": [], "sampleKind": "bus"}
+    if sparse:
+        result.update(wave="", sparseImport={"data": True, "numeric": True},
+                      changePoints={"sampleStep": 1, "totalSamples": length,
+                                    "indices": [indices[i] for i in offsets], "values": samples})
+    else:
+        if not integer:
+            result["sampleKind"] = "analog"
+        else:
+            states = set()
+            for sample in samples:
+                states.add(sample)
+                if len(states) > 16:
+                    result["sampleKind"] = "analog"
+                    break
+        # Raw real labels distinguish signed zeros, unlike normalized I/Q.
+        if floating and not component:
+            signs = np.signbit(values)
+            changed[1:] |= signs[1:] != signs[:-1]
+        wave = np.full(length, ord("."), dtype=np.uint8)
+        if indices[0]:
+            wave[0] = ord("x")
+            samples[:0] = [None] * indices[0]
+        wave[indices[0]:][changed] = ord("=")
+        result.update(wave=wave.tobytes().decode("ascii"), samples=samples)
+    return result
+
+
 def row_values(array, row):
     return array.reshape(1) if array.ndim == 0 else array[row:row + 1].reshape(-1, order="C")
 

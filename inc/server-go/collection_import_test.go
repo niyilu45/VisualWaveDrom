@@ -634,7 +634,7 @@ func TestCollectionPresetMigratesLegacyAndPersistsAutoGen(t *testing.T) {
 		[]any{},
 		map[string]any{
 			"folder": ".", "grepKeys": `^signal\.txt$`,
-			"hasSeq": false, "name": "signal",
+			"hasSeq": false, "name": "signal", "tag": " 接收 ",
 		},
 	))
 	if err != nil {
@@ -664,6 +664,10 @@ func TestCollectionPresetMigratesLegacyAndPersistsAutoGen(t *testing.T) {
 	}
 	if path["usrGen"] == nil || path["autoGen"] == nil || path["folder"] != nil {
 		t.Fatalf("saved preset did not use usrGen/autoGen: %s", data)
+	}
+	reloaded, _, err := loadCollectionPreset(presetPath, root)
+	if err != nil || reloaded.Paths[0].UsrGen.Tag != "接收" {
+		t.Fatalf("signal tag not preserved: %s, %v", data, err)
 	}
 }
 

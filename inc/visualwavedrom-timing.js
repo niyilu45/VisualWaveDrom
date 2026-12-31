@@ -45,12 +45,87 @@
     grid.starts = starts;
     return grid;
   }
-  function busGrid(runs, period, grid, data) {
-    return runs.length ? { ...grid, start: runs[0].start, period, data } : runs;
+  function busGrid(runs, period, grid, data, paddedTail) {
+    if (!runs.length) return runs;
+    const view = { ...grid, start: runs[0].start, finish: runs[runs.length - 1].finish, period, data };
+    if (paddedTail) {
+      // Only the expanded pane replaces the entire unknown suffix by
+      // one padded run. Source changes (including X followed by x) stay intact.
+      while (view.length > 1 && grid.wave[view.length - 2] === 'x') view.length--;
+      view.wave = grid.wave.slice(0, view.length);
+      view.paddedTail = true;
+    }
+    return view;
+  }
+  function sparseBusValue(value, data) {
+    return value != null && !/^[xz]$/i.test(value) && (data || !/^[01]$/.test(value));
+  }
+  // Adjacent logic edges can be alignment evidence for an omission or
+  // a connection on another row. Keep them separate in that case.
+  function fixedTimeline(rows) {
+    return rows.every(row => Array.isArray(row) ? fixedTimeline(row)
+      : !row?.node && !String(row?.wave || '').includes('|'));
+  }
+  // The two panes share the imported changes. Only the boundaries needed
+  // for timing go to the solver, including each interior unknown interval.
+  const spanBlock = 128;
+  function sparseGrid(signal, points, fixed) {
+    const { indices, values, totalSamples } = points;
+    const n = indices.length;
+    if (n < 256 || n !== values.length || indices[0] !== 0 || signal.wave || signal.node) return null;
+    const data = signal.scope.sparseImport.data, table = signal.scope.tbl;
+    const multiline = table && Object.values(table).some(text => /[\r\n]/.test(text));
+    const widths = new Float64Array(Math.ceil(n / spanBlock));
+    const symbols = new Uint8Array(n);
+    const bounds = { sampleStep: 1, totalSamples, indices: [], values: [] };
+    let starts = indices, labels = values, length = 0, previous, previousKind;
+    let widest = 1, labelLines = 1, mixed = false;
+    for (let i = 0; i < n; i++) {
+      const value = values[i], col = indices[i], end = indices[i + 1] ?? totalSamples;
+      if (!Number.isSafeInteger(col) || col < 0 || end <= col || end > totalSamples || value == null) return null;
+      const symbol = sparseBusValue(value, data) ? '=' : String(value).toLowerCase();
+      // Repeated logic levels are holds, whereas consecutive data entries
+      // are distinct cells even when their text is identical.
+      if (symbol !== '=' && previous === symbol && String(value) === String(values[i - 1])) {
+        if (starts === indices) { starts = indices.slice(0, i); labels = values.slice(0, i); }
+        // The previous level now spans more samples than its original width.
+        widths[Math.floor((length - 1) / spanBlock)] = Infinity;
+        continue;
+      }
+      if (starts !== indices) { starts.push(col); labels.push(value); }
+      const kind = fixed && symbol === '1' ? '0' : symbol;
+      if (kind !== previousKind) {
+        bounds.indices.push(col);
+        bounds.values.push(value);
+        previousKind = kind;
+      }
+      const block = Math.floor(length / spanBlock);
+      const logic = symbol === '0' || symbol === '1';
+      const sameKind = logic ? previous === '0' || previous === '1' : symbol === previous;
+      // Skip whole blocks only if all cells are buses or all are logic levels.
+      widths[block] = (!logic && symbol !== '=') || (length % spanBlock && !sameKind)
+        ? Infinity : Math.max(widths[block], end - col);
+      previous = symbol;
+      symbols[length++] = symbol.charCodeAt(0);
+      if (symbol !== '=') {
+        if (i > 0 && i < n - 1) mixed = true;
+        continue;
+      }
+      const text = multiline ? global.VisualWaveDromBigData.formatScopeLabel(signal, value) : value;
+      if (typeof text === 'string' && /[\r\n]/.test(text))
+        labelLines = Math.max(labelLines, text.split(/\r\n?|\n/).length);
+      widest = Math.max(widest, end - col);
+    }
+    const wave = new TextDecoder().decode(symbols.subarray(0, length));
+    const grid = { length, wave, columns: totalSamples, starts, widest, labelLines, widths, signal,
+      busLimit: mixed ? undefined : previous === '=' ? length : length - 1 };
+    return { bounds, grid, values: labels };
   }
   function busCell(grid, column) {
     if (!grid.starts) return Math.min(column, grid.length);
-    let lo = 0, hi = grid.length;
+    // Sparse grids have no end sentinel: their final unknown cell can
+    // extend beyond the original series.
+    let lo = 0, hi = grid.signal ? grid.length - 1 : grid.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (grid.starts[mid + 1] <= column) lo = mid + 1; else hi = mid;
@@ -69,9 +144,14 @@
     if (!runs.wave) return runs[index];
     if (index < 0 || index >= runs.length) return undefined;
     const col = runs.starts ? runs.starts[index] : index;
-    const end = runs.starts ? runs.starts[index + 1] : index + 1;
-    return { col, end, start: runs.start + col * runs.period, finish: runs.start + end * runs.period,
-      state: 'bus', symbol: runs.wave[index], value: String(runs.data[index] ?? '') };
+    const end = index === runs.length - 1 ? runs.columns : runs.starts ? runs.starts[index + 1] : index + 1;
+    const symbol = runs.wave[index], state = runs.signal && symbol !== '=' ? symbol : 'bus';
+    let value = runs.data[index] ?? '';
+    if (runs.paddedTail && index === runs.length - 1) value = 'x';
+    else if (state === 'bus' && runs.signal?.scope.tbl) value = global.VisualWaveDromBigData.formatScopeLabel(runs.signal, value);
+    return { col, end, start: runs.start + col * runs.period,
+      finish: index === runs.length - 1 ? runs.finish : runs.start + end * runs.period,
+      state, symbol, value: String(value) };
   }
   function firstRun(row, time, reference) {
     const runs = reference ? row.referenceRuns : row.drawRuns;
@@ -111,11 +191,65 @@
     context.save();
     context.imageSmoothingEnabled = false;
     context.drawImage(strip.canvas, 0, 0, width, 1, left / ratio, top, width / ratio, height);
+    paintBusRails(context, left / ratio, top, width / ratio, height, original);
+    context.restore();
+  }
+  function paintBusRails(context, left, top, width, height, original) {
     const line = original ? 1 : 1.5;
     context.fillStyle = original ? '#000000' : '#235681';
-    context.fillRect(left / ratio, top - line / 2, width / ratio, line);
-    context.fillRect(left / ratio, top + height - line / 2, width / ratio, line);
+    context.fillRect(left, top - line / 2, width, line);
+    context.fillRect(left, top + height - line / 2, width, line);
+  }
+  // Skip blocks of subpixel cells, but stop at every visible hold. One
+  // long sample should not force the entire bus to draw point by point.
+  function sparseBandEnd(runs, index, threshold, logic = false) {
+    if (!logic && runs.busLimit !== undefined && runs.widest < threshold) return runs.busLimit;
+    while (index < runs.length) {
+      const symbol = runs.wave[index];
+      if (logic ? symbol !== '0' && symbol !== '1' : symbol !== '=') break;
+      if (index % spanBlock === 0 && runs.widths[index / spanBlock] < threshold) {
+        index = Math.min(index + spanBlock, runs.length);
+        continue;
+      }
+      const end = runs.starts[index + 1] ?? runs.columns;
+      if (end - runs.starts[index] >= threshold) break;
+      index++;
+    }
+    return index;
+  }
+  function paintSparseBand(context, runs, first, cycleWidth, x, from, to, mid, height, ratio, original) {
+    const symbol = runs.wave[first], logic = symbol === '0' || symbol === '1';
+    if (!logic && symbol !== '=') return first;
+    // For logic, retain every transition down to half a device pixel.
+    const threshold = (logic ? 0.5 / ratio : original ? 1 : 3) / cycleWidth;
+    if (threshold <= 1) return first;
+    const limit = sparseBandEnd(runs, first, threshold, logic);
+    if (limit === first) return first;
+    // A lone short level is only a pulse when flanked by the opposite level.
+    if (logic && limit === first + 1) {
+      const opposite = symbol === '0' ? '1' : '0';
+      if (runs.wave[first - 1] !== opposite || runs.wave[limit] !== opposite) return first;
+    }
+    const start = runs.start + runs.starts[first] * runs.period;
+    const finish = runs.start + (runs.starts[limit] ?? runs.columns) * runs.period;
+    if (start >= to || finish <= from) return limit;
+    let left = Math.round(x(Math.max(from, start)) * ratio) / ratio;
+    let right = Math.round(x(Math.min(to, finish)) * ratio) / ratio;
+    if (logic) {
+      if (!original) height = 24;
+      if (right === left) {
+        left = Math.floor(x(Math.max(from, start)) * ratio) / ratio;
+        right = left + 1 / ratio;
+      }
+    }
+    if (right <= left) return limit;
+    const top = mid - height / 2;
+    context.save();
+    context.fillStyle = logic ? (original ? '#535a61' : '#48779d') : dataColors['='];
+    context.fillRect(left, top, right - left, height);
+    paintBusRails(context, left, top, right - left, height, original);
     context.restore();
+    return limit;
   }
   // Identical wave strings can have different labels or expand to different
   // times. Compare the two panes independently, once per analysis result.
@@ -437,7 +571,8 @@
       const runs = row.referenceRuns, wave = signals[row.index]?.wave || '', scale = x(from + 1) - x(from);
       const cycleWidth = row.period * scale, top = mid - height / 2, labels = [];
       const grid = runs.wave ? runs : runs.overview;
-      if (grid && cycleWidth * grid.widest < 1) {
+      const sparseBand = runs.signal && cycleWidth < 1;
+      if (grid && !runs.signal && cycleWidth * grid.widest < 1) {
         paintBusOverview(busStrip, context, grid, x, from, to, mid, height, pixelRatio, true);
         if (runs.overview) {
           const begin = Math.max(0, Math.floor((from + row.phase) / row.period));
@@ -455,6 +590,13 @@
       for (let index = first; index < runs.length; index++) {
         const run = runAt(runs, index); if (run.start > to) break;
         if (run.finish < from) continue;
+        if (sparseBand) {
+          const limit = paintSparseBand(context, runs, index, cycleWidth, x, from, to, mid, height, pixelRatio, true);
+          if (limit > index) {
+            index = limit - 1;
+            continue;
+          }
+        }
         const x1 = x(Math.max(from, run.start)), x2 = x(Math.min(to, run.finish));
         if (x2 - x1 < 1 && x2 < previousPixel + 1) {
           const time = from + (previousPixel + 1 - x(from)) / scale;
@@ -543,15 +685,31 @@
   }
   // The main view has already resolved the data labels. Only sparse imports
   // rely on scope data to reconstruct their runs in the timing worker.
-  function timingRows(rows, signals, edges) {
+  function timingRows(rows, signals, edges, sparseGrids, fixed) {
     if (!Array.isArray(rows)) return rows;
+    if (fixed === undefined) fixed = fixedTimeline(rows);
     return rows.map(row => {
-      if (Array.isArray(row)) return timingRows(row, signals, edges);
+      if (Array.isArray(row)) return timingRows(row, signals, edges, sparseGrids, fixed);
       if (row && typeof row === 'object') signals.push(row);
       if (global.VisualWaveDromTimingCore.isDenseBus?.(row, edges)) return { ...row, scope: undefined, data: undefined };
       if (!row?.scope) return row;
-      const { sparseImport, changePoints } = row.scope;
-      return { ...row, scope: sparseImport ? { sparseImport, changePoints } : undefined };
+      const { sparseImport } = row.scope;
+      // Project half-cycle formulas to the same cycle edges as the main diagram before cloning for the worker.
+      const bigData = global.VisualWaveDromBigData;
+      let changePoints = sparseImport && bigData.sparsePointData(row);
+      const packed = changePoints && sparseGrid(row, changePoints, fixed);
+      if (packed) {
+        sparseGrids.set(row, packed);
+        changePoints = packed.bounds;
+      } else if (changePoints && row.scope.tbl) {
+        // Annotate only bus values. Logic levels and unknowns must remain wave tokens.
+        const values = changePoints.values.map(value => {
+          if (!sparseBusValue(value, sparseImport.data)) return value;
+          return bigData.formatScopeLabel(row, value);
+        });
+        changePoints = { ...changePoints, values };
+      }
+      return { ...row, scope: changePoints ? { sparseImport, changePoints } : undefined };
     });
   }
 
@@ -656,9 +814,9 @@
       rowOffsets = [0]; displayMinimum = model.minimum; displayMaximum = model.maximum;
       minimumLane = rowHeight;
       model.rows.forEach(row => {
-        let lines = 1;
         const runs = model.originalRows?.[row.index]?.referenceRuns || [];
-        for (let i = 0; i < runs.length; i++) {
+        let lines = runs.labelLines || 1;
+        for (let i = 0; !runs.labelLines && i < runs.length; i++) {
           const run = runs.wave ? null : runAt(runs, i);
           const value = runs.wave ? runs.data[i] : run.state === 'bus' ? run.value : '';
           if (/[\r\n]/.test(value)) lines = Math.max(lines, String(value).split(/\r\n|\r|\n/).length);
@@ -1325,7 +1483,8 @@
       const runs = reference ? row.referenceRuns : row.drawRuns, scale = (right - left) / (to - from);
       const halfHeight = 12 + rowExtra(row.index) / 2;
       const ratio = Math.min(view.devicePixelRatio || 1, 2);
-      if (runs.wave && scale * runs.period * runs.widest < (reference ? 1 : 3))
+      const cycleWidth = scale * runs.period, threshold = (reference ? 1 : 3) / cycleWidth;
+      if (runs.wave && !runs.signal && runs.widest < threshold)
         return paintBusOverview(busStrip, context, runs, x, from, to, mid, 2 * halfHeight, ratio, reference);
       let previousPixel = -Infinity;
       context.save();
@@ -1350,6 +1509,13 @@
       context.lineWidth = 1.5;
       for (let j = firstRun(row, from, reference); j < runs.length; j++) {
         const run = runAt(runs, j); if (run.start > to) break;
+        if (runs.signal && threshold > 1) {
+          const limit = paintSparseBand(context, runs, j, cycleWidth, x, from, to, mid, 2 * halfHeight, ratio, reference);
+          if (limit > j) {
+            j = limit - 1;
+            continue;
+          }
+        }
         const x1 = Math.max(left, x(run.start)), x2 = Math.min(right, x(run.finish));
         if (x2 <= x1) continue;
         // Two sloping 1.5px outlines obscure the entire fill in a narrow
@@ -1412,7 +1578,8 @@
         } else if (state === '0' || state === '1' || state === 'l' || state === 'h' || state === 'z') {
           const level = state === '1' || state === 'h' ? mid - 12 : state === 'z' ? mid : mid + 12;
           context.beginPath(); context.moveTo(x1, level); context.lineTo(x2, level);
-          const prior = j > 0 ? runAt(runs, j - 1) : null;
+          // Clipping a held level at the viewport edge is not a transition.
+          const prior = j > 0 && run.start >= from ? runAt(runs, j - 1) : null;
           if (prior && !(reference && prior.gap && (!prior.stretch || prior.omission)) && Math.abs(prior.finish - run.start) < 1e-7 && prior.state !== run.state) {
             const old = prior.state.toLowerCase();
             if (['0', '1', 'l', 'h'].includes(old)) { context.moveTo(x1, ['1', 'h'].includes(old) ? mid - 12 : mid + 12); context.lineTo(x1, level); }
@@ -1715,7 +1882,7 @@
       }
       context.restore();
     }
-    function receive(result, signals) {
+    function receive(result, signals, sparseGrids) {
       const firstResult = !model;
       const fitExpanded = firstResult || end - start >= fullSpan() * (1 - 1e-10);
       const fitSource = firstResult || originalEnd - originalStart >= originalSpan() * (1 - 1e-10);
@@ -1731,6 +1898,12 @@
       }
       for (const row of model.rows) {
         const signal = signals[row.index], original = model.originalRows[row.index];
+        const packed = sparseGrids.get(signal);
+        if (packed) {
+          original.referenceRuns = busGrid(original.referenceRuns, original.period, packed.grid, packed.values);
+          row.drawRuns = busGrid(row.drawRuns, row.period, packed.grid, packed.values, row.unknownTailDisplay);
+          continue;
+        }
         if (!row.denseBus) {
           for (const runs of [row.drawRuns, original.referenceRuns]) {
             if (runs.cells) { runs.sourceWave = signal.wave; runs.data = signal.data; }
@@ -1810,7 +1983,7 @@
         stopCheck();
         const current = ++version; requestTime = performance.now();
         message(model ? '正在重新检查，当前为上次结果...' : '正在计算连接时延...');
-        const signals = [];
+        const signals = [], sparseGrids = new Map();
         const script = 'const engine=(' + global.createVisualWaveDromTimingEngine.toString() + `)();
           onmessage = ({ data }) => {
             try {
@@ -1826,7 +1999,7 @@
           if (disposed || current !== version) return;
           stopCheck();
           if (event.data.error) { message('检查失败：' + event.data.error + (model ? '（画面保留上次结果）' : ''), true); host.log && host.log({ phase: 'error', message: event.data.error }); }
-          else receive(event.data.result, signals);
+          else receive(event.data.result, signals, sparseGrids);
         };
         worker.onerror = (event) => {
           if (disposed || current !== version) return;
@@ -1834,7 +2007,7 @@
           message('后台检查失败：' + (event.message || '无法加载或运行检查脚本，请重新打开时延检查'), true);
         };
         const { signal, timingCheck, edge, edgeOptions } = source;
-        worker.postMessage({ source: { signal: timingRows(signal, signals, edge), timingCheck, edge, edgeOptions },
+        worker.postMessage({ source: { signal: timingRows(signal, signals, edge, sparseGrids), timingCheck, edge, edgeOptions },
           edgeTimings: snapshot.edgeTimings, parameterConversions: snapshot.parameterConversions });
       } catch (error) {
         if (disposed || view.closed) return;

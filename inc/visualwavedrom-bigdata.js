@@ -126,12 +126,22 @@
     const scope = signal && signal.scope;
     const points = scope && scope.sparseImport && scope.changePoints;
     if (!points || !Array.isArray(points.indices) || !Array.isArray(points.values)) return null;
-    if (points.sampleStep === 0.5 && Number.isSafeInteger(points.totalSamples) && points.totalSamples > 0) {
+    if (points.sampleStep !== 1 && points.sampleStep !== 0.5) return null;
+    let extent = points.totalSamples;
+    if (extent == null) {
+      // Older imports omit the span. A repeated final value still sets the
+      // end of the trace, so infer it before merging half-cycle samples.
+      const last = points.indices[Math.min(points.indices.length, points.values.length) - 1];
+      if (!Number.isSafeInteger(last) || last < 0) return null;
+      extent = last + 1;
+    }
+    if (!Number.isSafeInteger(extent) || extent <= 0) return null;
+    if (points.sampleStep === 0.5) {
       // The timing diagram samples the left edge of each cycle. Keep the
       // original half-cycle data intact for the scope and downstream formulas.
       const cached = cycleProjections.get(points);
       if (cached) return cached;
-      const totalSamples = Math.ceil(points.totalSamples / 2);
+      const totalSamples = Math.ceil(extent / 2);
       const indices = [], values = [];
       const count = Math.min(points.indices.length, points.values.length);
       for (let i = 0; i < count; i++) {
@@ -146,13 +156,7 @@
       cycleProjections.set(points, result);
       return result;
     }
-    if (points.sampleStep !== 1) return null;
-    if (Number.isSafeInteger(points.totalSamples) && points.totalSamples > 0) return points;
-    // Older sparse imports omit the span. Use the final paired timestamp,
-    // not the last distinct value, without scanning every point on scroll.
-    const last = points.indices[Math.min(points.indices.length, points.values.length) - 1];
-    return points.totalSamples == null && Number.isSafeInteger(last) && last >= 0 && last < Number.MAX_SAFE_INTEGER
-      ? { ...points, totalSamples: last + 1 } : null;
+    return points.totalSamples === extent ? points : { ...points, totalSamples: extent };
   }
 
   function isRenderedSignalRow(signal) {

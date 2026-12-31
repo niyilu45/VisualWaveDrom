@@ -191,7 +191,8 @@
     }
 
     function setHint(message, isError) {
-      hint.textContent = message || '';
+      const text = message || '';
+      if (hint.textContent !== text) hint.textContent = text;
       hint.classList.toggle('is-info', !!message && !isError);
     }
 
@@ -250,6 +251,9 @@
     function applyFormulaProgress(progress) {
       if (!progress || typeof progress !== 'object') return;
       const phase = String(progress.phase || 'formula');
+      // Layer numbers and out-of-order worker completions are not the
+      // current formula. Only show the job being started or packaged.
+      if (phase === 'formula' && (progress.stage === 'layer' || progress.stage === 'evaluated')) return;
       importProgressState = Object.assign({}, importProgressState || {}, {
         phase,
         done: false
@@ -979,11 +983,8 @@
     function rememberState(reason) {
       clearTimeout(rememberStateTimer);
       rememberStateTimer = 0;
-      collectVariableValues();
-      const variables = {};
-      variableValues.forEach((value, name) => {
-        variables[name] = String(value == null ? '' : value);
-      });
+      // Save only the active inputs, preserving an empty field rather than its search default.
+      const variables = collectVariableValues('').values;
       const state = {
         rootPath: String(rootPathInput.value || '').trim(),
         presetSearchPath: String(presetSearchPathInput.value || '').trim(),
@@ -1465,23 +1466,26 @@
       updateDiscoveredPresetSelection();
     }
 
-    function collectVariableValues() {
-      const values = {};
+    function collectVariableValues(defaultValue = '0') {
+      const values = Object.create(null);
       variablesHost.querySelectorAll('input[data-variable-name]').forEach((input) => {
         const name = input.dataset.variableName;
         const value = String(input.value || '').trim();
         variableValues.set(name, value);
-        values[name] = value || '0';
+        values[name] = value || defaultValue;
       });
       return { values, missing: [] };
     }
 
     function invalidateSearch(reason) {
+      const inputsChanged = reason === 'root-path-change' || reason === 'root-selected' || reason === 'variable-change';
+      if (inputsChanged && parsedPreset && !presetPathPending()) {
+        setHint(rootPathInput.value.trim() ? '请重新搜索数据' : '请选择数据文件夹', false);
+      }
       if (searchResult) {
         debug({ phase: 'search-invalidated', reason: reason || 'changed' });
         searchResult = null;
-        if (parsedPreset && (formulaDiagnostics.size || multiWaveDiagnostics.size)
-            && (reason === 'root-path-change' || reason === 'root-selected' || reason === 'variable-change')) {
+        if (inputsChanged && parsedPreset && (formulaDiagnostics.size || multiWaveDiagnostics.size)) {
           // File matches expired, but the editor can still diagnose formulas without them.
           refreshPresetDiagnostics(parsedPreset, null);
           renderSearchMarkers(null);
@@ -1495,7 +1499,7 @@
     }
 
     function renderVariables(variableNames) {
-      collectVariableValues(false);
+      collectVariableValues();
       variablesHost.innerHTML = '';
       if (!variableNames.length) {
         const empty = document.createElement('div');
@@ -1585,7 +1589,7 @@
         throw validationError(fieldPath + ' 必须是字典', fieldPath);
       }
       const config = {};
-      ['folder', 'grepKeys', 'name', 'importMode', 'indexColumn', 'delimiter', 'parser', 'schemaHash']
+      ['folder', 'grepKeys', 'name', 'tag', 'importMode', 'indexColumn', 'delimiter', 'parser', 'schemaHash']
         .forEach((key) => {
           if (value[key] === undefined) return;
           if (typeof value[key] !== 'string') {
@@ -1711,6 +1715,7 @@
           folder: entry.folder,
           grepKeys: entry.grepKeys,
           name: entry.name,
+          tag: entry.tag,
           hasSeq: entry.hasSeq,
           tbl: entry.tbl
         }, path + '.usrGen');
@@ -1751,7 +1756,7 @@
         if (!usrGen.name) {
           throw validationError(path + '.usrGen.name 必须是非空信号名', path + '.usrGen.name');
         }
-        return { usrGen: { name: usrGen.name, formula, dly: usrGen.dly }, autoGen };
+        return { usrGen: { name: usrGen.name, tag: usrGen.tag, formula, dly: usrGen.dly }, autoGen };
       }
       if (multiWave) {
         if (!usrGen.name) {
@@ -1765,7 +1770,7 @@
         }
         const scales = Object.fromEntries(multiWave.filter(name => Object.prototype.hasOwnProperty.call(rawScales || {}, name))
           .filter(name => rawScales[name] !== 1).map(name => [name, rawScales[name]]));
-        return { usrGen: { name: usrGen.name, multiWave, dly: usrGen.dly,
+        return { usrGen: { name: usrGen.name, tag: usrGen.tag, multiWave, dly: usrGen.dly,
           ...(Object.keys(scales).length ? { multiWaveScales: scales } : {}) }, autoGen };
       }
       if (!usrGen.folder) usrGen.folder = '.';
@@ -2170,6 +2175,7 @@
         const errors = Array.from(new Set(structureErrors.concat(item.errors || [])));
         formulaDiagnostics.set(index, Object.assign({}, item, {
           index,
+          tag: entry.usrGen.tag,
           dly: entry.usrGen.dly || 0,
           valid: errors.length === 0,
           errors,
@@ -2202,6 +2208,7 @@
         multiWaveDiagnostics.set(index, {
           index,
           name,
+          tag: entry.usrGen.tag,
           dly: entry.usrGen.dly || 0,
           sources: sources.slice(),
           scales: entry.usrGen.multiWaveScales || {},
@@ -2233,9 +2240,7 @@
       const editorText = getPresetEditorValue();
       try {
         const nextPreset = validatePresetShape(JSON.parse(editorText));
-        const previousVariables = parsedPreset && Array.isArray(parsedPreset.vars)
-          ? parsedPreset.vars.join('\u0000')
-          : '';
+        const previousVariables = parsedPreset?.vars?.join('\u0000');
         const nextVariables = nextPreset.vars.join('\u0000');
         parsedPreset = nextPreset;
         refreshPresetDiagnostics(nextPreset, searchResult);
@@ -2510,6 +2515,7 @@
         .map((item) => ({
           id: String(item.index),
           name: item.name,
+          tag: item.tag,
           dly: item.dly,
           formula: item.formula
         }));
@@ -2522,6 +2528,7 @@
         .map((item) => ({
           id: String(item.index),
           name: item.name,
+          tag: item.tag,
           dly: item.dly,
           multiWave: item.sources.slice(),
           multiWaveScales: item.scales
@@ -2557,7 +2564,7 @@
       if (searchResult) invalidateSearch('preset-editor-change');
       scheduleRememberState('preset-editor-change');
       editorParseTimer = setTimeout(() => {
-        parseEditor(false);
+        parseEditor(true);
       }, 220);
     }
 
@@ -3566,6 +3573,29 @@
       return normalized;
     }
 
+    function applyLoadedPreset(payload, path, display = path, file = null) {
+      const previousKey = collectionPresetKey();
+      setLoadedPresetPath(path, display);
+      // Re-reading the same preset keeps its inputs. A browser-selected file
+      // only exposes a basename, so a fresh selection is a separate draft.
+      if (file ? file !== selectedBrowserPresetFile : collectionPresetKey() !== previousKey) {
+        variableValues.clear();
+        // Equal JSON skips setValue; the previous file's undo stack must still end here.
+        presetCodeEditor?.clearHistory();
+      }
+      selectedBrowserPresetFile = file;
+      // renderVariables reads existing controls before rebuilding them. Discard
+      // the previous form first, including when the new JSON is invalid.
+      variablesHost.replaceChildren();
+      parsedPreset = null;
+      setPresetEditorValue(typeof payload.presetText === 'string'
+        ? payload.presetText.replace(/^\uFEFF/, '')
+        : JSON.stringify(payload.preset || EMPTY_PRESET, null, 2));
+      const preset = synchronizeLoadedPresetVariables(parseEditor(true));
+      if (!preset) renderVariables([]);
+      return preset;
+    }
+
     async function loadPreset(pathValue) {
       const path = String(pathValue || '').trim();
       if (!path || busy) return;
@@ -3590,17 +3620,9 @@
       try {
         const presetPath = path === loadedPresetPath && originalPresetPath ? originalPresetPath : path;
         const payload = await post('load', { presetPath });
-        selectedBrowserPresetFile = null;
         selectedDiscoveredPreset = null;
+        const loadedPreset = applyLoadedPreset(payload, String(payload.presetPath || presetPath));
         updateDiscoveredPresetSelection();
-        setLoadedPresetPath(String(payload.presetPath || presetPath));
-        const presetText = typeof payload.presetText === 'string'
-          ? payload.presetText.replace(/^\uFEFF/, '')
-          : JSON.stringify(payload.preset || EMPTY_PRESET, null, 2);
-        setPresetEditorValue(presetText);
-        variableValues.clear();
-        parsedPreset = null;
-        const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
         rememberState('preset-loaded');
         if (loadedPreset) {
           setHint('预设已读取；变量从预设模板自动识别，留空按 0 匹配', false);
@@ -3633,19 +3655,11 @@
       debug({ phase: 'preset-discovered-load-start', relativePath });
       try {
         const payload = await post('load-discovered', { searchPath, relativePath });
-        selectedBrowserPresetFile = null;
         selectedDiscoveredPreset = {
           searchPath,
           relativePath: String(payload.relativePath || relativePath)
         };
-        setLoadedPresetPath(String(payload.presetPath || ''), selectedDiscoveredPreset.relativePath);
-        const presetText = typeof payload.presetText === 'string'
-          ? payload.presetText.replace(/^\uFEFF/, '')
-          : JSON.stringify(payload.preset || EMPTY_PRESET, null, 2);
-        setPresetEditorValue(presetText);
-        variableValues.clear();
-        parsedPreset = null;
-        const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
+        const loadedPreset = applyLoadedPreset(payload, String(payload.presetPath || ''), selectedDiscoveredPreset.relativePath);
         updateDiscoveredPresetSelection();
         rememberState('preset-discovered-loaded');
         if (loadedPreset) {
@@ -3687,15 +3701,10 @@
         if (file.size > 2 * 1024 * 1024) {
           throw new Error('预设 JSON 文件不能超过 2 MB');
         }
-        const text = String(await readBrowserPresetText(file)).replace(/^\uFEFF/, '');
-        selectedBrowserPresetFile = file;
+        const presetText = String(await readBrowserPresetText(file));
         selectedDiscoveredPreset = null;
+        const loadedPreset = applyLoadedPreset({ presetText }, '', file.name, file);
         updateDiscoveredPresetSelection();
-        setLoadedPresetPath('', file.name);
-        setPresetEditorValue(text);
-        variableValues.clear();
-        parsedPreset = null;
-        const loadedPreset = synchronizeLoadedPresetVariables(parseEditor(true));
         rememberState('preset-browser-loaded');
         if (loadedPreset) setHint('已读取预设文件：' + file.name, false);
         debug({
@@ -4273,6 +4282,7 @@
         payload.updates = (Array.isArray(payload.updates) ? payload.updates : []).concat(
           multiWaves.map((definition) => ({
             signal: definition.name,
+            tag: definition.tag,
             wave: '',
             data: [],
             sampleKind: 'analog',
@@ -4436,6 +4446,8 @@
       // A slow read for the previous chart must not block or populate this dialog.
       pendingOpen?.abort();
       pendingOpen = null;
+      const changedChart = token !== openedContextToken;
+      if (changedChart) selectedBrowserPresetFile = null;
       openedContextToken = token;
       const targetTitle = typeof settings.getTargetTitle === 'function' ? settings.getTargetTitle() : '';
       title.textContent = defaultTitle + ' → ' + (targetTitle || '未选中波形图');
@@ -4462,6 +4474,7 @@
         }
       }
       if (typeof settings.getContextToken === 'function' && settings.getContextToken() !== openedContextToken) return;
+      const previousKey = collectionPresetKey();
       const restored = restoreRememberedState(state);
       if (!restored) {
         setLoadedPresetPath('');
@@ -4472,6 +4485,7 @@
         presetSearchPathInput.value = DEFAULT_PRESET_SEARCH_PATH;
         setPresetEditorValue(JSON.stringify(EMPTY_PRESET, null, 2));
       }
+      if (changedChart || previousKey !== collectionPresetKey()) presetCodeEditor?.clearHistory();
       presetState.textContent = restored ? '正在恢复上次预设' : '尚未读取预设';
       variablesHost.innerHTML = '';
       renderVariables([]);

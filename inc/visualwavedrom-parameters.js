@@ -1177,16 +1177,30 @@
       if ((scroll.scrollTop === top || (covering && modal === covering)) && line.isConnected && line.getClientRects().length) align();
     });
   }
-  function revealPastedRow(handle, scroller) {
-    if (!handle || !scroller) return;
+  function revealParameterControl(control, wholeRow = false) {
+    const scroller = control?.closest('.parameter-grid-scroll');
+    const row = control?.closest('tbody tr');
+    if (!scroller || !row || !control.getClientRects().length) return;
+    // Native focus scrolling counts the area behind the sticky filters as visible.
+    // Measure the current table: short screens and reference tables have static headers.
+    const area = scroller.getBoundingClientRect();
+    const header = row.closest('table').tHead?.querySelector('th');
+    const top = Math.max(area.top, header?.getBoundingClientRect().bottom ?? area.top) + 3;
+    const bottom = area.top + scroller.clientHeight - 3;
+    const field = control.getBoundingClientRect();
+    const box = wholeRow ? row.getBoundingClientRect() : field;
+    if (box.top < top) scroller.scrollTop += box.top - top;
+    else if (box.bottom > bottom) scroller.scrollTop += Math.min(box.top - top, box.bottom - bottom);
+    const left = area.left + 3, right = area.left + scroller.clientWidth - 3;
+    if (field.left < left) scroller.scrollLeft += field.left - left;
+    else if (field.right > right) scroller.scrollLeft += Math.min(field.left - left, field.right - right);
+  }
+  function revealPastedRow(handle) {
+    if (!handle) return;
     const folded = handle.closest('details:not([open])');
     if (folded) folded.open = true;
     handle.focus({ preventScroll: true });
-    const row = handle.closest('tr').getBoundingClientRect(), area = scroller.getBoundingClientRect();
-    const headers = scroller.querySelectorAll('.parameter-grid:not(.parameter-reference-grid) thead th');
-    const top = Math.max(area.top, ...Array.from(headers, (cell) => cell.getBoundingClientRect().bottom));
-    if (row.top < top) scroller.scrollTop += row.top - top;
-    else if (row.bottom > area.bottom) scroller.scrollTop += Math.min(row.top - top, row.bottom - area.bottom);
+    revealParameterControl(handle, true);
   }
   function applyClipboard(payload, type, ref) {
     if (type === 'table') {
@@ -1233,7 +1247,7 @@
     rowFilters.name = ''; rowFilters.val = '';
     patchMatrix(owner, patches, true);
     const workspace = $('parameter-workspace');
-    revealPastedRow(workspace.querySelector('tr.selected .parameter-row-select'), workspace.querySelector('.parameter-grid-scroll'));
+    revealPastedRow(workspace.querySelector('tr.selected .parameter-row-select'));
   }
   async function pasteParameters(type, event) {
     const destination = { libraryId, folder: selectedFolder, table: selectedTable, row: selectedRow };
@@ -1515,7 +1529,7 @@
     if (scroller) scroller.scrollTop = switched ? 0 : scrollTop;
     workspace.tabIndex = -1;
     (handle || workspace).focus({ preventScroll: true });
-    if (handle) handle.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (handle) revealParameterControl(handle);
   }
   function deleteSelectedRow() {
     if (activePage !== 'parameters' || modal || selectedRows.size !== 1) return false;
@@ -1724,6 +1738,7 @@
           input.focus({ preventScroll: true });
           const position = Math.min(caret == null ? input.value.length : caret, input.value.length);
           input.setSelectionRange(position, position);
+          revealParameterControl(input);
         }
       }
       return true;
@@ -2976,6 +2991,8 @@
       jumpButton: parameterReferenceJump,
       captureFocus: captureParameterFocus,
       restoreFocus: restoreParameterFocus,
+      captureAnchor: parameterScrollAnchor,
+      restoreAnchor: restoreParameterAnchor,
       referenceSelection: () => selectedReference(table),
       selectReference: (view, event, visibleRows) => {
         const current = selectedReference(table);
@@ -3043,7 +3060,7 @@
     activeMatrixView = matrixView;
     matrixDispose = () => { clearRowDrag(); matrixView.dispose(); };
     syncAppendRow(); refreshValues(); applyFilters();
-    grid.append(body); scroller.prepend(grid); workspace.append(scroller);
+    grid.append(body); workspace.append(scroller);
     referenceRefresh = () => {
       const views = rowViews.filter((view) => view.row !== appendRow).concat(matrixView.referenceJumpViews());
       void updateReferenceButtons(views, workspace);
@@ -3232,6 +3249,28 @@
     function comparisonViewport() {
       return getComputedStyle(scroll).overflowY === 'visible' ? content : scroll;
     }
+    function captureComparisonPosition(closingRow) {
+      const viewport = comparisonViewport();
+      const scrollTop = viewport.scrollTop;
+      const top = leftHeading.getBoundingClientRect().bottom;
+      // Only the current page is in the DOM. Anchor the first visible row even
+      // when the editor being collapsed or undone is several rows above it.
+      const row = Array.from(body.rows).find(tr => tr.getBoundingClientRect().bottom > top);
+      const name = row?.dataset.name;
+      const y = row?.getBoundingClientRect().top;
+      return () => {
+        if (!row?.isConnected || row.dataset.name !== name) {
+          viewport.scrollTop = scrollTop;
+          return;
+        }
+        // A tall editor may have scrolled its own name behind the sticky header.
+        const target = row === closingRow ? Math.max(top, y) : y;
+        // Round both positions, not the delta: scrollTop can truncate fractions
+        // and otherwise drift by one pixel per undo/redo pair.
+        const delta = Math.round(row.getBoundingClientRect().top) - Math.round(target);
+        if (delta) viewport.scrollTop += delta;
+      };
+    }
     scroll.addEventListener('focusin', (event) => {
       const field = event.target;
       if (!field.matches('[data-compare-field]')) return;
@@ -3330,6 +3369,7 @@
     function applyEditor() {
       if (!editor) return;
       const active = editor, changes = [];
+      const restorePosition = captureComparisonPosition(active.tr);
       editor = null;
       active.forms.forEach(({ item, inputs }) => {
         if (!differs(inputs, item.row)) return;
@@ -3355,9 +3395,8 @@
         draftRedo.length = 0;
         message.textContent = '已暂存修改，比较结果待更新。';
       }
-      const scrollTop = scroll.scrollTop;
       renderEntry(active.tr, active.entry);
-      scroll.scrollTop = scrollTop; updateActions();
+      updateActions(); restorePosition();
       if (!overlay.contains(document.activeElement)) scroll.focus({ preventScroll: true });
     }
     function entryItems(entry, side) {
@@ -3759,7 +3798,7 @@
     let renderedPage = [];
     function render(preserveScroll) {
       applyEditor();
-      const scrollTop = preserveScroll ? scroll.scrollTop : 0;
+      const restorePosition = preserveScroll && captureComparisonPosition();
       const query = search.value.trim().toLowerCase();
       const differences = onlyDifferent.checked;
       const filtered = !query && !differences ? records
@@ -3780,8 +3819,9 @@
       }
       renderedPage = shown;
       pageInfo.textContent = filtered.length ? (start + 1) + '-' + (start + shown.length) + ' / ' + filtered.length : '0 / 0';
-      scroll.scrollTop = preserveScroll ? scrollTop : 0;
       updateActions();
+      if (restorePosition) restorePosition();
+      else scroll.scrollTop = 0;
     }
     function rebuild(preserveScroll, { keepResults = false } = {}) {
       applyEditor();
@@ -4070,8 +4110,13 @@
     global.addEventListener('keydown', (event) => {
       if (activePage !== 'parameters' || modal || event.target.closest('.modal-overlay')) return;
       event.stopPropagation();
-      if (event.key === 'Tab' && !event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey)
+      if (event.key === 'Tab' && !event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey) {
         activeMatrixView?.prepareTab(event.target, event.shiftKey);
+        const previous = event.target;
+        requestAnimationFrame(() => {
+          if (document.activeElement !== previous) revealParameterControl(document.activeElement);
+        });
+      }
       if (!event.isComposing && event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey
           && event.target.matches('[data-parameter-field]:not([data-parameter-field="description"])')) {
         event.preventDefault(); event.target.blur(); return;
@@ -4086,7 +4131,10 @@
         if (line) {
           event.preventDefault();
           const target = line.querySelector('.parameter-row-select:not(:disabled)') || line.closest('.parameter-reference-section')?.querySelector('.parameter-reference-name');
-          if (target) target.focus({ preventScroll: true }); else event.target.blur();
+          if (target) {
+            target.focus({ preventScroll: true });
+            revealParameterControl(target);
+          } else event.target.blur();
         }
       }
       if (event.key === 'Escape' && !event.isComposing && !isTextInput(event.target)

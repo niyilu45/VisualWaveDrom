@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=compare-samples-v1';
+  const WORKER_URL = 'inc/visualwavedrom-scope-worker.js?v=cursor-jumps-v2';
   const FormulaEngine = global.VisualWaveDromFormula || null;
   const DEFAULT_ROW_HEIGHT = 42;
   const DEFAULT_MULTI_WAVE_ROW_HEIGHT = 68;
@@ -31,7 +31,9 @@
   const linuxChromium = /^Linux\b/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
   const windowsWebKit = webKit && /^Win/.test(platform);
   const firefox = /Firefox\//.test(userAgent);
-  const OVERLAY_BAND_MIN_PIXELS = 2 * 1024 * 1024;
+  const preferCompactZoom = windowsWebKit || (firefox && /^Win/.test(platform));
+  const LARGE_PLOT_PIXELS = 2 * 1024 * 1024;
+  const ANALOG_STRIP_PIXELS = (windowsWebKit ? 640 : 256) * 1024;
   // On wide Windows Chromium canvases the per-column drawing commands
   // can fill the graphics queue faster than a single native path.
   const preferWidePaths = /^Win/.test(platform) && /Chrom(?:e|ium)\//.test(userAgent);
@@ -93,7 +95,8 @@
     return Number.isFinite(number) ? number : null;
   }
 
-  // Thousands of separate one-pixel fillRect calls stall Firefox during zoom.
+  // Per-pixel fills and long paths can stall Firefox, Linux Chromium and
+  // Windows WebKit while rasterizing the frame after the draw callback.
   // Reuse one row-sized strip for both pixel envelopes and long paths.
   function denseAnalogStrip(cache, ctx, transform, plotWidth, yTop, yBottom) {
     const { a: scale, b, c, d, e, f } = transform;
@@ -104,7 +107,10 @@
     const top = Math.floor(yTop * scale + f);
     const width = Math.ceil(plotWidth * scale + (e - left));
     const height = Math.ceil(yBottom * scale + f) - top;
-    if (width < 1 || height < 1 || width > 8192 || height > 128 || width * height > 262144) return null;
+    // Tall WebKit traces can otherwise stall even a 1x moving preview.
+    // Keep a single bounded strip, never one allocation per signal.
+    if (width < 1 || height < 1 || width > 8192 || height > (windowsWebKit ? 256 : 128)
+        || width * height > ANALOG_STRIP_PIXELS) return null;
     if (!cache.ctx) {
       cache.ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
       if (!cache.ctx) return null;
@@ -114,12 +120,16 @@
       surface.canvas.width = width;
       surface.canvas.height = height;
       cache.image = surface.createImageData(width, height);
+      cache.pixels = new Uint32Array(cache.image.data.buffer);
     }
     const image = cache.image;
     const bytes = image.data;
     bytes.fill(0, 0, width * height * 4);
     const rgb = parseInt(color.slice(1), 16);
     const r = rgb >> 16, g = (rgb >> 8) & 255, blue = rgb & 255;
+    // Pack in the platform's native byte order, matching ImageData's RGBA bytes.
+    const solid = new Uint32Array(Uint8Array.of(r, g, blue, 255).buffer)[0];
+    const pixels = cache.pixels;
     const radius = ctx.lineWidth * scale / 2;
     let penX, penY;
     const cover = (i, coverage) => {
@@ -168,9 +178,18 @@
       paint(column, low, high) {
         const start = Math.max(0, low * scale + f - top);
         const end = Math.min(height, high * scale + f - top);
-        for (let y = Math.floor(start); y < end; y++) {
-          cover((column + y * width) * 4, Math.min(end, y + 1) - Math.max(start, y));
+        if (!(end > start)) return;
+        // Only the two ends have fractional coverage. Write the opaque
+        // interior in one store per pixel instead of blending four channels.
+        let y = Math.floor(start);
+        if (y < start) {
+          cover((column + y * width) * 4, Math.min(end, y + 1) - start);
+          y++;
         }
+        const stop = Math.floor(end);
+        let index = column + y * width;
+        for (; y < stop; y++, index += width) pixels[index] = solid;
+        if (y < end) cover(index * 4, end - y);
       },
       draw() {
         surface.putImageData(image, 0, 0, 0, 0, width, height);
@@ -547,19 +566,21 @@
     tiles.set(key, canvas);
   }
 
-  // Reuse native strips only on pixel boundaries. Fractional pans need the
-  // original pattern so the anti-aliased edges keep their exact position.
+  // Align the cached bitmap to device pixels, retaining the subpixel
+  // pattern origin so that a fractional zoom does not move bus edges.
   function paintBusStrip(ctx, tiles, tile, key, left, top, width, period, count, maxPixels) {
     const t = ctx.getTransform();
-    if (t.b || t.c || t.d !== t.a || (linuxChromium && t.a <= 1)) return false;
+    if (t.b || t.c || t.d !== t.a) return false;
     const x = left * t.a + t.e, y = top * t.d + t.f;
-    if (!Number.isInteger(x)) return false;
+    const ix = Math.floor(x), dx = x - ix;
+    if (dx && !linuxChromium) return false;
     const iy = Math.floor(y), dy = y - iy;
     const pixels = width * t.a;
     const h = Math.ceil(tile.height * t.d / 2 + dy);
-    let w = Math.ceil(pixels);
+    let w = Math.ceil(pixels + dx);
     let repeats = 1;
     if (w * h > maxPixels) {
+      if (dx) return false;
       // A wide strip can share a shorter image only when each copy ends
       // on both a device pixel and a complete tile, with no fractional seam.
       for (let n = 2; n <= 8; n++) {
@@ -575,7 +596,7 @@
         if (!firefox || w * 3 < pixels) return false;
       }
     }
-    const id = [key, t.a, width, dy, w].join('/');
+    const id = [key, t.a, width, dx, dy, w].join('/');
     const scaleX = t.a * period / tile.width;
     let strip = tiles.get(id);
     const cacheMiss = !strip;
@@ -586,7 +607,7 @@
       const paint = strip.getContext('2d');
       const pattern = paint && paint.createPattern(tile, 'repeat-x');
       if (!pattern) return false;
-      paint.setTransform(scaleX, 0, 0, t.d / 2, 0, dy);
+      paint.setTransform(scaleX, 0, 0, t.d / 2, dx, dy);
       paint.fillStyle = pattern;
       paint.fillRect(0, 0, width * tile.width / period, tile.height);
     }
@@ -595,7 +616,7 @@
     if (partial && !tail) return false;
     ctx.save();
     ctx.resetTransform();
-    for (let i = 0; i < repeats; i++) ctx.drawImage(strip, x + i * w, iy);
+    for (let i = 0; i < repeats; i++) ctx.drawImage(strip, ix + i * w, iy);
     if (tail) {
       ctx.setTransform(scaleX, 0, 0, t.d / 2, x, y);
       ctx.fillStyle = tail;
@@ -634,7 +655,7 @@
     }
     // Leave room for both panes' default colors. Oversized strips would
     // evict one another on every draw at high device scales.
-    const stripBudget = comparison ? BUS_CACHE_PIXELS / (2 * COLORS.length) - tile.width * tile.height
+    const stripBudget = comparison ? BUS_CACHE_PIXELS / ((linuxChromium ? 1 : 2) * COLORS.length) - tile.width * tile.height
       : windowsWebKit ? 160 * 1024 : 0;
     if (stripBudget > 0 && paintBusStrip(ctx, tiles, tile, key, left, top - 5, right - left, period, count, stripBudget)) return true;
     const pattern = ctx.createPattern(tile, 'repeat-x');
@@ -699,29 +720,56 @@
     };
   }
 
+  // Snapshots share immutable sample buffers. Only the rows being edited
+  // need private arrays; inserting/removing a column detaches every row.
+  function forkSimplified(result) {
+    if (!result) return null;
+    const model = result.model;
+    return { ...result, model: { ...model, rows: model.rows.map(row => ({ ...row })) } };
+  }
+
+  function detachPointData(row) {
+    row.values = row.values.slice();
+    if (row.edits) row.edits = { ...row.edits };
+    if (row.symbols) row.symbols = row.symbols.slice();
+    if (row.gaps) row.gaps = row.gaps.slice();
+  }
+
   function simplifiedBusValue(row, index, busFormat) {
     const value = row.values[index];
     return value == null || value === '' ? ''
-      : global.VisualWaveDromScopeWorkerCore.formatBusValue(row.labels?.[index] ?? value, busFormat);
+      : global.VisualWaveDromScopeWorkerCore.formatMappedBusValue(value, busFormat, row.valueTable);
   }
 
-  // Index runs only for wide windows. A zoomed-in edit must not need a
-  // full-row scan, and an obsolete snapshot must not keep its index alive.
+  // History entries share unchanged sample buffers, not their row objects.
+  // Reuse the run index across undo/redo while the display rules still match.
   const simplifiedBusRuns = new WeakMap();
   function simplifiedBusBoundaries(row, busFormat) {
-    const cached = simplifiedBusRuns.get(row);
-    if (cached && cached.format === busFormat) return cached.starts;
+    const { values, valueTable } = row;
+    const cached = simplifiedBusRuns.get(values);
+    const { radix, bitWidth, signed } = normalizeBusFormat(busFormat);
+    if (cached && cached.table === valueTable && cached.radix === radix
+        && cached.bitWidth === bitWidth && cached.signed === signed) return cached.starts;
     const format = global.VisualWaveDromScopeWorkerCore.busLabelFormatter(row, busFormat);
-    const starts = new Uint32Array(row.values.length);
-    let previous, count = 0;
-    for (let i = 0; i < starts.length; i++) {
-      const raw = row.values[i];
-      const value = raw == null || raw === '' ? '' : format(row.labels?.[i] ?? raw);
-      if (previous !== value) starts[count++] = i;
-      previous = value;
+    const label = raw => raw == null || raw === '' ? '' : format(raw);
+    const starts = new Uint32Array(values.length);
+    const numeric = bitWidth <= 32 && (!valueTable || !Object.keys(valueTable).length);
+    const mask = 0xffffffff >>> (32 - bitWidth);
+    let count = 0, previous, previousNumber = false;
+    for (let i = 0; i < values.length; i++) {
+      const raw = values[i];
+      if (i && raw === previous) continue;
+      // For exact integers the displayed bits determine equality in every
+      // radix. Mixed tokens and table aliases still need the full formatter.
+      const number = numeric && /^[+-]?\d{1,15}$/.test(raw);
+      if (!i || (number && previousNumber
+          ? (Number(raw) & mask) !== (Number(previous) & mask)
+          : label(raw) !== label(previous))) starts[count++] = i;
+      previous = raw;
+      previousNumber = number;
     }
     const runs = count < starts.length / 2 ? starts.slice(0, count) : starts.subarray(0, count);
-    simplifiedBusRuns.set(row, {format: busFormat, starts: runs});
+    simplifiedBusRuns.set(values, { radix, bitWidth, signed, table: valueTable, starts: runs });
     return runs;
   }
 
@@ -967,7 +1015,7 @@
       this.signalNames = [];
       this.signalRowTargets = new Map();
       this.busTiles = preferBusTiles ? new Map() : null;
-      this.analogStrip = firefox ? {} : null;
+      this.analogStrip = firefox || linuxChromium || windowsWebKit ? {} : null;
       this.signalNameEditor = null;
       this.rowOffsets = [0];
       this.windowData = null;
@@ -975,7 +1023,6 @@
       this.simplifiedDisplayActive = false;
       this.simplifiedRanges = new WeakMap();
       this.simplifiedAnalogSeries = new WeakMap();
-      this.outputContent = '';
       this.viewStart = 0;
       this.viewEnd = 1;
       this.cursorA = null;
@@ -996,6 +1043,8 @@
       this.cursorReadoutFrame = 0;
       this.cursorReadoutInFlight = false;
       this.cursorReadoutQueued = false;
+      this.cursorPreviewActive = false;
+      this.finishCursorReadout = debounce(() => { void this.updateCursorReadout(); }, 120);
       this.cursorValueTargets = new Map();
       this.measurementFrame = 0;
       this.measurementSignature = '';
@@ -1040,7 +1089,6 @@
       this.plotPanBufferTimer = 0;
       this.panBufferBuild = null;
       this.backgroundWindowPausedUntil = 0;
-      this.buildSequence = 0;
       this.simplifySequence = 0;
       this.drag = null;
       this.overviewDrag = null;
@@ -1080,6 +1128,7 @@
       this.rowEnd = 0;
       this.resizeObserver = null;
       this.zoomPreview = '';
+      this.compactZoom = false;
       this.zoomAnchorRatio = 0.5;
       this.slowZoomOut = false;
       this.zoomFallback = null;
@@ -1089,7 +1138,6 @@
       this.scheduleWindowRequest = debounce(() => {
         void this.requestWindow();
       }, delay => delay || 24);
-      this.scheduleBuild = debounce(() => this.rebuildOutput(), 80);
       this.scheduleOverviewDataRequest = debounce(() => {
         void this.requestOverviewData();
       }, 60);
@@ -1130,8 +1178,8 @@
       this.cancelPanBufferBuild();
       this.drag?.mouseEvents?.abort();
       ['windowRequestSequence', 'visibleWindowRequestSequence', 'overviewDataRequestSequence',
-        'formulaRefreshSequence', 'cursorInspectSequence', 'cursorNavigationSequence', 'buildSequence'].forEach((key) => { this[key]++; });
-      ['scheduleWindowRequest', 'scheduleBuild', 'scheduleOverviewDataRequest',
+        'formulaRefreshSequence', 'cursorInspectSequence', 'cursorNavigationSequence'].forEach((key) => { this[key]++; });
+      ['scheduleWindowRequest', 'scheduleOverviewDataRequest', 'finishCursorReadout',
         'scheduleFormulaRefresh', 'scheduleFormulaSimplify', 'scheduleParameterRefresh'].forEach((key) => this[key].cancel());
       ['transientStatusTimer', 'plotPanBufferTimer', 'initialSimplifyTimer'].forEach((key) => {
         global.clearTimeout(this[key]); this[key] = 0;
@@ -1162,7 +1210,7 @@
       canvases.forEach((canvas) => { canvas.width = 0; canvas.height = 0; });
       this.plotOverlayLayer?.remove();
       this.plotOverlayLayer = null;
-      ['document', 'meta', 'windowData', 'windowFormats', 'hiddenFilterAnchor', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
+      ['document', 'meta', 'windowData', 'windowFormats', 'hiddenFilterAnchor', 'filterRestoreSamples', 'filterReadouts', 'simplified', 'overviewData', 'overviewBaseCache', 'plotBaseCanvas',
         'plotPanBuffer', 'pendingFit', 'windowBuildPromise', 'windowBackgroundPromise', 'overviewDataRequestPromise',
         'drag', 'overviewDrag', 'rowResize', 'signalRowDrag', 'multiWaveLegendDrag', 'signalNameEditor'].forEach((key) => { this[key] = null; });
       this.formulaDrafts.clear(); this.signalRowTargets.clear(); this.cursorValueTargets.clear();
@@ -1170,7 +1218,6 @@
       this.undoStack = []; this.redoStack = [];
       this.signalNames = []; this.rowOffsets = []; this.rowHeights = [];
       this.transientFormulaState = null;
-      this.outputContent = '';
       this.adapter = {};
       this.windowBuildKey = '';
       if (this.root) this.root.replaceChildren();
@@ -1980,8 +2027,9 @@
       filterButton.addEventListener('click', () => {
         if (!this.meta) return;
         this.signalFilterDialog = global.VisualWaveDromScopeSignalFilter.open(
-          filterButton, this.filterSignals(), this.filteredSignalIds, ids => this.applySignalFilter(ids),
-          { onClose: () => { this.signalFilterDialog = null; } }
+          filterButton, this.filterSignals(), this.filteredSignalIds,
+          (ids, prepared) => this.applySignalFilter(ids, prepared),
+          { prepare: ids => this.prepareSignalFilter(ids), onClose: () => { this.signalFilterDialog = null; } }
         );
       });
       this.root.querySelector('#scope-compare').addEventListener('click', () => {
@@ -2217,7 +2265,6 @@
       this.overviewCanvas.addEventListener('wheel', (event) => {
         this.onOverviewWheel(event);
       }, { passive: false });
-      this.outputTitleInput.addEventListener('input', () => this.scheduleBuild());
 
       this.shortcutEvents = new AbortController();
       const { signal } = this.shortcutEvents;
@@ -2358,6 +2405,7 @@
     setStatus(message, error) {
       if (this.destroyed || !this.statusEl) return;
       this.showingCursorLookup = false;
+      this.showingWindowRange = false;
       if (this.transientStatusTimer) {
         global.clearTimeout(this.transientStatusTimer);
         this.transientStatusTimer = 0;
@@ -2371,6 +2419,7 @@
       if (!this.statusEl) return;
       const restore = this.transientStatusRestore || {
         message: this.statusEl.textContent,
+        windowRange: this.showingWindowRange,
         error: this.statusEl.classList.contains('error')
       };
       this.setStatus(message, error);
@@ -2381,6 +2430,7 @@
         this.transientStatusTimer = 0;
         this.transientStatusRestore = null;
         if (!previous || this.statusEl.textContent !== transientMessage) return;
+        if (previous.windowRange) return this.updateWindowStatus(true);
         this.statusEl.textContent = previous.message;
         this.statusEl.classList.toggle('error', !!previous.error);
       }, Math.max(0, Number(duration) || 0));
@@ -2452,7 +2502,9 @@
     }
 
     filterSignals() {
-      return this.meta.rows.map(row => ({ id: row.rowId, name: this.signalDisplayName(row.index) }));
+      return this.meta.rows.map(row => ({
+        id: row.rowId, name: this.signalDisplayName(row.index), tags: row.tag ? [row.tag] : []
+      }));
     }
 
     remapSignalFilter(rowsByOldId) {
@@ -2473,21 +2525,63 @@
       this.signalFilterDialog?.refresh(this.filterSignals(), remap);
     }
 
-    applySignalFilter(ids) {
+    prepareSignalFilter(ids) {
+      const current = this.windowData;
+      if (!current || ids.size === this.meta.rows.length) return;
+      // Hiding just the array header also reveals rows, even on a narrower filter.
+      if (![...this.filteredSignalIds].some(id => !ids.has(id))
+          && !this.hiddenArrayElements().some(index => ids.has(this.meta.rows[index].rowId))) return;
+      const config = this.windowRequestConfig('', ids);
+      const viewportKey = this.windowRequestKey(config);
+      const restored = this.filterRestoreSamples?.deref();
+      const reuse = restored?.complete && restored.viewportKey === viewportKey;
+      if (current.viewportKey !== this.windowRequestKey(this.windowRequestConfig())) return;
+
+      // Calculate the incoming viewport without moving the live scrollbars.
+      // Until its missing traces arrive, the old labels and plot stay together.
+      const layout = Object.assign(Object.create(this), {
+        filteredSignalIds: ids, plotSpacer: null, signalScroll: {},
+        plotViewport: { clientHeight: this.plotViewport.clientHeight }
+      });
+      const anchor = this.captureVerticalScrollAnchor();
+      layout.rebuildRowOffsets();
+      layout.restoreVerticalScrollAnchor(anchor);
+      const { start, end } = layout.visibleRows();
+      const missing = [], readouts = new Set();
+      const signature = this.cursorReadoutSignature;
+      const reference = signature && signature !== 'none' && this.readoutReference();
+      for (let index = start; index < end; index++) {
+        if (!layout.rowHeight(index) || layout.isRowCollapsed(index)) continue;
+        const data = current.rows[index]?.data;
+        if (!reuse && (!data || (data.packedArray && this.meta.rows[index].arrayGroup?.index >= 0))) {
+          missing.push(index);
+        }
+        if (reference && !this.cursorValueTargets.has(index) && !this.filterReadouts?.has(index)) readouts.add(index);
+      }
+      if (!missing.length && !readouts.size) return;
+      return Promise.all([
+        missing.length ? this.worker.callWindow(this.windowPayload(config, start, end, missing), { priority: 'interactive' }) : null,
+        readouts.size ? this.inspectDisplayedRows(reference.column, config, config.multiWaveHidden, readouts) : null
+      ]).then(([result, values]) => result?.cancelled ? null : {
+        viewportKey, rows: result?.rows, restored: reuse ? restored : null, signature, values
+      })
+        .catch(() => null); // The normal window request retries and reports errors.
+    }
+
+    applySignalFilter(ids, prepared) {
       if (ids.size === this.filteredSignalIds.size
           && [...ids].every(id => this.filteredSignalIds.has(id))) return;
       if (this.signalNameEditor) this.finishSignalNameEdit(true);
       const anchor = this.captureVerticalScrollAnchor();
-      const hidden = this.hiddenFilterAnchor;
       if (this.rowOffsets.at(-1) && ids.size === this.meta.rows.length) {
-        // Keep the position even after GC. A quick reversal may also reuse the
-        // exact same samples, without pinning a hidden waveform in memory.
-        this.hiddenFilterAnchor = {
-          id: this.meta.rows[anchor.rowIndex].rowId, offset: anchor.offset,
-          samples: this.windowData && typeof WeakRef === 'function' ? new WeakRef(this.windowData) : null
-        };
+        this.hiddenFilterAnchor = { id: this.meta.rows[anchor.rowIndex].rowId, offset: anchor.offset };
       }
       const previousFilter = this.filteredSignalIds;
+      // A quick reversal can restore even a partial filter in one frame.
+      // Keep only a weak reference: hidden rows must remain collectible.
+      const restored = prepared?.restored || this.filterRestoreSamples?.deref();
+      this.filterRestoreSamples = ids.size > previousFilter.size && this.windowData?.complete
+        && typeof WeakRef === 'function' ? new WeakRef(this.windowData) : null;
       this.filteredSignalIds = ids;
       this.root.querySelector('#scope-signal-filter').classList.toggle('active', ids.size > 0);
       if (this.columnSelection && this.isSignalFiltered(this.columnSelection.rowIndex)) this.columnSelection = null;
@@ -2499,16 +2593,18 @@
       // Request the visible rows while the main thread rebuilds the signal list.
       this.rebuildRowOffsets();
       this.restoreVerticalScrollAnchor(anchor);
-      // Only reuse the previous samples for a filter-only change. Hiding an array
-      // header can expose its elements, and losing a scrollbar can change the width.
+      // Reconstruct both parts of the old filter at the current width. A changed
+      // scrollbar can invalidate all samples, but a hidden array header cannot.
       let previousRows;
-      const restored = hidden?.samples?.deref();
-      if (restored && restored.viewportKey === this.windowRequestKey(this.windowRequestConfig())) {
+      if (restored?.complete && restored.viewportKey === this.windowRequestKey(this.windowRequestConfig())) {
         previousRows = restored.rows;
       } else if (this.windowData) {
-        const config = this.windowRequestConfig();
-        config.filteredRows = this.filteredRowIndices(previousFilter);
+        const config = this.windowRequestConfig('', previousFilter);
         if (this.windowData.viewportKey === this.windowRequestKey(config)) previousRows = this.windowData.rows;
+      }
+      if (prepared?.rows && prepared.viewportKey === this.windowRequestKey(this.windowRequestConfig())) {
+        previousRows = previousRows?.slice() || [];
+        for (const row of prepared.rows) previousRows[row.index] = row;
       }
       const revealing = this.filterRevealPending || previousFilter.size === this.meta.rows.length;
       this.resetWindowCache({ filterOnly: true });
@@ -2525,7 +2621,7 @@
       this.updatePointEditor();
       this.updateMeasurements();
       this.scheduleOverviewDataRequest();
-      this.scheduleCursorReadout();
+      void this.updateCursorReadout(true, prepared);
       this.draw();
     }
 
@@ -2535,9 +2631,9 @@
         || !this.expandedArrayGroups.has(group.name));
     }
 
-    hiddenArrayElements() {
+    hiddenArrayElements(ids = this.filteredSignalIds) {
       return this.meta.rows.filter((row) => row.arrayGroup?.index < 0
-        && !this.isSignalFiltered(row.index)
+        && !ids?.has(row.rowId)
         && (this.isRowCollapsed(row.index) || !this.expandedArrayGroups.has(row.arrayGroup.name)))
         .map((row) => row.index);
     }
@@ -2906,7 +3002,6 @@
       editor.button.setAttribute('aria-label', '修改信号名 ' + displayName);
       this.updateCursorControls();
       this.updatePointEditor();
-      this.scheduleBuild();
       if (row.transient) this.persistTransientFormulaState();
       else this.markDraftDirty('presentation');
       if (Object.keys(this.transientFormulaState.formulas).length
@@ -3681,6 +3776,7 @@
       const span = fit ? total : Math.min(state.end - state.start, total);
       this.viewStart = clamp(state.start, 0, total - span);
       this.viewEnd = this.viewStart + span;
+      this.updateWindowStatus();
       // Cursor coordinates are samples (end exclusive); connections can use the right edge.
       const last = this.cursorColumnForRow(total, this.activeCursorRow);
       for (const key of ['cursorA', 'cursorB', 'cursorC']) {
@@ -4697,7 +4793,20 @@
     }
 
     renderSignalList(remappedRows, filterOnly = false) {
-      this.cursorReadoutSignature = '';
+      if (!filterOnly) {
+        this.cursorReadoutSignature = '';
+        this.filterReadouts = null;
+      } else if (this.cursorReadoutSignature && this.cursorReadoutSignature !== 'none') {
+        // Keep only short, formatted labels for the current cursor, never DOM
+        // nodes or the samples behind a filtered row.
+        const saved = this.filterReadouts || new Map();
+        this.cursorValueTargets.forEach((target, index) => {
+          if (!saved.has(index) && target.title.length <= 512) {
+            saved.set(index, { text: target.textContent, title: target.title });
+          }
+        });
+        this.filterReadouts = saved;
+      }
       this.cursorInspectSequence += 1;
       this.closeDisplayPopover();
       this.closeStylePopover();
@@ -5090,6 +5199,14 @@
       if (changed) {
         this.pushHistory();
         this.busFormats[row.index] = next;
+        const selected = this.selectedPoint;
+        if (selected?.rowIndex === row.index && this.pointLabelInput.value === this.pointLabelInput.defaultValue) {
+          const point = this.simplified?.model.rows[row.index];
+          if (point?.mode === 'bus') {
+            this.pointLabelInput.value = this.pointLabelInput.defaultValue =
+              simplifiedBusValue(point, selected.pointIndex, next);
+          }
+        }
       }
       this.updateDisplayPopover();
       this.positionDisplayPopover();
@@ -5098,7 +5215,6 @@
       this.cursorNavigationSequence += 1;
       this.scheduleWindowRequest();
       this.scheduleOverviewDataRequest();
-      this.scheduleBuild();
       void this.updateCursorReadout();
       this.draw();
       this.setStatus(
@@ -5189,7 +5305,7 @@
       if (!changed) return;
       this.pointLabels.invalidate();
       this.markDraftDirty('presentation');
-      this.scheduleWindowRequest(); this.scheduleOverviewDataRequest(); this.scheduleBuild();
+      this.scheduleWindowRequest(); this.scheduleOverviewDataRequest();
       this.draw();
       this.setStatus(row.name + ' 已更新模拟显示范围');
     }
@@ -5381,7 +5497,6 @@
       this.updateSignalStyleIndicator(row.index);
       this.updateStyleControls();
       this.draw();
-      this.scheduleBuild();
       this.markDraftDirty('presentation');
       this.setStatus(message);
     }
@@ -5438,7 +5553,7 @@
       const cssHeight = Math.max(1, Math.floor(height));
       // The plot and its strips must land on the same device pixels at 125%/150%.
       const aligned = firefox && canvas === this.plotCanvas
-        && Math.round(cssWidth * dpr) * Math.round(cssHeight * dpr) >= OVERLAY_BAND_MIN_PIXELS;
+        && Math.round(cssWidth * dpr) * Math.round(cssHeight * dpr) >= LARGE_PLOT_PIXELS;
       const round = aligned ? Math.round : Math.floor;
       const pixelWidth = round(cssWidth * dpr);
       const pixelHeight = round(cssHeight * dpr);
@@ -5462,12 +5577,11 @@
       return { context, width: cssWidth, height: cssHeight, dpr };
     }
 
-    preparePlotCanvas(canvas, batchedPan = false) {
+    preparePlotCanvas(canvas, { batchedPan = false, opaque = false } = {}) {
       // Windows Chromium can round anti-aliased strokes differently across
       // frames on an accelerated canvas. Keep only the batched preview on CPU.
-      if (preferReadablePlot || (batchedPan && preferWidePaths)) {
-        canvas.getContext('2d', { willReadFrequently: true });
-      }
+      const willReadFrequently = preferReadablePlot || (batchedPan && preferWidePaths);
+      if (opaque || willReadFrequently) canvas.getContext('2d', { alpha: !opaque, willReadFrequently });
     }
 
     restoreCanvasBase(context, base) {
@@ -5556,7 +5670,7 @@
       );
       const height = Math.max(1, Math.floor(this.plotViewport.clientHeight));
       const canvas = document.createElement('canvas');
-      this.preparePlotCanvas(canvas, batches.length > 1);
+      this.preparePlotCanvas(canvas, { batchedPan: batches.length > 1 });
       const buffer = {
         key, canvas, start, end, width, height,
         span: this.viewEnd - this.viewStart,
@@ -5652,6 +5766,8 @@
         Math.max(1, this.plotViewport.clientHeight)
       );
       const context = resized.context;
+      if (this.plotCanvas.width > resized.width * resized.dpr
+          || this.plotCanvas.height > resized.height * resized.dpr) this.drawGrid(context);
       const scale = buffer.canvas.width / Math.max(1e-9, buffer.end - buffer.start);
       context.drawImage(buffer.canvas,
         (this.viewStart - buffer.start) * scale, 0, buffer.span * scale, buffer.canvas.height,
@@ -5714,6 +5830,7 @@
         if (!rows.has(row)) row.classList.remove('scope-row-ready');
       });
       this.preparedSignalWindow = { start, end, rows, offsets: this.rowOffsets };
+      if (this.cursorPreviewActive) this.scheduleCursorReadout();
     }
 
     resetWindowCache({ filterOnly = false } = {}) {
@@ -5723,6 +5840,7 @@
       this.cancelCursorLookup();
       this.zoomFallback = null;
       if (!filterOnly) {
+        this.filterRestoreSamples = null;
         this.windowFormats = null;
         this.windowSessionRevision += 1;
       }
@@ -6011,7 +6129,7 @@
       return { modes, busFormats, analogFormats };
     }
 
-    windowRequestConfig(zoomPreview = '') {
+    windowRequestConfig(zoomPreview = '', filter = this.filteredSignalIds) {
       const viewportWidth = Math.max(1, Math.floor(this.plotViewport.clientWidth));
       const viewportSpan = Math.max(1e-9, this.viewEnd - this.viewStart);
       const totalColumns = Math.max(viewportSpan, Number(this.meta.totalColumns) || viewportSpan);
@@ -6044,8 +6162,8 @@
         end,
         width,
         ...this.windowFormatSnapshot(),
-        filteredRows: this.filteredRowIndices(),
-        hiddenArrayElements: this.hiddenArrayElements(),
+        filteredRows: this.filteredRowIndices(filter),
+        hiddenArrayElements: this.hiddenArrayElements(filter),
         multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden }
       };
     }
@@ -6061,6 +6179,8 @@
     }
 
     overviewDataRequestConfig() {
+      // The explicit preview list already excludes hidden array elements. An
+      // array outside those rows must not invalidate the overview.
       const rowIndices = this.overviewRowIndices();
       return {
         start: 0,
@@ -6069,7 +6189,6 @@
           this.overviewCanvas.clientWidth || this.plotViewport.clientWidth || 1
         )),
         rowIndices,
-        hiddenArrayElements: this.hiddenArrayElements(),
         multiWaveHidden: { ...this.transientFormulaState.multiWaveHidden },
         ...this.windowRowFormats(this, rowIndices)
       };
@@ -6081,7 +6200,6 @@
         config.end,
         config.width,
         config.rowIndices,
-        config.hiddenArrayElements,
         config.multiWaveHidden,
         config.modes,
         config.busFormats,
@@ -6196,7 +6314,10 @@
 
     async fillRemainingWindowRows(config, key, sequence, cache, initialVisible) {
       const visibleCount = Math.max(1, initialVisible.end - initialVisible.start);
-      let chunkSize = clamp(visibleCount, 2, 8);
+      // The worker stops at its time or sample budget. Round-trip latency
+      // includes browser scheduling and must not shrink cheap rows to pairs.
+      const maxRows = 128;
+      let chunkSize = Math.min(maxRows, Math.max(16, visibleCount));
       while (sequence === this.windowRequestSequence && key === this.windowBuildKey) {
         const canContinue = await this.waitForBackgroundWindowWork(sequence, key);
         if (!canContinue) return;
@@ -6215,19 +6336,15 @@
         if (!range) range = this.missingWindowRowRange(cache, 0, config.rowCount, chunkSize);
         if (!range) break;
         // callWindow already yields to the event loop, including the fallback.
-        const started = performance.now();
-        const result = await this.worker.callWindow(
-          this.windowPayload(config, range.start, range.end, range.rowIndices),
-          { priority: 'background' }
-        );
+        const payload = this.windowPayload(config, range.start, range.end, range.rowIndices);
+        payload.allowPartialRows = true;
+        const result = await this.worker.callWindow(payload, { priority: 'background' });
         if (sequence !== this.windowRequestSequence || key !== this.windowBuildKey) return;
         if (result && result.cancelled) continue;
-        const elapsed = performance.now() - started;
-        if (elapsed > 12) chunkSize = Math.max(2, Math.floor(chunkSize / 2));
-        else if (elapsed < 5) chunkSize = Math.min(16, chunkSize + 2);
+        chunkSize = Math.min(maxRows, Math.max(4, result.rows.length * 2));
         this.mergeWindowResult(cache, result);
         const latestVisible = this.visibleRows();
-        if (range.rowIndices.some(i => i >= latestVisible.start && i < latestVisible.end)) {
+        if (result.rows.some(row => row.index >= latestVisible.start && row.index < latestVisible.end)) {
           this.draw({ plotOnly: true });
         }
       }
@@ -6257,11 +6374,14 @@
       // Mark hidden slots complete so background filling never requests them again.
       config.filteredRows.forEach(index => { cache.rows[index] = { index }; });
       if (previousRows) {
+        const hiddenArrays = new Set(config.hiddenArrayElements);
         previousRows.forEach((row, index) => {
-          if (row?.data && !cache.rows[index]) {
-            cache.rows[index] = row;
-            cache.computedRowCount++;
-          }
+          if (!row?.data || cache.rows[index]) return;
+          // A collapsed element contains a placeholder, not its own samples.
+          const group = this.meta.rows[index].arrayGroup;
+          if (group?.index >= 0 && hiddenArrays.has(group.anchor) !== !!row.data.packedArray) return;
+          cache.rows[index] = row;
+          cache.computedRowCount++;
         });
         cache.complete = cache.computedRowCount === config.rowCount;
         this.windowData = cache;
@@ -6339,18 +6459,19 @@
 
     async requestWindow(zoomPreview = '', previousRows) {
       if (this.destroyed || !this.meta || !this.plotViewport.clientWidth) return;
-      const endingZoom = this.zoomPreview && !zoomPreview;
+      const repaintZoom = this.zoomPreview && !zoomPreview && (firefox || this.compactZoom);
       // A queued frame must not replace a full refresh with a smaller
       // zoom preview and discard the rows ready for vertical scrolling.
       if (!zoomPreview) {
         this.zoomPreview = '';
+        this.compactZoom = false;
         this.slowZoomOut = false;
       }
       const config = this.windowRequestConfig(zoomPreview);
       const key = this.windowRequestKey(config);
       // A quick reversal can reuse the original data without a worker reply.
-      // Repaint once without Firefox's temporary bus outlines.
-      if (firefox && endingZoom && this.windowData?.viewportKey === key) {
+      // Restore full pixel density and Firefox's bus details even on cache hits.
+      if (repaintZoom && this.windowData?.viewportKey === key) {
         this.draw({ plotOnly: true });
       }
       // Zooming A -> B -> A can leave the earlier A on screen. Never let a
@@ -6431,11 +6552,13 @@
 
     drawAxis() {
       const resized = this.resizeCanvas(this.axisCanvas, this.plotViewport.clientWidth, AXIS_HEIGHT);
+      // Only clear the standalone canvas. The comparison axis shares its
+      // opaque background with the plot, even at fractional device scales.
+      resized.context.clearRect(0, 0, resized.width, resized.height);
       this.drawTimeAxis(resized.context, resized.width, resized.height);
     }
 
     drawTimeAxis(context, width, height) {
-      context.clearRect(0, 0, width, height);
       context.fillStyle = '#f7f8fa';
       context.fillRect(0, 0, width, height);
       context.strokeStyle = '#c8ccd2';
@@ -6474,9 +6597,14 @@
       }
     }
 
-    drawGrid(context, width, height) {
+    drawGrid(context) {
+      // Fractional display scales can round the backing store up. Paint
+      // the last pixel completely so previous frames cannot bleed through.
+      context.save();
+      context.resetTransform();
       context.fillStyle = '#ffffff';
-      context.fillRect(0, 0, width, height);
+      context.fillRect(0, 0, context.canvas.width, context.canvas.height);
+      context.restore();
     }
 
     drawGridLines(context, width, height) {
@@ -6584,7 +6712,7 @@
       context.beginPath();
     }
 
-    addUnknownBand(context, left, right, highY, lowY, compact, origin = left) {
+    addUnknownBand(context, left, right, highY, lowY, compact, width) {
       const segmentWidth = Math.max(1, right - left);
       const hatchWidth = compact ? 8 : 14;
       context.fillRect(left, highY, segmentWidth, Math.max(1, lowY - highY));
@@ -6593,8 +6721,9 @@
       context.moveTo(left, lowY);
       context.lineTo(right, lowY);
       if (segmentWidth >= (compact ? 3 : 7)) {
-        // Preserve the pattern phase without walking through the offscreen segment.
-        const firstHatch = left - (left - origin) % hatchWidth;
+        // An offscreen start can be clipped at any worker cache boundary.
+        // Anchor its hatching to cycle zero so refetching cannot shift it.
+        const firstHatch = left > 0 ? left : this.xForColumn(0, width) % hatchWidth;
         for (let hatchX = firstHatch; hatchX < right; hatchX += hatchWidth) {
           const hatchRight = Math.min(right, hatchX + hatchWidth);
           context.moveTo(hatchX, highY);
@@ -6607,6 +6736,71 @@
 
     drawCompactUnknowns(context, unknowns, yTop, yBottom, width, flush) {
       if (!unknowns?.length) return;
+      if (this.unknownStrips && unknowns.length >= 96 && unknowns.length <= 4096
+          && this.drawRepeatedUnknowns(context, unknowns, yTop, yBottom, width, flush)) return;
+      this.paintCompactUnknowns(context, unknowns, yTop, yBottom, width, flush);
+    }
+
+    // Channels from one recording often have exactly the same missing samples.
+    // Keep only a few device-pixel alignments, without retaining the source rows.
+    drawRepeatedUnknowns(context, gaps, yTop, yBottom, width, flush) {
+      const { a, b, c, d, e, f } = context.getTransform();
+      if (b || c || a !== d || a <= 0 || context.globalAlpha !== 1) return false;
+      const left = Math.floor(e), top = Math.floor(yTop * d + f);
+      const w = Math.ceil(width * a + e) - left, h = Math.ceil(yBottom * d + f) - top;
+      if (w < 1 || h < 1 || w > 8192 || w * h > 131072) return false;
+      const key = [width, yBottom - yTop, flush, a, e - left, yTop * d + f - top, w, h].join('/');
+      const cache = this.unknownStrips;
+      let entry = cache.get(key);
+      if (!entry) {
+        if (cache.size >= 4) {
+          const oldest = cache.keys().next().value;
+          const canvas = cache.get(oldest).surface?.canvas;
+          if (canvas) canvas.width = canvas.height = 0;
+          cache.delete(oldest);
+        }
+        entry = {};
+        cache.set(key, entry);
+      }
+      const previous = entry.pattern?.deref();
+      if (previous !== gaps && (previous?.length !== gaps.length
+          || gaps.some(([start, end], i) => previous[i][0] !== start || previous[i][1] !== end))) {
+        // Paint unique patterns directly. Allocate a strip only on repetition.
+        entry.pattern = new WeakRef(gaps);
+        entry.start = null;
+        return false;
+      }
+      if (entry.start !== this.viewStart || entry.end !== this.viewEnd) {
+        // Clipping a precomposited fill and stroke at a fractional pixel
+        // differs from clipping each separately. Keep live edge bands native.
+        const partialLeft = e !== left, partialRight = width * a + e !== left + w;
+        const margin = 2 * (this.viewEnd - this.viewStart) / width;
+        if ((partialLeft || partialRight) && gaps.some(([start, end]) =>
+          (partialLeft && end > this.viewStart && start < this.viewStart + margin)
+          || (partialRight && start < this.viewEnd && end > this.viewEnd - margin))) return false;
+        if (!entry.surface) {
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          entry.surface = canvas.getContext('2d', { willReadFrequently: true });
+          if (!entry.surface) return false;
+        }
+        const surface = entry.surface;
+        surface.resetTransform();
+        surface.clearRect(0, 0, w, h);
+        surface.setTransform(a, 0, 0, d, e - left, f - top);
+        this.paintCompactUnknowns(surface, gaps, yTop, yBottom, width, flush);
+        entry.start = this.viewStart;
+        entry.end = this.viewEnd;
+      }
+      context.save();
+      context.resetTransform();
+      context.drawImage(entry.surface.canvas, left, top);
+      context.restore();
+      return true;
+    }
+
+    paintCompactUnknowns(context, unknowns, yTop, yBottom, width, flush) {
       const pad = flush ? 0.75 : Math.min(5, Math.max(1, (yBottom - yTop) * 0.2));
       const highY = Math.min(yBottom, yTop + pad);
       const lowY = Math.max(yTop, yBottom - pad);
@@ -6617,7 +6811,7 @@
         const origin = this.xForColumn(gap[0], width);
         const left = Math.max(0, origin);
         const right = Math.min(width, this.xForColumn(gap[1], width));
-        if (right > left) this.addUnknownBand(context, left, right, highY, lowY, true, origin);
+        if (right > left) this.addUnknownBand(context, left, right, highY, lowY, true, width);
       }
       context.stroke();
       context.restore();
@@ -6633,7 +6827,7 @@
       const centerY = (highY + lowY) / 2;
       if (!(right > left)) return centerY;
       this.beginUnknownBand(context, lineWidth);
-      this.addUnknownBand(context, left, right, highY, lowY, compact, origin);
+      this.addUnknownBand(context, left, right, highY, lowY, compact, width);
       context.stroke();
       if (!compact && yBottom - yTop >= 12 && right - left >= 28) {
         context.fillStyle = '#4f555d';
@@ -6909,7 +7103,7 @@
       // At 1x keep wider cells on native paths to preserve stroke contrast.
       const useTiles = tileScale > 1 || (tileScale === 1 && (this.tileComparisonRuns || movingBus));
       const minTileWidth = movingBus ? 0.5 : this.tileComparisonRuns ? 0.75 : 1;
-      const maxTileWidth = tileScale === 1 && movingBus ? 1.25 : linuxChromium ? 4 : 8;
+      const maxTileWidth = tileScale === 1 && movingBus ? 1.25 : linuxChromium && !this.tileComparisonRuns ? 4 : 8;
       let nextRun = 0;
       for (let i = 0; i < cells.length; i++) {
         const segment = packed ? readPacked(packed, i, scratch) : cells[i];
@@ -7094,7 +7288,9 @@
         point(time(i), number == null ? null : yFor(number));
       }
       if (lastY != null) {
-        if (stepped && stop === count && Number.isFinite(data.sampleEnd)) point(data.sampleEnd, lastY);
+        if (stop === count && Number.isFinite(data.sampleEnd) && (stepped || Number.isFinite(data.endValue))) {
+          point(data.sampleEnd, stepped ? lastY : yFor(data.endValue));
+        }
         paint();
       }
       strip?.draw();
@@ -7133,14 +7329,15 @@
         const strip = this.analogStrip && points.stop - points.first >= 256 && context.lineWidth <= 1.5
           && denseAnalogStrip(this.analogStrip, context, context.getTransform(), width, yTop, yBottom);
         const path = strip || context;
-        // Firefox and WebKit can spend a full frame stroking a dense zigzag.
+        // Oversized strips and highlighted traces still use native strokes.
         // Keep the same vertices and overlap only the caps at chunk joins.
-        const splitPath = !strip && (firefox || webKit) && points.count > 256;
-        const batchSize = (webKit ? 64 : 32) / (stepped ? 2 : 1);
+        // A single long stroke can block the next frame on Windows Chromium,
+        // especially for tall traces. Count only the points being drawn.
+        const splitPath = !strip && (preferWidePaths ? points.stop - points.first >= 256
+          : (firefox || webKit || linuxChromium) && points.count > 256);
+        const batchSize = (webKit || preferWidePaths ? 64 : 32) / (stepped ? 2 : 1);
         let batchPoints = 0;
-        if (splitPath) {
-          context.lineCap = 'square';
-        }
+        if (splitPath) context.lineCap = preferWidePaths ? 'butt' : 'square';
         for (let index = points.first; index < points.stop; index++) {
           const x = this.xForColumn(points.time(index), width);
           const value = finiteScopeNumber(points.value(index));
@@ -7168,9 +7365,9 @@
             batchPoints = 0;
           }
         }
-        if (stepped && started && previousY != null
-            && Number.isFinite(Number(data.sampleEnd))) {
-          path.lineTo(this.xForColumn(Number(data.sampleEnd), width), previousY);
+        if (started && points.stop === points.count && Number.isFinite(data.sampleEnd)
+            && (stepped || Number.isFinite(data.endValue))) {
+          path.lineTo(this.xForColumn(data.sampleEnd, width), stepped ? previousY : yFor(data.endValue));
         }
         if (strip) strip.draw();
         else context.stroke();
@@ -7248,11 +7445,11 @@
         // Retained times can be irregular. Group by actual screen position
         // and keep extrema and breaks in order, as in the raw analog plot.
         const core = global.VisualWaveDromScopeWorkerCore;
-        let series = this.simplifiedAnalogSeries.get(row);
+        let series = this.simplifiedAnalogSeries.get(row.values);
         if (!series) {
           series = {samples: row.values, analogLevels: []};
           core.ensureAnalogLevels(series);
-          this.simplifiedAnalogSeries.set(row, series);
+          this.simplifiedAnalogSeries.set(row.values, series);
         }
         let from = first;
         for (let pixel = 1; pixel <= pixels && from <= last; pixel++) {
@@ -7268,7 +7465,7 @@
       }
       if (unknownX != null && unknownX < endX) finishUnknown(endX);
       paintGap();
-      if (previousY != null && row.stepInterpolation && last === columns.length - 1) path.lineTo(endX, previousY);
+      if (previousY != null && last === columns.length - 1 && columns[last] < end) path.lineTo(endX, previousY);
       // A valid point between two gaps may be less than a pixel wide.
       context.lineCap = 'round';
       context.stroke(path);
@@ -7847,7 +8044,7 @@
     // entire backing store. Keep the handles, active row and lines separate.
     overlayBands(width, dpr) {
       const { width: w, height: h } = this.plotCanvas;
-      if (w * h < OVERLAY_BAND_MIN_PIXELS || this.connections.length || this.connectionDraftStart
+      if (w * h < LARGE_PLOT_PIXELS || this.connections.length || this.connectionDraftStart
           || this.selectedPoint || (this.columnSelection && this.columnSelection.rowIndex !== this.activeCursorRow)) return null;
       const bands = [[0, 0, w, Math.min(h, Math.ceil(22 * dpr))]];
       const row = this.activeCursorRow;
@@ -7966,7 +8163,7 @@
         renderCanvas,
         renderWidth,
         renderHeight,
-        settings.renderPixelRatio
+        !isolated && this.compactZoom ? 1 : settings.renderPixelRatio
       );
       const context = resized.context;
       const width = resized.width;
@@ -8007,7 +8204,7 @@
         )
         : [];
       if (!settings.continuePan) {
-        this.drawGrid(context, width, height);
+        this.drawGrid(context);
         visibleWindowRows.forEach((rowResult) => {
           const rowIndex = rowResult.index;
           const rowHeight = this.rowHeight(rowIndex);
@@ -8406,6 +8603,7 @@
       this.pauseBackgroundWindowWork(160);
       this.viewStart = start;
       this.viewEnd = end;
+      this.updateWindowStatus();
       this.scheduleWindowRequest.cancel();
       // A discrete jump needs the new samples, not a stretched overview.
       // Keep the previous plot and axis together until the visible rows arrive.
@@ -8564,6 +8762,7 @@
       if (this.zoomFallback) this.releaseZoomFallback();
       this.viewStart = start;
       this.viewEnd = start + nextSpan;
+      this.updateWindowStatus();
       // The trailing full-resolution request resets zoomPreview before
       // it returns. Keep a fallback valid only for this exact zoom-out.
       if (this.zoomFallback) {
@@ -8600,8 +8799,26 @@
           || this.windowData.end - this.windowData.start > span * 5;
     }
 
+    // Restrict the 1x preview to dense analog plots on high-DPI displays.
+    // The settled plot uses full resolution, even on a reversed zoom.
+    shouldCompactZoom() {
+      const dpr = Math.min(2, global.devicePixelRatio || 1);
+      if (!preferCompactZoom || dpr < 1.5 || !this.windowData) return false;
+      const { clientWidth, clientHeight, scrollTop } = this.plotViewport;
+      if (clientWidth * clientHeight * dpr * dpr < LARGE_PLOT_PIXELS
+          || this.viewEnd - this.viewStart < clientWidth * DENSE_ZOOM_CYCLES_PER_PIXEL) return false;
+      const bottom = scrollTop + clientHeight;
+      for (let i = this.rowIndexAtOffset(scrollTop); i < this.meta.rows.length && this.rowTop(i) < bottom; i++) {
+        if (this.windowData.rows[i]?.mode === 'analog' && this.rowHeight(i) > 0 && !this.isRowCollapsed(i)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     scheduleMovingWindow(zoomPreview = '') {
       this.zoomPreview = zoomPreview;
+      this.compactZoom = !!zoomPreview && this.shouldCompactZoom();
       if (zoomPreview !== 'out') this.slowZoomOut = false;
       if (this.needsMovingWindow(zoomPreview === 'out')) this.scheduleInteractiveWindow();
       // A held overview thumb can pause for many frames. Refill at the
@@ -8618,7 +8835,9 @@
       this.motionDelay = interval < 160
         ? clamp(Math.max(interval * 1.6, this.motionDelay * 0.9), 68, 150)
         : 68;
-      this.scheduleWindowRequest(this.motionDelay);
+      // On Windows WebKit a single frame can outlast the initial 68 ms
+      // delay. Avoid switching backing sizes between adjacent wheel ticks.
+      this.scheduleWindowRequest(this.compactZoom && windowsWebKit ? 150 : this.motionDelay);
     }
 
     pan(deltaColumns) {
@@ -8632,6 +8851,7 @@
       if (start === this.viewStart) return;
       this.viewStart = start;
       this.viewEnd = start + span;
+      this.updateWindowStatus();
       if (!this.panBufferForView()) {
         this.pauseBackgroundWindowWork(140);
         this.scheduleMovingWindow();
@@ -8704,7 +8924,11 @@
       this.updateColumnBackgroundAvailability();
       this.updateCursorJumpAvailability();
       this.scheduleMeasurementUpdate();
-      this.scheduleCursorReadout();
+      // A range reads its left edge. Extending only the right edge changes
+      // the rectangle, not the readout (except when leaving a single point).
+      if (this.drag?.kind !== 'columns' || previous?.start !== start || previous.cursorColumn !== value) {
+        this.scheduleCursorReadout();
+      }
       return true;
     }
 
@@ -9116,10 +9340,7 @@
       event.preventDefault();
       if (this.overviewDrag || !event.deltaY) return;
       this.zoom(event.deltaY < 0 ? 0.8 : 1.25);
-      this.setStatus(
-        '当前窗口：第 ' + (Math.floor(this.viewStart) + 1)
-        + '-' + Math.ceil(this.viewEnd) + ' 列'
-      );
+      if (!this.showingWindowRange) this.updateWindowStatus(true);
     }
 
     finishOverviewDrag(event = this.overviewDrag, canceled = true) {
@@ -9133,10 +9354,7 @@
       if (moved && previewBuffer) this.draw();
       if (moved && !canceled) {
         if (!previewBuffer && this.windowDataCoversRange(this.viewStart, this.viewEnd)) this.schedulePlotPanBuffer();
-        this.setStatus(
-          '当前窗口：第 ' + (Math.floor(this.viewStart) + 1)
-          + '-' + Math.ceil(this.viewEnd) + ' 列'
-        );
+        this.updateWindowStatus(true);
       } else this.setStatus('');
     }
 
@@ -9285,7 +9503,7 @@
       return clamp(column, 0, this.lastDisplayColumn());
     }
 
-    setSelectionCursorPosition(column, rowIndex, realtimeReadout) {
+    setSelectionCursorPosition(column, rowIndex, realtimeReadout, readout) {
       if (this.activeCursor || !this.meta || !this.meta.rows.length) return;
       this.cancelCursorLookup();
       const index = clamp(
@@ -9316,8 +9534,7 @@
       this.updateColumnBackgroundAvailability();
       this.updateCursorJumpAvailability();
       this.scheduleMeasurementUpdate();
-      if (realtimeReadout) this.scheduleCursorReadout();
-      else void this.updateCursorReadout();
+      this.positionReadout(realtimeReadout, readout);
       this.draw({ overlayOnly: true });
     }
 
@@ -9429,7 +9646,7 @@
         : '当前工作游标：' + next);
     }
 
-    setActiveCursorPosition(column, realtimeReadout) {
+    setActiveCursorPosition(column, realtimeReadout, readout) {
       if (!this.activeCursor) return;
       this.cancelCursorLookup();
       const value = clamp(
@@ -9441,8 +9658,7 @@
       if (this.activeCursor === 'B') this.cursorB = value;
       else this.cursorA = value;
       this.scheduleMeasurementUpdate();
-      if (realtimeReadout) this.scheduleCursorReadout();
-      else void this.updateCursorReadout();
+      this.positionReadout(realtimeReadout, readout);
       this.draw({ overlayOnly: true });
     }
 
@@ -9587,7 +9803,7 @@
     formatCursorValue(value) {
       if (value == null || value === '') return 'x';
       if (typeof value === 'number') {
-        return String(Math.round(value * 1000000) / 1000000);
+        return Number.isFinite(value) ? String(global.VisualWaveDromScopeWorkerCore.analogReadout(value)) : 'x';
       }
       return String(value);
     }
@@ -9620,7 +9836,18 @@
       return { column, label: columnLabel, title: columnLabel };
     }
 
-    scheduleCursorReadout() {
+    positionReadout(realtime, readout) {
+      if (!realtime) void this.updateCursorReadout();
+      else if (readout && readout.column === this.readoutReference()?.column) {
+        // Apply the jump's values before the cursor overlay is painted.
+        void this.updateCursorReadout(false, { readout }, true);
+      } else this.scheduleCursorReadout(true);
+    }
+
+    scheduleCursorReadout(preview = false) {
+      // Keyboard repeats and side-button jumps can arrive faster than a full
+      // readout. Keep refreshing the visible rows until the cursor settles.
+      if (preview && this.deferSignalControls) this.cursorPreviewActive = true;
       this.cursorReadoutQueued = true;
       if (this.cursorReadoutFrame || this.cursorReadoutInFlight) return;
       this.cursorReadoutFrame = global.requestAnimationFrame(() => {
@@ -9634,7 +9861,9 @@
       this.cursorReadoutQueued = false;
       this.cursorReadoutInFlight = true;
       try {
-        await this.updateCursorReadout();
+        const moving = this.cursorPreviewActive
+          || (this.drag?.moved && ['cursor', 'selection-cursor', 'columns'].includes(this.drag.kind));
+        await this.updateCursorReadout(false, null, moving);
       } finally {
         this.cursorReadoutInFlight = false;
         if (this.cursorReadoutQueued) this.scheduleCursorReadout();
@@ -9664,15 +9893,14 @@
       if (row.mode !== 'analog') return row.values[index];
       const left = finiteScopeNumber(row.values[index]);
       if (left == null || row.stepInterpolation || column === columns[index]) return left;
-      if (index + 1 >= columns.length) return null;
+      if (index + 1 >= columns.length) return left;
       const right = finiteScopeNumber(row.values[index + 1]);
       if (right == null) return left;
       const fraction = (column - columns[index]) / (columns[index + 1] - columns[index]);
       return left * (1 - fraction) + right * fraction;
     }
 
-    async inspectDisplayedRows(column, formats, multiWaveHidden) {
-      const targets = this.cursorValueTargets;
+    async inspectDisplayedRows(column, formats, multiWaveHidden, targets = this.cursorValueTargets) {
       let rowIndices = targets.size === formats.rowCount ? undefined : Array.from(targets.keys());
       const model = this.simplifiedDisplayActive && this.simplified?.model;
       const rows = [];
@@ -9692,17 +9920,60 @@
       return rows.length ? {column, rows: rows.concat(raw.rows)} : raw;
     }
 
-    async updateCursorReadout() {
+    cursorReadoutLabel(row, reference, column) {
+      const formatted = this.formatCursorValue(row.value);
+      const value = Array.isArray(row.arrayValues) ? '[' + row.arrayValues.join(', ') + ']'
+        : Number.isFinite(row.value) ? String(row.value) : formatted;
+      return {
+        text: reference.label + '：' + formatted,
+        title: reference.title + ' @ ' + this.formatTime(column) + ' = ' + value
+      };
+    }
+
+    cursorPreviewTargets() {
+      const ready = this.preparedSignalWindow;
+      if (!this.deferSignalControls || !ready || ready.offsets !== this.rowOffsets
+          || this.cursorValueTargets.size <= ready.rows.size) return null;
+      const indices = new Set();
+      for (const node of ready.rows) {
+        const index = Number(node.dataset.scopeSignalRow);
+        if (this.cursorValueTargets.has(index)) indices.add(index);
+      }
+      return indices;
+    }
+
+    async updateCursorReadout(filterChanged = false, prepared = null, moving = false) {
       if (!this.meta || !this.signalList) return;
+      this.finishCursorReadout.cancel();
+      this.cursorPreviewActive = false;
       const sequence = ++this.cursorInspectSequence;
       const reference = this.readoutReference();
       const formats = reference && this.windowFormatSnapshot();
       const multiWaveHidden = this.transientFormulaState.multiWaveHidden;
-      // Rebuilding the signal list already invalidates the readout signature.
       const signature = reference
         ? JSON.stringify([this.windowSessionRevision, reference, formats.formatRevision, multiWaveHidden])
         : 'none';
-      if (signature === this.cursorReadoutSignature) return;
+      if (signature === this.cursorReadoutSignature) {
+        if (!filterChanged) return;
+        if (reference && this.filterReadouts) {
+          if (prepared?.signature === signature && prepared.values) {
+            for (const row of prepared.values.rows) {
+              this.filterReadouts.set(row.index, this.cursorReadoutLabel(row, reference, prepared.values.column));
+            }
+          }
+          let complete = true;
+          this.cursorValueTargets.forEach((target, index) => {
+            const saved = this.filterReadouts.get(index);
+            if (!saved) { complete = false; return; }
+            if (target.textContent !== saved.text) target.textContent = saved.text;
+            if (target.title !== saved.title) target.title = saved.title;
+          });
+          if (!this.filteredSignalIds.size) this.filterReadouts = null;
+          if (complete) return;
+        }
+      }
+      this.cursorReadoutSignature = '';
+      this.filterReadouts = null;
       if (!reference) {
         this.cursorValueTargets.forEach((target) => {
           if (target.textContent !== '游标：--') target.textContent = '游标：--';
@@ -9711,21 +9982,25 @@
         this.cursorReadoutSignature = signature;
         return;
       }
+      // During movement, update the list and its scroll margin. A partial
+      // readout must never seed the filter cache.
+      const targets = (moving && this.cursorPreviewTargets()) || this.cursorValueTargets;
+      if (targets !== this.cursorValueTargets) {
+        this.cursorPreviewActive = true;
+        this.finishCursorReadout();
+      }
       try {
-        const result = await this.inspectDisplayedRows(reference.column, formats, multiWaveHidden);
+        const result = prepared?.readout
+          || await this.inspectDisplayedRows(reference.column, formats, multiWaveHidden, targets);
         if (sequence !== this.cursorInspectSequence) return;
         result.rows.forEach((row) => {
           const target = this.cursorValueTargets.get(Number(row.index));
           if (!target) return;
-          const text = reference.label + '：' + this.formatCursorValue(row.value);
-          const value = Array.isArray(row.arrayValues)
-            ? '[' + row.arrayValues.join(', ') + ']'
-            : this.formatCursorValue(row.value);
-          const title = reference.title + ' @ ' + this.formatTime(result.column) + ' = ' + value;
+          const { text, title } = this.cursorReadoutLabel(row, reference, result.column);
           if (target.textContent !== text) target.textContent = text;
           if (target.title !== title) target.title = title;
         });
-        this.cursorReadoutSignature = signature;
+        if (targets === this.cursorValueTargets) this.cursorReadoutSignature = signature;
       } catch (error) {
         this.log('scope-cursor', {
           phase: 'inspect-error',
@@ -9752,6 +10027,7 @@
       this.pauseBackgroundWindowWork(160);
       this.viewStart = start;
       this.viewEnd = start + span;
+      this.updateWindowStatus();
       this.scheduleWindowRequest();
       return true;
     }
@@ -9926,10 +10202,16 @@
       }, 120);
       try {
         const displayed = this.displayedSimplifiedRow(this.activeCursorRow);
+        // A jump and the visible values share a worker round trip. Simplified
+        // rows still use the retained points and interpolation in the view.
+        const ready = this.preparedSignalWindow;
+        const revision = this.cursorInspectSequence;
+        const indices = this.simplifiedDisplayActive ? null
+          : Array.from((this.cursorPreviewTargets() || this.cursorValueTargets).keys());
         const result = await this.worker.call('navigate', {
           retained: displayed && {
             columns: this.simplified.model.columns, mode: displayed.mode,
-            values: displayed.mode === 'bus' && displayed.labels?.length ? displayed.labels : displayed.values
+            values: displayed.values
           },
           rowIndex: this.activeCursorRow,
           column: navigationColumn,
@@ -9942,6 +10224,7 @@
           busFormat: this.busFormats[this.activeCursorRow],
           analogFormat: this.analogFormats[this.activeCursorRow],
           analogFormats: this.multiWaveCursorFormats(this.activeCursorRow),
+          readout: indices && { rowIndices: indices, ...this.windowRowFormats(this, indices) },
           multiWaveHidden: this.transientFormulaState.multiWaveHidden
         });
         global.clearTimeout(waitingStatus);
@@ -9955,11 +10238,23 @@
           );
           return this.cursorNavigationSequence;
         }
+        let readout = revision === this.cursorInspectSequence && ready === this.preparedSignalWindow
+          ? result.readout : null;
+        if (!readout) {
+          // A scroll can expose different rows during a jump. Refresh once;
+          // continuous scrolling must not keep the jump waiting indefinitely.
+          const current = this.preparedSignalWindow;
+          const inspect = this.cursorInspectSequence;
+          readout = await this.inspectDisplayedRows(result.column, this.windowFormatSnapshot(),
+            this.transientFormulaState.multiWaveHidden, this.cursorPreviewTargets() || this.cursorValueTargets);
+          if (sequence !== this.cursorNavigationSequence) return;
+          if (inspect !== this.cursorInspectSequence || current !== this.preparedSignalWindow) readout = null;
+        }
         this.ensureCursorVisible(result.column);
         if (navigationCursor === 'C') {
-          this.setSelectionCursorPosition(result.column, this.activeCursorRow, true);
+          this.setSelectionCursorPosition(result.column, this.activeCursorRow, true, readout);
         } else {
-          this.setActiveCursorPosition(result.column, true);
+          this.setActiveCursorPosition(result.column, true, readout);
         }
         const matchedName = result.memberIndex == null ? row.name : row.name + '[' + result.memberIndex + ']';
         this.setStatus(
@@ -10017,9 +10312,7 @@
     formatSignedMeasurement(columnDifference) {
       const value = Number(columnDifference) * this.meta.samplePeriod;
       if (!Number.isFinite(value)) return '--';
-      const rounded = Math.round(value * 1000000) / 1000000;
-      const normalized = Object.is(rounded, -0) ? 0 : rounded;
-      return (normalized > 0 ? '+' : '') + normalized + ' ' + this.meta.timeUnit;
+      return (value > 0 ? '+' : '') + this.formatTime(columnDifference);
     }
 
     scheduleMeasurementUpdate() {
@@ -10063,9 +10356,28 @@
       `;
     }
 
+    visibleColumnRange() {
+      // Convert [start, end) to one-based inclusive columns. Repeated wheel
+      // zooms can leave an integral boundary just inside the adjacent column.
+      return {
+        first: Math.max(1, Math.floor(this.viewStart + 1e-7) + 1),
+        last: Math.min(this.meta.totalColumns, Math.ceil(this.viewEnd - 1e-7))
+      };
+    }
+
+    updateWindowStatus(force = false) {
+      if (!force && !this.showingWindowRange) return;
+      const { first, last } = this.visibleColumnRange();
+      const message = '当前窗口：第 ' + first + '-' + last + ' 列';
+      if (this.showingWindowRange && this.statusEl.textContent === message) return;
+      this.setStatus(message);
+      this.showingWindowRange = true;
+    }
+
     useCurrentViewRange() {
-      this.rangeStartInput.value = String(Math.max(1, Math.floor(this.viewStart) + 1));
-      this.rangeEndInput.value = String(Math.min(this.meta.totalColumns, Math.ceil(this.viewEnd)));
+      const { first, last } = this.visibleColumnRange();
+      this.rangeStartInput.value = String(first);
+      this.rangeEndInput.value = String(last);
       this.setStatus('简化范围已设为当前窗口');
     }
 
@@ -10110,13 +10422,10 @@
 
     resetSimplifiedOutput() {
       this.scheduleFormulaSimplify.cancel();
-      this.scheduleBuild.cancel();
       this.simplifySequence++;
-      this.buildSequence++;
       this.simplified = null;
       if (this.simplifiedDisplayActive) this.invalidateSimplifiedQueries();
       this.simplifiedDisplayActive = false;
-      this.outputContent = '';
       this.selectedPoint = null;
       this.updatePointEditor();
       this.updateMetrics(null);
@@ -10142,14 +10451,12 @@
           if (background) Object.assign(options, { rangeStart, rangeEnd, retainedPoints: { columns, edits } });
           else options.retainedPoints = { edits };
         }
-        const result = await this.worker.call('simplify', options);
+        const result = await this.worker.call('simplify', { ...options, modelOnly: true });
         if (this.destroyed || sequence !== this.simplifySequence) return;
         if (recordHistory && this.simplified) this.pushHistory();
-        this.buildSequence++;
         this.simplified = result;
         if (recordHistory) this.simplifiedDisplayActive = true;
         else if (this.simplifiedDisplayActive) this.invalidateSimplifiedQueries();
-        this.outputContent = result.content;
         this.outputTitleInput.value = result.model.title;
         this.selectedPoint = null;
         this.updatePointEditor();
@@ -10275,9 +10582,9 @@
       this.pointValueInput.value = clockSymbol || (row.values[selected.pointIndex] == null
         ? ''
         : String(row.values[selected.pointIndex]));
-      this.pointLabelInput.value = row.labels && row.labels[selected.pointIndex] != null
-        ? String(row.labels[selected.pointIndex])
-        : '';
+      this.pointLabelInput.disabled = row.mode !== 'bus';
+      this.pointLabelInput.value = this.pointLabelInput.defaultValue = row.mode === 'bus'
+        ? simplifiedBusValue(row, selected.pointIndex, this.busFormats[selected.rowIndex]) : '';
       const locked = this.lockedColumns.has(column);
       this.pointLockButton.classList.toggle('active', locked);
       this.pointLockButton.textContent = locked ? '取消关键点' : '保留关键点';
@@ -10286,8 +10593,7 @@
     snapshot(options) {
       const snapshot = {
         documentRevision: this.document?.revision,
-        simplified: this.simplified ? clone(this.simplified) : null,
-        outputContent: this.outputContent,
+        simplified: forkSimplified(this.simplified),
         modes: Object.assign({}, this.modes),
         busFormats: clone(this.busFormats),
         analogFormats: clone(this.analogFormats),
@@ -10346,9 +10652,7 @@
         if (refreshed === false) throw new Error('无法恢复波形行结构');
       }
       this.simplifySequence++;
-      this.buildSequence++;
-      this.simplified = snapshot.simplified ? clone(snapshot.simplified) : null;
-      this.outputContent = snapshot.outputContent;
+      this.simplified = forkSimplified(snapshot.simplified);
       this.modes = Object.assign({}, snapshot.modes || this.modes);
       this.busFormats = clone(snapshot.busFormats || this.busFormats);
       this.analogFormats = clone(snapshot.analogFormats || this.analogFormats);
@@ -10404,7 +10708,6 @@
       this.updateMeasurements();
       this.updateHistoryButtons();
       this.scheduleWindowRequest();
-      this.scheduleBuild();
       this.updateDraftState();
       this.notifyComparisonChanged();
       this.draw();
@@ -10490,22 +10793,30 @@
       const selected = this.selectedPoint;
       const row = this.simplified.model.rows[selected.rowIndex];
       let value = this.pointValueInput.value;
+      const previous = row.values[selected.pointIndex];
       if (row.mode === 'analog') {
-        const number = Number(value);
-        if (!Number.isFinite(number)) {
+        const unknown = !value.trim() || /^x$/i.test(value.trim());
+        value = unknown ? null : Number(value);
+        if (!unknown && !Number.isFinite(value)) {
           this.setStatus('模拟波形数值必须是有效数字', true);
           return;
         }
-        value = number;
+        if (value === previous) return;
+      } else if (row.mode === 'bus') {
+        const label = this.pointLabelInput.value;
+        if (label && label !== this.pointLabelInput.defaultValue) value = label;
+        if (value === String(previous ?? '')) return;
       } else if (row.mode === 'digital') {
         value = String(value || '').trim();
         if (!/^[01xzpn]$/i.test(value)) {
           this.setStatus('数字波形支持 0、1、x、z、p、P、n、N', true);
           return;
         }
+        if (value === (row.symbols?.[selected.pointIndex] || previous)) return;
       }
       this.pushHistory();
       this.simplifiedDisplayActive = true;
+      detachPointData(row);
       if (row.mode === 'digital') {
         row.symbols = row.symbols || new Array(row.values.length).fill('');
         row.gaps = row.gaps || new Array(row.values.length).fill(false);
@@ -10518,28 +10829,16 @@
           row.values[selected.pointIndex] = value.toLowerCase();
         }
       } else if (row.mode === 'bus') {
-        row.labels = row.labels || [];
-        const label = this.pointLabelInput.value;
-        const labelChanged = label !== (row.labels[selected.pointIndex] || '');
-        const valueChanged = value !== String(row.values[selected.pointIndex] ?? '');
-        if (valueChanged || labelChanged) {
-          const next = labelChanged && label ? label : value;
-          simplifiedBusRuns.delete(row);
-          row.labels[selected.pointIndex] = next;
-          row.values[selected.pointIndex] = next;
-        }
-        this.updatePointEditor();
+        row.values[selected.pointIndex] = value || null;
       } else {
         row.values[selected.pointIndex] = value;
-        this.simplifiedRanges.delete(row.values);
-        this.simplifiedAnalogSeries.delete(row);
       }
       this.simplifySequence++;
       const column = this.simplified.model.columns[selected.pointIndex];
       (row.edits || (row.edits = {}))[column] = {
-        value: row.values[selected.pointIndex], label: row.labels?.[selected.pointIndex]
+        value: row.values[selected.pointIndex]
       };
-      this.scheduleBuild();
+      this.updatePointEditor();
       this.draw();
       this.markDraftDirty('data');
       this.setStatus('简化点已修改');
@@ -10558,21 +10857,20 @@
       }
       this.pushHistory();
       this.simplifiedDisplayActive = true;
-      columns.splice(pointIndex + 1, 0, inserted);
+      this.simplified.model.columns = columns.slice();
+      this.simplified.model.columns.splice(pointIndex + 1, 0, inserted);
       this.simplifySequence++;
       this.simplified.model.rows.forEach((row) => {
+        detachPointData(row);
         (row.edits || (row.edits = {}))[inserted] = {
-          value: row.values[pointIndex], label: row.labels?.[pointIndex]
+          value: row.values[pointIndex]
         };
         row.values.splice(pointIndex + 1, 0, row.values[pointIndex]);
-        simplifiedBusRuns.delete(row);
-        this.simplifiedAnalogSeries.delete(row);
-        if (row.labels) row.labels.splice(pointIndex + 1, 0, row.labels[pointIndex] || '');
         if (row.symbols) row.symbols.splice(pointIndex + 1, 0, row.symbols[pointIndex] || '');
         if (row.gaps) row.gaps.splice(pointIndex + 1, 0, false);
       });
       this.selectedPoint.pointIndex += 1;
-      this.scheduleBuild();
+      this.updatePointCount();
       this.updatePointEditor();
       this.draw();
       this.markDraftDirty('data');
@@ -10590,21 +10888,19 @@
       this.simplifiedDisplayActive = true;
       const pointIndex = this.selectedPoint.pointIndex;
       const removedColumn = columns[pointIndex];
-      columns.splice(pointIndex, 1);
+      this.simplified.model.columns = columns.slice();
+      this.simplified.model.columns.splice(pointIndex, 1);
       this.simplifySequence++;
       this.simplified.model.rows.forEach((row) => {
+        detachPointData(row);
         if (row.edits) delete row.edits[removedColumn];
         row.values.splice(pointIndex, 1);
-        simplifiedBusRuns.delete(row);
-        this.simplifiedAnalogSeries.delete(row);
-        this.simplifiedRanges.delete(row.values);
-        if (row.labels) row.labels.splice(pointIndex, 1);
         if (row.symbols) row.symbols.splice(pointIndex, 1);
         if (row.gaps) row.gaps.splice(pointIndex, 1);
       });
       this.lockedColumns.delete(removedColumn);
       this.selectedPoint.pointIndex = Math.min(pointIndex, columns.length - 1);
-      this.scheduleBuild();
+      this.updatePointCount();
       this.updatePointEditor();
       this.draw();
       this.markDraftDirty('data');
@@ -10621,52 +10917,36 @@
       this.setStatus(this.lockedColumns.has(column) ? '关键点将在重新简化时保留' : '已取消关键点');
     }
 
-    async rebuildOutput() {
-      if (!this.simplified) return;
-      const sequence = ++this.buildSequence;
-      try {
-        const options = this.getSimplifyOptions();
-        this.simplified.model.title = options.outputTitle;
-        const result = await this.worker.call('build', Object.assign({}, options, {
-          model: this.simplified.model
-        }));
-        if (sequence !== this.buildSequence) return;
-        this.outputContent = result.content;
-        this.simplified.content = result.content;
-        this.simplified.metrics = Object.assign({}, this.simplified.metrics, {
-          simplifiedPoints: this.simplified.model.columns.length
-        });
-        this.updateMetrics(this.simplified.metrics);
-      } catch (error) {
-        if (sequence !== this.buildSequence) return;
-        this.setStatus('构建展示实例失败：' + (error.message || String(error)), true);
-      }
+    updatePointCount() {
+      const { model, metrics } = this.simplified;
+      this.simplified.metrics = { ...metrics, simplifiedPoints: model.columns.length };
+      this.updateMetrics(this.simplified.metrics);
     }
 
     async ensureOutputBuilt(displayInstance = false) {
       if (!this.simplified) throw new Error('请先生成简化实例');
-      this.buildSequence += 1;
       const options = this.getSimplifyOptions();
-      this.simplified.model.title = options.outputTitle;
-      const result = await this.worker.call('build', Object.assign({}, options, {
-        model: this.simplified.model, displayInstance
-      }));
-      this.outputContent = result.content;
-      this.simplified.content = result.content;
+      // Serialize once on demand. The worker already owns the lookup tables
+      // and needs neither edit history nor the source buffers for this call.
+      const model = this.simplified.model;
+      const rows = model.rows.map(({ index, rowId, mode, values, analogFormat, symbols, gaps }) =>
+        ({ index, rowId, mode, values, analogFormat, symbols, gaps }));
+      const result = await this.worker.call('build', {
+        ...options, model: { ...model, rows }, displayInstance
+      });
       return result.content;
     }
 
     async saveInstance() {
       try {
         this.setStatus('正在保存展示实例');
-        const content = await this.ensureOutputBuilt(true);
+        if (!this.simplified) throw new Error('请先生成简化实例');
+        const { metrics, model: { columns } } = this.simplified;
+        const sourceWaveId = this.document.name;
         const title = this.outputTitleInput.value.trim() || (this.meta.title + ' - 展示实例');
+        const content = await this.ensureOutputBuilt(true);
         const saved = await this.adapter.saveInstance({
-          sourceWaveId: this.document.name,
-          title,
-          content,
-          metrics: this.simplified.metrics,
-          columns: this.simplified.model.columns
+          sourceWaveId, title, content, metrics, columns
         });
         this.setStatus('展示实例已保存：' + (saved.title || title));
         this.log('scope-save', {
@@ -10737,7 +11017,10 @@
         meta, modes: {}, busFormats: {}, analogFormats: {}, rowStyles: {}, rowHeights: [],
         // Both panes share the comparison cache, released when its window closes.
         busTiles: preferComparisonTiles ? this.comparison?.busTiles : null,
-        analogStrip: this.analogStrip,
+        // Keep different pane widths from repeatedly resizing the same strip.
+        // Firefox continues to share the main scope's buffer.
+        analogStrip: linuxChromium || windowsWebKit ? {} : this.analogStrip,
+        unknownStrips: (firefox || preferReadablePlot) && typeof WeakRef === 'function' ? new Map() : null,
         tileComparisonRuns: preferComparisonTiles,
         collapsedRows: new Set(),
         expandedArrayGroups: new Set(meta.rows.flatMap((row) => row.arrayGroup ? [row.arrayGroup.name] : [])),

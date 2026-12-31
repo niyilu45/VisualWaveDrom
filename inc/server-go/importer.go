@@ -34,6 +34,7 @@ type pythonRuntime struct {
 	PrefixArgs []string `json:"-"`
 	Version    string   `json:"version"`
 	Error      string   `json:"error"`
+	hasNumPy   bool
 }
 
 type importMapping struct {
@@ -127,7 +128,7 @@ func (m *importManager) probePython(command string, prefix []string) *pythonRunt
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	args := append(append([]string{}, prefix...), "-c",
-		`import sys; print("%d.%d.%d" % sys.version_info[:3])`)
+		`import sys, importlib.util; print("%d.%d.%d" % sys.version_info[:3]); print(importlib.util.find_spec("numpy") is not None)`)
 	output, err := exec.CommandContext(ctx, command, args...).Output()
 	if err != nil {
 		return nil
@@ -144,7 +145,8 @@ func (m *importManager) probePython(command string, prefix []string) *pythonRunt
 	}
 	return &pythonRuntime{
 		Available: true, Command: command, PrefixArgs: append([]string{}, prefix...),
-		Version: match[1] + "." + match[2] + "." + match[3],
+		Version:  match[1] + "." + match[2] + "." + match[3],
+		hasNumPy: strings.HasSuffix(version, "\nTrue"),
 	}
 }
 
@@ -153,30 +155,41 @@ func (m *importManager) pythonRuntime() pythonRuntime {
 		type candidate struct {
 			command string
 			prefix  []string
+			fixed   bool
 		}
 		candidates := make([]candidate, 0)
 		if configured := strings.TrimSpace(os.Getenv("VWD_PYTHON_EXE")); configured != "" {
-			candidates = append(candidates, candidate{command: configured})
+			candidates = append(candidates, candidate{command: configured, fixed: true})
 		}
 		if runtime.GOOS == "windows" {
 			candidates = append(candidates,
-				candidate{command: filepath.Join(m.importRootDir, "python-runtime", "python.exe")},
+				candidate{command: filepath.Join(m.importRootDir, "python-runtime", "python.exe"), fixed: true},
 				candidate{command: "py.exe", prefix: []string{"-3"}},
 				candidate{command: "python.exe"},
 				candidate{command: "python3.exe"},
 			)
 		} else {
 			candidates = append(candidates,
-				candidate{command: filepath.Join(m.importRootDir, "python-runtime", "bin", "python3")},
+				candidate{command: filepath.Join(m.importRootDir, "python-runtime", "bin", "python3"), fixed: true},
 				candidate{command: "python3"},
 				candidate{command: "python"},
 			)
 		}
+		// The launcher and PATH can resolve to different installations. Prefer
+		// one that supports NPY, but keep the first usable one for text imports.
 		for _, item := range candidates {
 			if found := m.probePython(item.command, item.prefix); found != nil {
-				m.python = *found
-				return
+				if item.fixed || found.hasNumPy {
+					m.python = *found
+					return
+				}
+				if !m.python.Available {
+					m.python = *found
+				}
 			}
+		}
+		if m.python.Available {
+			return
 		}
 		m.python = pythonRuntime{
 			Available: false, Version: "", Error: "Python 3.6 or newer was not found",

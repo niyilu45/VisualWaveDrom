@@ -29,8 +29,8 @@
   <script src="inc/visualwavedrom-settings.js?v=cache-location-v2"></script>
   <script src="inc/visualwavedrom-sidebar.js?v=compact-wave-import-v2"></script>
   <link rel="stylesheet" href="inc/codemirror.css?v=5.65.21">
-  <link rel="stylesheet" href="inc/visualwavedrom.css?v=wave-controls-v2">
-  <link rel="stylesheet" href="inc/visualwavedrom-scope.css?v=scope-buffered-controls-v1">
+  <link rel="stylesheet" href="inc/visualwavedrom.css?v=wave-controls-v4">
+  <link rel="stylesheet" href="inc/visualwavedrom-scope.css?v=filter-tag-list-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-scope-compare.css?v=compare-layout-v1">
   <link rel="stylesheet" href="inc/visualwavedrom-presenter.css?v=presenter-zoom-v2">
   <link rel="stylesheet" href="inc/visualwavedrom-settings.css?v=cache-location-v1">
@@ -824,6 +824,11 @@
           <input type="text" class="modal-input" id="row-import-signal-name"
             maxlength="256" autocomplete="off" placeholder="请输入信号名">
         </label>
+        <label class="row-import-signal-field" for="row-import-signal-tag">
+          <span>标签（可选）</span>
+          <input type="text" class="modal-input" id="row-import-signal-tag"
+            maxlength="256" autocomplete="off" placeholder="例如：接收通道">
+        </label>
         <label class="row-import-index-field" id="row-import-index-field" for="row-import-has-index">
           <input type="checkbox" id="row-import-has-index">
           <span>包含序号（勾选后将第一列作为序号；未勾选时从 0 自动编号）</span>
@@ -859,9 +864,9 @@
           </div>
           <div class="row-import-preview" id="row-import-preview"></div>
         </div>
-        <div class="modal-hint row-import-scheme-hint" id="row-import-scheme-hint" aria-live="polite"></div>
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer wave-import-footer">
+        <div class="modal-hint wave-import-notice row-import-scheme-hint" id="row-import-scheme-hint" tabindex="0" aria-live="polite"></div>
         <button type="button" class="modal-btn" id="row-import-scheme-cancel">取消</button>
         <button type="button" class="modal-btn" id="row-import-preview-button" disabled>生成预览</button>
         <button type="button" class="modal-btn modal-btn-primary" id="row-import-confirm-button" disabled>确认导入</button>
@@ -937,13 +942,13 @@
             <div class="modal-empty-state">读取预设并填写变量后，点击“搜索”</div>
           </div>
         </fieldset>
-        <div class="modal-hint wave-collection-hint" id="wave-collection-hint" aria-live="polite"></div>
       </div>
-      <div class="modal-footer wave-collection-import-footer">
+      <div class="modal-footer wave-import-footer wave-collection-import-footer">
         <span class="wave-collection-import-progress" id="wave-collection-import-progress" hidden>
           <span id="wave-collection-progress-detail" tabindex="0" aria-live="polite"></span>
           <span id="wave-collection-progress-elapsed" hidden></span>
         </span>
+        <div class="modal-hint wave-import-notice wave-collection-hint" id="wave-collection-hint" tabindex="0" aria-live="polite"></div>
         <button type="button" class="modal-btn" id="wave-collection-cancel">取消</button>
         <button type="button" class="modal-btn" id="wave-collection-save-preset" disabled>保存预设</button>
         <button type="button" class="modal-btn" id="wave-collection-search" disabled>搜索数据</button>
@@ -1069,22 +1074,22 @@
 
     <script src="inc/skins/default.js?v=20260712"></script>
     <script src="inc/wavedrom.min.js?v=cycle-grid-v2"></script>
-    <script src="inc/visualwavedrom-wave-geometry.js?v=import-strips-v1"></script>
+    <script src="inc/visualwavedrom-wave-geometry.js?v=import-strips-v3"></script>
     <script src="inc/codemirror.js?v=5.65.21"></script>
     <script src="inc/codemirror-javascript.js?v=5.65.21"></script>
     <script src="inc/codemirror-vim.js?v=5.65.21"></script>
     <script src="inc/fflate-0.8.3.js"></script>
     <script src="inc/visualwavedrom-sqlite-browser.js?v=deferred-sync-v1"></script>
     <script src="inc/visualwavedrom-vim.js?v=vim-visual-block-v3"></script>
-    <script src="inc/visualwavedrom-bigdata.js?v=sample-window-v3"></script>
+    <script src="inc/visualwavedrom-bigdata.js?v=sample-window-v4"></script>
     <script src="inc/visualwavedrom-json-bigdata.js?v=import-literals-v3"></script>
-    <script src="inc/visualwavedrom-formula.js?v=stream-formula-v1"></script>
-    <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-runs-v1"></script>
-    <script src="inc/visualwavedrom-scope-worker.js?v=compare-samples-v1"></script>
-    <script src="inc/visualwavedrom-scope-compare.js?v=compare-preset-binding-v1"></script>
-    <script src="inc/visualwavedrom-scope-labels.js?v=simplify-inspect-v1"></script>
-    <script src="inc/visualwavedrom-scope-signal-filter.js?v=filter-focus-v1"></script>
-    <script src="inc/visualwavedrom-scope.js?v=compare-samples-v1"></script>
+    <script src="inc/visualwavedrom-formula.js?v=stream-formula-v2"></script>
+    <script src="inc/visualwavedrom-scope-compare-core.js?v=compare-scalar-v1"></script>
+    <script src="inc/visualwavedrom-scope-worker.js?v=cursor-jumps-v2"></script>
+    <script src="inc/visualwavedrom-scope-compare.js?v=compare-zoom-v4"></script>
+    <script src="inc/visualwavedrom-scope-labels.js?v=analog-readout-v1"></script>
+    <script src="inc/visualwavedrom-scope-signal-filter.js?v=filter-tag-list-v1"></script>
+    <script src="inc/visualwavedrom-scope.js?v=cursor-jumps-v2"></script>
     <script src="inc/visualwavedrom-presenter-notes.js?v=20260831-presenter-notes-v1"></script>
     <script src="inc/visualwavedrom-presenter-export.js?v=node-label-space-v1"></script>
     <script src="inc/gifenc.js?v=1.0.3"></script>
@@ -1092,7 +1097,7 @@
     <script src="inc/visualwavedrom-presenter-shortcuts.js?v=20260831-presenter-shortcuts-v1"></script>
     <script src="inc/visualwavedrom-presenter-split.js?v=lane-mirror-v1"></script>
     <script src="inc/visualwavedrom-presenter.js?v=presenter-wide-rows-v1"></script>
-    <script src="inc/visualwavedrom-import-collection.js?v=collection-state-v8"></script>
+    <script src="inc/visualwavedrom-import-collection.js?v=signal-tag-v1"></script>
     <script src="inc/visualwavedrom-shortcuts.js?v=responsive-shortcuts-v2"></script>
   <div class="modal-overlay" id="tool-version-modal" hidden>
     <div class="modal-dialog tool-version-dialog" role="dialog" aria-modal="true" aria-labelledby="tool-version-title">
@@ -1128,12 +1133,12 @@
     <script src="inc/visualwavedrom-wave-clipboard.js?v=peer-sync-v1"></script>
     <script src="inc/visualwavedrom-image-clipboard.js?v=clipboard-formats-v3"></script>
     <script src="inc/visualwavedrom-parameter-matrix.js?v=parameter-save-v4"></script>
-    <script src="inc/visualwavedrom-parameter-matrix-view.js?v=parameter-grid-window-v4"></script>
-    <script src="inc/visualwavedrom-parameters.js?v=parameter-literals-v7"></script>
+    <script src="inc/visualwavedrom-parameter-matrix-view.js?v=parameter-grid-window-v7"></script>
+    <script src="inc/visualwavedrom-parameters.js?v=parameter-compare-collapse-v1"></script>
     <script src="inc/visualwavedrom-timing-core.js?v=timing-exact-v3"></script>
-    <script src="inc/visualwavedrom-timing.js?v=timing-pan-v11"></script>
-    <script src="inc/visualwavedrom-import-rtl.js?v=rtl-indexed-v4"></script>
+    <script src="inc/visualwavedrom-timing.js?v=timing-projection-v3"></script>
+    <script src="inc/visualwavedrom-import-rtl.js?v=rtl-indexed-v5"></script>
     <script src="inc/visualwavedrom-undo-archive.js?v=packed-undo-v4"></script>
-    <script src="inc/visualwavedrom-app.js?v=preset-inputs-v2"></script>
+    <script src="inc/visualwavedrom-app.js?v=combined-scroll-v1"></script>
 </body>
 </html>

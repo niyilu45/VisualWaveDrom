@@ -153,13 +153,38 @@
   function rowWindow(body, mount, release) {
     const blocks = [], live = new Set();
     let visible = [];
+    let singleHeight = 48, lineHeight = 0, columns = 0;
     function detach(view) {
       view.line.remove(); view.line.replaceChildren();
       release(view);
     }
+    function estimate(view) {
+      if (view.height) return view.height;
+      const text = view.row.description;
+      if (!columns || typeof text !== 'string' || (text.length <= columns && !/[\r\n]/.test(text))) return singleHeight;
+      // Approximate narrow/wide characters as 6/10 tenths of an em without layout.
+      // A measured height replaces this estimate once the row leaves the viewport.
+      let lines = 0;
+      for (const part of text.split(/\r\n?|\n/)) {
+        let width = 0;
+        if (part.length > columns) {
+          for (let i = 0; i < part.length; i++) width += part.charCodeAt(i) < 128 ? 6 : 10;
+        }
+        lines += Math.max(1, Math.ceil(width / (columns * 10)));
+      }
+      return singleHeight + Math.round(lines * lineHeight) - Math.round(lineHeight);
+    }
     function spacer(block) {
       block.gap.hidden = !block.shown.length;
-      block.gap.style.height = block.shown.reduce((h, view) => h + (view.height || 48), 0) + 'px';
+      block.gap.style.height = block.shown.reduce((h, view) => h + estimate(view), 0) + 'px';
+    }
+    function setRowMetrics(single, line, capacity) {
+      if (singleHeight === single && lineHeight === line && columns === capacity) return;
+      singleHeight = single; lineHeight = line; columns = capacity;
+      for (const block of blocks) {
+        for (const view of block.rows) if (view.height) view.height = 0;
+        if (block.shown && !live.has(block)) spacer(block);
+      }
     }
     function pinned(block) {
       return block.rows.some(({ line }) => line && (line.contains(document.activeElement)
@@ -259,7 +284,7 @@
       }
     }
     return {
-      add, remove, update, filter,
+      add, remove, update, filter, setRowMetrics,
       replaceSlot(view, next) {
         if (view.line) detach(view);
         next.block = view.block;
@@ -303,7 +328,10 @@
     fullscreen.classList.add('parameter-matrix-fullscreen-toggle');
     fullscreen.setAttribute('aria-pressed', String(api.workspace.classList.contains('parameter-matrix-fullscreen')));
     toolbar.append(fullscreen);
-    const references = element('div', 'parameter-reference-sections'); api.scroller.append(references);
+    const references = element('div', 'parameter-reference-sections');
+    const content = element('div', 'parameter-grid-content');
+    content.append(api.grid, references);
+    api.scroller.append(content);
     const expandedUnused = new Set();
     const drafts = new Map();
     let signature = '', rowViews = [], resizeFrame = 0, resolveView = null;
@@ -311,8 +339,68 @@
     const referenceWindows = new Set();
     const groups = [];
     const windowThreshold = 256;
+    let lastScrollTop = 0;
+    // A changing scroll range makes Chromium lose part of a native thumb drag.
+    // Keep rendering rows, but hold the range until release or the last screen.
+    let thumb = null;
+    function releaseRange(event) {
+      if (!thumb || (event?.pointerId != null && event.pointerId !== thumb.id)) return;
+      const drag = thumb;
+      thumb = null;
+      global.removeEventListener('pointerup', releaseRange, true);
+      global.removeEventListener('pointercancel', releaseRange, true);
+      global.removeEventListener('blur', releaseRange);
+      content.style.height = content.style.width = content.style.overflow = '';
+      // Only a return trip should restore the original row, never a track click.
+      if (event?.type === 'pointerup' && event.clientY === drag.y && drag.anchor &&
+          drag.travel > Math.abs(api.scroller.scrollTop - drag.top) + 1) {
+        api.restoreAnchor(api.scroller, drag.anchor);
+        queueResize();
+      }
+    }
+    function holdRange(event) {
+      const { scroller } = api;
+      if (!windows.size || event.button !== 0 || event.target !== scroller || thumb) return;
+      const box = scroller.getBoundingClientRect();
+      if (event.clientX < box.left + scroller.clientLeft + scroller.clientWidth ||
+          event.clientY >= box.top + scroller.clientTop + scroller.clientHeight ||
+          scroller.scrollHeight <= scroller.clientHeight * 2) return;
+      thumb = { id: event.pointerId, y: event.clientY, top: scroller.scrollTop,
+        travel: 0, anchor: api.captureAnchor(scroller) };
+      const width = scroller.scrollWidth, height = scroller.scrollHeight;
+      content.style.width = width + 'px';
+      content.style.height = height + 'px';
+      content.style.overflow = 'clip';
+      global.addEventListener('pointerup', releaseRange, true);
+      global.addEventListener('pointercancel', releaseRange, true);
+      global.addEventListener('blur', releaseRange);
+    }
+    function measureRowMetrics() {
+      // Calibrate from the empty input row only, never a multiline draft.
+      const empty = api.grid.querySelector('.parameter-append-row');
+      const input = empty?.querySelector('textarea[data-parameter-field=description]');
+      if (!input || input.value || empty.querySelector('textarea[data-parameter-field=val]')?.value) return;
+      // The last row can include only half of the collapsed table border.
+      const single = Math.round(empty.getBoundingClientRect().height);
+      const style = getComputedStyle(input);
+      const line = parseFloat(style.lineHeight);
+      const width = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const capacity = Math.floor(width / parseFloat(style.fontSize));
+      if (single && line && capacity > 0) {
+        for (const rows of windows) rows.setRowMetrics(single, line, capacity);
+      }
+    }
     function updateWindows(fullResize) {
       const { scroller } = api;
+      if (thumb) thumb.travel = Math.max(thumb.travel, Math.abs(scroller.scrollTop - thumb.top));
+      if (thumb && (fullResize || scroller.scrollTop + 2 * scroller.clientHeight >= scroller.scrollHeight)) {
+        const atEnd = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+        releaseRange();
+        if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+      }
+      // Virtual rows replace spacers as we scroll. Native anchoring can apply
+      // a second correction in Firefox and stall the next scroll updates.
+      if (fullResize) scroller.style.overflowAnchor = windows.size ? 'none' : '';
       if (!windows.size) {
         if (fullResize) resizeTextareas(scroller.querySelectorAll('.parameter-cell textarea'));
         return;
@@ -320,22 +408,42 @@
       const bounds = scroller.getBoundingClientRect();
       if (!bounds.height) return;
       const bottom = scroller.scrollTop > 0 && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
-      // Browsers differ in whether they compensate for a placeholder above
-      // the viewport growing into multiline rows. Correct only residual drift.
-      const middle = !bottom && scroller.scrollTop > 0 && document.elementFromPoint(
-        bounds.left + scroller.clientWidth / 2, bounds.top + scroller.clientHeight / 2
-      )?.closest('tbody tr');
-      const anchor = middle && scroller.contains(middle) && middle.cells.length ? middle : null;
+      // Undo and paste may just have revealed a row next to the sticky header.
+      // Preserve it while measuring descriptions, but never chase off-screen focus.
+      let anchor = null;
+      if (!thumb && !bottom && scroller.scrollTop > 0) {
+        const focused = document.activeElement?.closest('tbody tr');
+        const rect = focused && scroller.contains(focused) && focused.getBoundingClientRect();
+        if (rect && rect.bottom > bounds.top && rect.top < bounds.bottom) anchor = focused;
+        else {
+          const x = bounds.left + scroller.clientWidth / 2, y = bounds.top + scroller.clientHeight / 2;
+          // Resizing can reflow thousands of descriptions beneath an open dialog.
+          const hit = fullResize
+            ? document.elementsFromPoint(x, y).find(node => scroller.contains(node))
+            : document.elementFromPoint(x, y);
+          const middle = hit?.closest('tbody tr');
+          if (middle?.cells.length && scroller.contains(middle)) anchor = middle;
+        }
+      }
       const top = anchor?.getBoundingClientRect().top;
+      // A fast upward jump can land entirely on spacers. Keep the distance
+      // from the bottom when the newly measured blocks above change height.
+      const fromBottom = !thumb && !anchor && !fullResize && scroller.scrollTop > 0 && scroller.scrollTop < lastScrollTop
+        ? scroller.scrollHeight - scroller.scrollTop : 0;
       const added = [];
       for (const rows of windows) rows.update(bounds, added);
-      if (fullResize) resizeTextareas(scroller.querySelectorAll('.parameter-cell textarea'));
-      else if (added.length) resizeTextareas(added.flatMap(view => Array.from(view.line.querySelectorAll('textarea'))));
+      if (fullResize) {
+        resizeTextareas(scroller.querySelectorAll('.parameter-cell textarea'));
+        measureRowMetrics();
+      } else if (added.length) resizeTextareas(added.flatMap(view => Array.from(view.line.querySelectorAll('textarea'))));
       if (bottom && (added.length || fullResize)) scroller.scrollTop = scroller.scrollHeight;
-      else if (added.length && anchor?.isConnected) {
+      else if ((added.length || fullResize) && anchor?.isConnected) {
         const delta = anchor.getBoundingClientRect().top - top;
         if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
+      } else if (added.length && fromBottom) {
+        scroller.scrollTop = scroller.scrollHeight - fromBottom;
       }
+      lastScrollTop = scroller.scrollTop;
     }
     const scroll = () => updateWindows(false);
     function filterWindows() {
@@ -343,6 +451,7 @@
       queueResize();
     }
     api.scroller.addEventListener('scroll', scroll, { passive: true });
+    api.scroller.addEventListener('pointerdown', holdRange, { passive: true });
     const matchesSelection = (view, selection) => selection?.source === view.source && selection.path[0] === view.path[0];
     const isVisible = (view) => !view.hidden && !(view.windowed ? view.windowed.folded() : view.line.closest('details:not([open])'));
     function select(view, event) {
@@ -683,6 +792,8 @@
       },
       clearFilters() {}, dispose() {
       cancelAnimationFrame(resizeFrame); if (observer) observer.disconnect();
+      releaseRange();
+      api.scroller.removeEventListener('pointerdown', holdRange);
       api.scroller.removeEventListener('scroll', scroll);
       global.removeEventListener('resize', queueResize); global.removeEventListener('vwd-ui-font-change', queueResize);
     } };

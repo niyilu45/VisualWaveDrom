@@ -899,23 +899,46 @@ def _complete_indexed_array(parsed_signal, options):
     return _complete_columns(component_base, options, indices, elements)
 
 
-def _complete_columns(component_base, options, indices, elements, convert=None):
-    def channel(values):
-        if convert:
-            values = map(convert, values)
-        return dict(component_base, points=[
+def _compact_npy_channel(npy, values, indices, options, threshold):
+    if values.dtype.kind != "c":
+        result = npy.compact_signal(values, indices, options, threshold)
+        if result is not None:
+            result["complexDetected"] = False
+        return result
+
+    real = npy.compact_signal(values.real, indices, options, threshold, component=True)
+    if real is None:
+        return None
+    imag = npy.compact_signal(values.imag, indices, options, threshold, component=True)
+    return _combine_iq(real, imag) if imag is not None else None
+
+
+def _complete_columns(component_base, options, indices, elements, npy=None):
+    threshold = None
+    if npy is not None and options.get("compactNumericData"):
+        threshold = _positive_int(options.get("compactNumericThreshold"), "compactNumericThreshold", 2000)
+
+    def channel(values, opts, force_complex=False):
+        if threshold is not None and len(values) >= threshold:
+            result = _compact_npy_channel(npy, values, indices, opts, threshold)
+            if result is not None:
+                return result
+        if npy is not None:
+            values = map(npy.scalar_value, values)
+        parsed = dict(component_base, points=[
             {"index": index, "value": value} for index, value in zip(indices, values)
         ])
+        return complete_previous_value(parsed, opts, force_complex)
 
     if len(elements) == 1:
-        return complete_previous_value(channel(elements[0]), options)
+        return channel(elements[0], options)
     complex_detected = bool(component_base.get("complexType")) or (not component_base.get("npyData") and any(
         _complex_components(value, options.get("npyData")) is not None
         for column in elements for value in column
     ))
     element_options = dict(options, arrayElement=True)
     completed = [
-        complete_previous_value(channel(element), element_options, complex_detected)
+        channel(element, element_options, complex_detected)
         for element in elements
     ]
     return {
@@ -983,6 +1006,10 @@ def complete_previous_value(parsed_signal, options=None, force_complex=False):
     component_options["valueMode"] = "data"
     real_result = _complete_scalar_signal(component_base, real_points, component_options)
     imag_result = _complete_scalar_signal(component_base, imag_points, component_options)
+    return _combine_iq(real_result, imag_result)
+
+
+def _combine_iq(real_result, imag_result):
     real_result["suffix"] = "_I"
     real_result["component"] = "I"
     imag_result["suffix"] = "_Q"
@@ -990,10 +1017,10 @@ def complete_previous_value(parsed_signal, options=None, force_complex=False):
     return {
         "complexDetected": True,
         "channels": [real_result, imag_result],
-        "pointCount": len(points),
-        "firstIndex": points[0]["index"],
-        "lastIndex": points[-1]["index"],
-        "explicitIndex": bool(parsed_signal.get("explicitIndex"))
+        "pointCount": real_result["pointCount"],
+        "firstIndex": real_result["firstIndex"],
+        "lastIndex": real_result["lastIndex"],
+        "explicitIndex": real_result["explicitIndex"]
     }
 
 
@@ -1168,13 +1195,13 @@ def _run_file_parser(parser_name, file_path, options):
 
 def _parse_and_complete(parser_function, file_path, options):
     if parser_function is parse_npy_data:
-        from npyProc import ArrayLengthError, open_columns, scalar_value
+        import npyProc
         try:
-            with open_columns(file_path, options) as (indices, elements, complex_type):
+            with npyProc.open_columns(file_path, options) as (indices, elements, complex_type):
                 base = {"explicitIndex": bool(options.get("hasIndex")),
                         "complexType": complex_type, "npyData": True}
-                return _complete_columns(base, options, indices, elements, scalar_value)
-        except (ValueError, ArrayLengthError) as error:
+                return _complete_columns(base, options, indices, elements, npyProc)
+        except (ValueError, npyProc.ArrayLengthError) as error:
             raise FileProcError(str(error))
     if parser_function in (parse_index_data, parse_csv_index_data, parse_tsv_index_data):
         parsed_signal = parser_function(file_path, options, stream_arrays=True)
